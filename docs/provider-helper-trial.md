@@ -22,8 +22,13 @@ kwiry --data-dir <dir> provider-helper --socket <dir>/provider.sock \
 ```
 
 - **Socket:** created with mode `0600`. Its directory must exist, be owned by
-  the current user and not be group- or world-writable. A stale socket file is
-  replaced; any other file at that path is refused. Removed on SIGTERM/Ctrl-C.
+  the current user and not be group- or world-writable. An existing socket
+  file is probed first: one that accepts a connection is in use and the start
+  is refused (no takeover); one that refuses it (left by a killed helper) is
+  replaced; an ambiguous answer and any other file at that path are refused.
+  Starts on one path are serialised by a lock file `<socket>.lock` beside it,
+  which is kept. On SIGTERM/Ctrl-C the path is removed only if it still names
+  the socket this helper bound, never a successor's.
   Each connection's peer user is read with `SO_PEERCRED`; a different user is
   refused (`403 {"error":{"code":"forbidden"}}`, an adapter rule, §2.4).
 - **No TCP listener at all**, no outbound network, no secrets, no tokens. The
@@ -35,7 +40,10 @@ kwiry --data-dir <dir> provider-helper --socket <dir>/provider.sock \
 - **Data directory:** disposable. Cleared at start (refused if non-empty and
   not created by this mode — marker file `.provider-store`). Nothing is kept
   across restarts: after a restart every partition is `unavailable` until the
-  host feeds it again with `begin(full)`. The directory and every directory
+  host feeds it again with `begin(full)`. The helper locks the directory for
+  its whole life before clearing anything, so a second helper on the same
+  directory (under any socket name) refuses to start; a restart waits up to
+  five seconds for the old helper to exit. The directory and every directory
   under it are mode `0700`; the helper runs with umask `0077`, so every file
   it writes (index files, the marker) is `0600`.
 
@@ -367,8 +375,8 @@ returned as refs. An unknown partition answers `state: "unavailable"`.
 
 - Socket tests: `cargo test -j 2 -p kwiry --test provider_helper` drive the
   whole wire above, including every refusal listed, recovery from an
-  abandoned delta checkpoint, data-directory permissions and a chunked body
-  over the cap.
+  abandoned delta checkpoint, data-directory permissions, a chunked body
+  over the cap, and exclusion between helper instances.
 - Store tests: `cargo test -j 2 -p kwiry-core --lib provider::` (feeds,
   abandoned-delta recovery, the recall obligation including the partner's
   `galka` case, partition scoping of vector search, embedding lag, the

@@ -2,7 +2,8 @@
 //! minimal HTTP/1.1 client, following the search provider contract (DRAFT
 //! v1) wire form: hello, full feed, commit, query, a delta edit and delete,
 //! status, partition sets, refusals, retire; plus recovery from an abandoned
-//! delta, data-directory permissions and the streamed-body cap.
+//! delta, data-directory permissions, the streamed-body cap, and exclusion
+//! between helper instances (audit K-1).
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -32,24 +33,39 @@ fn start(root: &Path) -> Helper {
     let run = root.join("run");
     std::fs::create_dir(&run).unwrap();
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let socket = run.join("provider.sock");
+    let helper = spawn(
+        &root.join("data"),
+        &run.join("provider.sock"),
+        Stdio::null(),
+    );
+    wait_serving(&helper);
+    helper
+}
+
+/// Starts a helper process without waiting for it to serve.
+fn spawn(data: &Path, socket: &Path, stderr: Stdio) -> Helper {
     let child = Command::new(env!("CARGO_BIN_EXE_kwiry"))
         .arg("--data-dir")
-        .arg(root.join("data"))
+        .arg(data)
         .arg("provider-helper")
         .arg("--socket")
-        .arg(&socket)
+        .arg(socket)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .unwrap();
-    let helper = Helper { child, socket };
+    Helper {
+        child,
+        socket: socket.to_owned(),
+    }
+}
+
+fn wait_serving(helper: &Helper) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while UnixStream::connect(&helper.socket).is_err() {
         assert!(Instant::now() < deadline, "helper did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    helper
 }
 
 struct Reply {
@@ -656,4 +672,179 @@ fn provider_helper_caps_a_chunked_body() {
     assert_eq!(report["notes"], 1);
     assert_eq!(report["excluded"], json!({"over_transport_cap": 1}));
     assert_eq!(refs(&query(&helper, &["p1"], "quokka")), ["p1/id-a"]);
+}
+
+/// Waits (bounded) for a helper to exit and returns whether it succeeded.
+fn wait_exit(helper: &mut Helper) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = helper.child.try_wait().unwrap() {
+            return status.success();
+        }
+        assert!(Instant::now() < deadline, "helper did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Starts a helper that must refuse to start; returns its stderr.
+fn refused(data: &Path, socket: &Path) -> String {
+    let mut helper = spawn(data, socket, Stdio::piped());
+    assert!(
+        !wait_exit(&mut helper),
+        "second helper must refuse to start"
+    );
+    let mut stderr = String::new();
+    helper
+        .child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    stderr
+}
+
+fn terminate(helper: &mut Helper) {
+    // SAFETY: kill only sends a signal to the helper's own pid.
+    assert_eq!(
+        unsafe { libc::kill(helper.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    assert!(wait_exit(helper), "helper exits cleanly on SIGTERM");
+}
+
+fn assert_serves_hello(helper: &Helper) {
+    let (status, hello) = call(helper, "GET", "/v1/hello", None);
+    assert_eq!(status, 200);
+    assert_eq!(hello["contract"], "search-provider/1");
+}
+
+fn socket_identity(socket: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(socket).unwrap();
+    (metadata.dev(), metadata.ino())
+}
+
+/// Audit K-1: a second helper on the same data directory (under any socket
+/// name) or on the same live socket (with any data directory) refuses to
+/// start, and the first one's index, socket and answers are untouched.
+#[test]
+fn provider_helper_refuses_a_second_instance_and_keeps_the_first_ones_data() {
+    let root = tempfile::tempdir().unwrap();
+    let helper = start(root.path());
+    assert_eq!(begin(&helper, "p1", 1, "full"), (200, json!({})));
+    put(&helper, "p1", "id-a", "alpha.md", "# Alpha\n\nquokka\n");
+    assert_eq!(checkpoint(&helper, "p1", 1), (200, json!({})));
+    assert_eq!(commit(&helper, "p1").0, 200);
+    let identity = socket_identity(&helper.socket);
+    let run = root.path().join("run");
+    let data = root.path().join("data");
+
+    let same_both = refused(&data, &helper.socket);
+    assert!(same_both.contains("in use"), "{same_both}");
+    let other_socket = run.join("other.sock");
+    let same_data = refused(&data, &other_socket);
+    assert!(same_data.contains("data directory"), "{same_data}");
+    assert!(!other_socket.exists(), "a refused start binds nothing");
+    let same_socket = refused(&root.path().join("data2"), &helper.socket);
+    assert!(
+        same_socket.contains("in use by a running process"),
+        "{same_socket}"
+    );
+    // A file that is not a socket is never replaced.
+    let plain = run.join("plain.sock");
+    std::fs::write(&plain, b"keep").unwrap();
+    let not_socket = refused(&root.path().join("data3"), &plain);
+    assert!(not_socket.contains("not a socket"), "{not_socket}");
+    assert_eq!(std::fs::read(&plain).unwrap(), b"keep");
+
+    assert_eq!(socket_identity(&helper.socket), identity);
+    assert_serves_hello(&helper);
+    assert_eq!(refs(&query(&helper, &["p1"], "quokka")), ["p1/id-a"]);
+    let (_, report) = call(&helper, "GET", "/v1/partitions/p1/status", None);
+    assert_eq!(report["asOf"], json!({"epoch": 1, "n": 1}));
+}
+
+/// Audit K-1: a helper's exit removes its socket path only while the path
+/// still names its own socket, never a replacement bound there since.
+#[test]
+fn provider_helper_exit_leaves_a_replacement_socket_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let mut first = start(root.path());
+    // The path is taken away from the running first helper and reused.
+    std::fs::remove_file(&first.socket).unwrap();
+    let second = spawn(&root.path().join("data2"), &first.socket, Stdio::null());
+    wait_serving(&second);
+    let identity = socket_identity(&second.socket);
+
+    terminate(&mut first);
+    assert_eq!(socket_identity(&second.socket), identity);
+    assert_serves_hello(&second);
+
+    // A helper still removes its own socket on exit.
+    let mut second = second;
+    terminate(&mut second);
+    assert!(!second.socket.exists());
+}
+
+/// Audit K-1: a socket nobody listens on (a killed helper's) is replaced, and
+/// of two helpers starting together on it exactly one serves.
+#[test]
+fn provider_helper_replaces_a_stale_socket_once_under_concurrent_starts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut killed = start(root.path());
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+    assert!(killed.socket.exists(), "SIGKILL leaves the socket behind");
+
+    // The restarted helper reuses the killed one's data directory.
+    let mut starts = [
+        spawn(&root.path().join("data"), &killed.socket, Stdio::null()),
+        spawn(&root.path().join("data2"), &killed.socket, Stdio::null()),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let loser = loop {
+        if let Some(index) = (0..2).find(|&i| starts[i].child.try_wait().unwrap().is_some()) {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "neither helper refused");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!wait_exit(&mut starts[loser]));
+    let winner = &mut starts[1 - loser];
+    assert!(
+        winner.child.try_wait().unwrap().is_none(),
+        "the other serves"
+    );
+    wait_serving(winner);
+    assert_serves_hello(winner);
+    terminate(winner);
+}
+
+/// Audit K-1: a replacement started right after SIGTERM, before the old helper
+/// has exited, waits for the data directory and then serves an empty store.
+#[test]
+fn provider_helper_restart_right_after_sigterm_takes_over() {
+    let root = tempfile::tempdir().unwrap();
+    let mut old = start(root.path());
+    assert_eq!(begin(&old, "p1", 1, "full"), (200, json!({})));
+    put(&old, "p1", "id-a", "alpha.md", "# Alpha\n\nquokka\n");
+    assert_eq!(checkpoint(&old, "p1", 1), (200, json!({})));
+    assert_eq!(commit(&old, "p1").0, 200);
+
+    // SAFETY: kill only sends a signal to the helper's own pid.
+    assert_eq!(
+        unsafe { libc::kill(old.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let mut new = spawn(&root.path().join("data"), &old.socket, Stdio::null());
+    // Wait for the old exit first, so the next connection can only reach the
+    // replacement.
+    assert!(wait_exit(&mut old), "old helper exits cleanly");
+    wait_serving(&new);
+    assert_serves_hello(&new);
+    let (status, report) = call(&new, "GET", "/v1/partitions/p1/status", None);
+    assert_eq!(status, 200);
+    assert_eq!(report["asOf"], json!(null), "{report}");
+    terminate(&mut new);
 }
