@@ -1,6 +1,6 @@
 # Governed semantic and hybrid retrieval roadmap
 
-This page expands IG-2. Work is tabled while D5B has implementation priority and remains blocked on explicit IG-1 owner acceptance.
+This page expands IG-2. The owner accepted the IG-1 foundation on 2026-11-17, so that gate no longer blocks this work. Implementation still needs the owner to approve an authorization design and its contract amendments; `CONTRACT.md` does not yet allow semantic or hybrid search in the governed profile.
 
 ## Goal
 

@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Machine-specific paths and workspace tooling live in `CLAUDE.local.md` (untracked); this file stays free of private information and absolute local paths.
 
+Start here: `ROADMAP.md`, with `CONTRACT.md` for fixed rules. Unfinished work: GitHub issues (`gh issue list -R cybersader/kwiry`).
+
 ## Search safety
 
 Do not invoke `ck`, the ck-search MCP server, or any `cks*` helper. Direct ck indexing repeatedly consumed 10–17 GiB RSS, exhausted swap, and froze WSL. Also do not run recursive `find`, `grep -R`, or equivalent scans over all of `~/`, Windows `Documents`, or `~/.claude`; scope every search to this repository or another explicitly named narrow path.
