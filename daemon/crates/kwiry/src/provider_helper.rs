@@ -303,8 +303,14 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     // the mask is set once, before the first file is created.
     // SAFETY: umask only swaps the process file-mode mask.
     unsafe { libc::umask(0o077) };
+    // Taken before the store clears anything: a second helper on the same
+    // directory, under any socket name, refuses instead of wiping a live
+    // index. Never dropped, so the kernel releases it when the process exits:
+    // blocking store work can outlive this function, and a successor must not
+    // clear the directory while that work still writes to it.
+    std::mem::forget(lock_data_dir(&data_dir).await?);
     let store = tokio::task::spawn_blocking(move || open_store(&data_dir, model)).await??;
-    let listener = bind_socket(&socket)?;
+    let (listener, bound) = bind_socket(&socket).await?;
     eprintln!(
         "provider helper (experimental) pid {} listening on {} (retrieval: {})",
         std::process::id(),
@@ -315,8 +321,182 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     let result = axum::serve(listener, service)
         .with_graceful_shutdown(crate::server::shutdown_signal())
         .await;
-    let _ = std::fs::remove_file(&socket);
+    // The listener is closed by now; remove the path only if it still names
+    // the socket this process bound, never a successor's.
+    bound.remove().await;
     result.context("provider helper server failed")
+}
+
+/// How long a start waits for a lock a cooperating helper holds: long enough
+/// for an old helper's graceful exit during a restart, short enough that a
+/// refused start is reported promptly.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// How long a liveness probe of an existing socket may take.
+const PROBE_WAIT: Duration = Duration::from_secs(2);
+
+/// Creates the data directory (mode 0700) if needed and takes an exclusive
+/// lock on the directory itself for the life of the process. Nothing is
+/// written into the directory, so the store's own emptiness and marker checks
+/// are unchanged.
+async fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(data_dir)
+        .with_context(|| format!("data directory {} is not usable", data_dir.display()))?;
+    let dir = std::fs::File::open(data_dir)
+        .with_context(|| format!("data directory {} is not usable", data_dir.display()))?;
+    if !dir.metadata()?.is_dir() {
+        bail!("data directory {} is not a directory", data_dir.display());
+    }
+    if !wait_for_lock(&dir).await? {
+        bail!(
+            "data directory {} is in use by another provider helper; refusing to start",
+            data_dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+/// Takes `file`'s exclusive lock, waiting up to [`LOCK_WAIT`]. `false` when
+/// another holder kept it the whole time.
+async fn wait_for_lock(file: &std::fs::File) -> Result<bool> {
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
+}
+
+/// The lock serialising every change to one socket path among cooperating
+/// helpers: `<socket>.lock` beside it, mode 0600, never removed (removing a
+/// lock file would let two holders lock different files).
+async fn lock_socket_path(socket: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    let path = PathBuf::from(name);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("socket lock {} is not usable", path.display()))?;
+    if !file.metadata()?.is_file() {
+        bail!("socket lock {} is not a regular file", path.display());
+    }
+    if !wait_for_lock(&file).await? {
+        bail!(
+            "socket {} is being set up by another provider helper; refusing to start",
+            socket.display()
+        );
+    }
+    Ok(file)
+}
+
+/// What a connection attempt says about an existing socket file.
+enum Probe {
+    /// Something accepted the connection: the socket is in use.
+    Live,
+    /// Connection refused: nobody is listening, the file is left over.
+    Stale,
+    /// The path disappeared before the attempt.
+    Gone,
+}
+
+/// Connects to `socket` to learn whether anything listens on it. Every
+/// answer other than accepted, refused or gone is ambiguous and refused.
+async fn probe(socket: &Path) -> Result<Probe> {
+    use std::io::ErrorKind;
+
+    match tokio::time::timeout(PROBE_WAIT, tokio::net::UnixStream::connect(socket)).await {
+        Ok(Ok(_)) => Ok(Probe::Live),
+        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => Ok(Probe::Stale),
+        Ok(Err(error)) if error.kind() == ErrorKind::NotFound => Ok(Probe::Gone),
+        Ok(Err(error)) => bail!(
+            "cannot tell whether socket {} is in use ({error}); refusing to replace it",
+            socket.display()
+        ),
+        Err(_) => bail!(
+            "socket {} did not answer a connection attempt in time; refusing to replace it",
+            socket.display()
+        ),
+    }
+}
+
+/// A socket file by identity, independent of the path that names it now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        }
+    }
+}
+
+/// Removes `path` only while it still names the socket `identity`; anything
+/// else there (a successor's socket, another file, nothing) is left alone.
+fn remove_if_same(path: &Path, identity: FileIdentity) -> std::io::Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.file_type().is_socket() && FileIdentity::of(&now) == identity => {
+            std::fs::remove_file(path)
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// The socket this process bound.
+struct BoundSocket {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+impl BoundSocket {
+    /// Unlinks the socket path at exit, under the path's lock, only if it
+    /// still names this process's socket. Best effort: when the lock or the
+    /// check fails the file is left in place, which a later start treats as
+    /// stale.
+    async fn remove(self) {
+        match lock_socket_path(&self.path).await {
+            Ok(_lock) => {
+                if let Err(error) = remove_if_same(&self.path, self.identity) {
+                    eprintln!(
+                        "provider helper could not remove {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+            Err(error) => eprintln!(
+                "provider helper left {} in place: {error:#}",
+                self.path.display()
+            ),
+        }
+    }
 }
 
 /// Opens the store. With a model directory, every pinned model file must be
@@ -347,8 +527,11 @@ fn open_store(data_dir: &Path, model: ModelOptions) -> Result<ProviderStore> {
 }
 
 /// Binds the socket with mode 0600, in a directory that only the current user
-/// can write to. A stale socket file is replaced; any other file is refused.
-fn bind_socket(socket: &Path) -> Result<UnixListener> {
+/// can write to. Under the path's lock, an existing socket file is probed: one
+/// that accepts a connection is in use and refused, one that refuses it is
+/// stale and replaced, and an ambiguous answer is refused. Any other file is
+/// refused.
+async fn bind_socket(socket: &Path) -> Result<(UnixListener, BoundSocket)> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
     let parent = socket
@@ -363,8 +546,30 @@ fn bind_socket(socket: &Path) -> Result<UnixListener> {
             parent.display()
         );
     }
+    let _lock = lock_socket_path(socket).await?;
     match std::fs::symlink_metadata(socket) {
-        Ok(existing) if existing.file_type().is_socket() => std::fs::remove_file(socket)?,
+        Ok(existing) if existing.file_type().is_socket() => match probe(socket).await? {
+            Probe::Live => bail!(
+                "socket {} is in use by a running process; refusing to take it over",
+                socket.display()
+            ),
+            Probe::Gone => {}
+            Probe::Stale => match std::fs::symlink_metadata(socket) {
+                // Unlink only the file that was probed.
+                Ok(now)
+                    if now.file_type().is_socket()
+                        && FileIdentity::of(&now) == FileIdentity::of(&existing) =>
+                {
+                    std::fs::remove_file(socket)?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => bail!(
+                    "socket {} changed while it was checked; refusing to replace it",
+                    socket.display()
+                ),
+                Err(error) => return Err(error.into()),
+            },
+        },
         Ok(_) => bail!("{} exists and is not a socket", socket.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -375,8 +580,17 @@ fn bind_socket(socket: &Path) -> Result<UnixListener> {
     // SAFETY: as above.
     unsafe { libc::umask(previous) };
     let listener = bound.with_context(|| format!("failed to bind {}", socket.display()))?;
-    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let identity = FileIdentity::of(&std::fs::symlink_metadata(socket)?);
+    if let Err(error) = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = remove_if_same(socket, identity);
+        return Err(error.into());
+    }
+    let bound = BoundSocket {
+        path: socket.to_owned(),
+        identity,
+    };
+    Ok((listener, bound))
 }
 
 fn own_uid() -> u32 {
