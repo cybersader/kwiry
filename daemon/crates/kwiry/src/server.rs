@@ -961,7 +961,7 @@ async fn shutdown_manager(manager: ManagerHandle, task: tokio::task::JoinHandle<
 /// a window after the readiness line is printed where an immediate `SIGTERM`
 /// still hits the OS default disposition (`SIG_DFL`) and kills the daemon before
 /// `axum::serve` polls its shutdown future.
-struct ShutdownSignal {
+pub(crate) struct ShutdownSignal {
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -969,7 +969,7 @@ struct ShutdownSignal {
 }
 
 impl ShutdownSignal {
-    fn install() -> Self {
+    pub(crate) fn install() -> Self {
         #[cfg(unix)]
         {
             use tokio::signal::unix::{SignalKind, signal};
@@ -987,7 +987,7 @@ impl ShutdownSignal {
     }
 
     #[cfg(unix)]
-    async fn wait(mut self) {
+    pub(crate) async fn wait(mut self) {
         tokio::select! {
             _ = self.interrupt.recv() => {},
             _ = self.terminate.recv() => {},
@@ -1000,12 +1000,6 @@ impl ShutdownSignal {
             .await
             .expect("failed to install Ctrl-C handler");
     }
-}
-
-/// For the provider helper, which exists only on Unix.
-#[cfg(unix)]
-pub(crate) async fn shutdown_signal() {
-    ShutdownSignal::install().wait().await;
 }
 
 struct HttpError {

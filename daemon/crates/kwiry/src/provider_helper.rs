@@ -313,33 +313,6 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     serve_store(store, &socket).await
 }
 
-/// SIGTERM and SIGINT handlers installed synchronously before embedding starts,
-/// so a stop during start-up is queued until graceful shutdown runs
-/// [`ProviderStore::close`].
-struct ShutdownSignals {
-    terminate: tokio::signal::unix::Signal,
-    interrupt: tokio::signal::unix::Signal,
-}
-
-impl ShutdownSignals {
-    fn install() -> Result<Self> {
-        use tokio::signal::unix::{SignalKind, signal};
-        Ok(Self {
-            terminate: signal(SignalKind::terminate())
-                .context("failed to install SIGTERM handler")?,
-            interrupt: signal(SignalKind::interrupt())
-                .context("failed to install SIGINT handler")?,
-        })
-    }
-
-    async fn wait(mut self) {
-        tokio::select! {
-            _ = self.terminate.recv() => {},
-            _ = self.interrupt.recv() => {},
-        }
-    }
-}
-
 /// Ensures [`ProviderStore::close`] runs on any deliberate exit path once
 /// embedding has started, clearing the current attempt marker.
 struct CloseOnDrop(Store);
@@ -356,14 +329,9 @@ static AFTER_RESUME: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
 
 async fn serve_store(store: ProviderStore, socket: &Path) -> Result<()> {
     let (listener, bound) = bind_socket(socket).await?;
-    let shutdown = match ShutdownSignals::install() {
-        Ok(shutdown) => shutdown,
-        Err(error) => {
-            drop(listener);
-            bound.remove().await;
-            return Err(error);
-        }
-    };
+    // Before embedding starts: a stop from here on is a deliberate exit that
+    // runs `close`, never a death that counts against the partition.
+    let shutdown = crate::server::ShutdownSignal::install();
     let store = Arc::new(store);
     let _close = CloseOnDrop(Arc::clone(&store));
     store.resume_embedding();

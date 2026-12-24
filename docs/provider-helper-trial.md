@@ -115,8 +115,8 @@ How it holds:
   read in full at every start), the note or passage counts differ, or it was
   written by a build with a different version, index format, preparation,
   chunking, format extractor, schema, matcher or Unicode data. A temporary read
-  error counts as doubt too, and so does a symlink in place of a directory. If a discarded partition cannot be deleted, the others are
-  served all the same, and `begin(full)` on its name answers `500 internal`
+  error counts as doubt too, and so does a symlink in place of a directory. If
+  a discarded partition cannot be deleted, the others are served all the same, and `begin(full)` on its name answers `500 internal`
   until deleting works. If that partition was rejected only because it could
   not be read, and becomes readable before the next start without a `full` feed
   replacing it, the next start checks it in full again and serves the commit if
