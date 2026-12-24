@@ -16,20 +16,6 @@
       "reviewed_at": "2026-08-08"
     },
     {
-      "heading": "generic-array 0.14.7 — MIT",
-      "crates": [
-        {
-          "name": "generic-array",
-          "version": "0.14.7",
-          "license_file": "LICENSE"
-        }
-      ],
-      "sha256": "eb69613e00e596e13d2f58e820aee10e9d51754b91d7111bc997f1fc90791f66",
-      "holder": "Copyright (c) 2015 Bartłomiej Kamiński",
-      "reviewed_by": "owner",
-      "reviewed_at": "2026-08-08"
-    },
-    {
       "heading": "lopdf 0.44.0 — MIT",
       "crates": [
         {
