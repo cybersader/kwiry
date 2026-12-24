@@ -122,7 +122,7 @@ describe("search v1 lookup", () => {
     const snapshot = await session().page("lime sparrow", new AbortController().signal);
     expect({ snapshot, repeatedReads: secondRead.mock.calls.length }).toEqual({
       snapshot: { roomLabel: "Lime", rows: [{ noteRef: "opaque-sparrow", path: "Lime/Sparrow.md", title: "Sparrow",
-        excerpt: "a **literal** leaf" }], continuation: "opaque-next", status: "Showing 1 result.", notice: NOTICE },
+        excerpt: "a **literal** leaf" }], continuation: "opaque-next", status: "Showing 1 result from one folder.", notice: NOTICE },
       repeatedReads: 0,
     });
     for (const get of [...Object.values(fields), ...Object.values(room), ...Object.values(boundary)]) {

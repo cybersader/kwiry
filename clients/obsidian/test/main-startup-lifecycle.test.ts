@@ -610,7 +610,7 @@ const CURSOR = "opaque-continuation-marmot";
 const REF = "opaque-note-marmot";
 const PATH = "Saffron/Field Log.md";
 const EXCERPT = "<img src=x> **cobalt marmot**";
-const IDLE = "Type one or more words, then choose Search. Your workspace looks for notes that contain those words.";
+const IDLE = "Type one or more words, then choose Search. Your workspace looks for notes with those words, but may not search every folder.";
 const RAW = "private-stub-error-marmot";
 const HIT = { ref: REF, path: PATH, title: "Field Log", excerpt: EXCERPT };
 const firstRoom = { ref: "room-saffron", label: "<Saffron>" };
@@ -985,14 +985,14 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     expect(contentEl.text).not.toContain(NOTICE);
     contentEl.find("form").fire("submit");
     await settled();
-    expect(contentEl.find("h3").text).toBe(firstRoom.label);
+    expect(contentEl.find("h3").text).toBe(`Folder: ${firstRoom.label}`);
     expect(contentEl.all("li")).toEqual([]);
     expect(contentEl.find("p", NOTICE).attrs.role).toBe("status");
     expect(contentEl.find("button", "Next page").hidden).toBe(false);
     expect(host.search).toHaveBeenCalledTimes(1);
     contentEl.find("button", "Next page").fire("click");
     await settled();
-    expect(contentEl.find("h3").text).toBe(firstRoom.label);
+    expect(contentEl.find("h3").text).toBe(`Folder: ${firstRoom.label}`);
     // Reference equality is not meaningful, so nothing is deduplicated.
     expect(contentEl.all("li").map((li) => li.find("button").text)).toEqual(["Field Log", "Alder", "Field Log"]);
     const excerpt = contentEl.all("li")[0]?.children.at(-1);
@@ -1003,7 +1003,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     expect(contentEl.all("img")).toHaveLength(0);
     contentEl.find("button", "Next page").fire("click");
     await settled();
-    expect(contentEl.find("h3").text).toBe(secondRoom.label);
+    expect(contentEl.find("h3").text).toBe(`Folder: ${secondRoom.label}`);
     expect(contentEl.all("li")).toHaveLength(1);
     expect(contentEl.text).toContain(hitTwin.path);
     expect(contentEl.text).not.toContain(PATH);
@@ -1033,10 +1033,10 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   it.each([
-    [[page({ items: [] })], "No notes matched your search. Check the spelling, or try fewer or different words."],
-    [[page({ items: [], next: CURSOR }), page({ items: [] })], "There are no more results."],
-    [[page(), page({ items: [HIT, hitTwin] })], "Showing 2 results."],
-  ])("says what the last page amounts to and shows no heading over nothing (%#)", async (pages, message) => {
+    [[page({ items: [] })], "No notes in this folder matched your search. Other folders may not have been searched. Check the spelling, or try fewer or different words."],
+    [[page({ items: [], next: CURSOR }), page({ items: [] })], "No notes in this folder matched your search. There are no more pages."],
+    [[page(), page({ items: [HIT, hitTwin] })], "Showing 2 results from one folder."],
+  ])("says what the last page amounts to and names its folder, even when it is empty (%#)", async (pages, message) => {
     const host = scriptedHost();
     for (const each of pages) host.search.mockResolvedValueOnce({ ...each, next: each === pages.at(-1) ? null : CURSOR });
     const plugin = await startedHost();
@@ -1047,7 +1047,50 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     await settled();
     expect(modal.contentEl.find("p", message)).toBeDefined();
     expect(modal.contentEl.find("p", NOTICE)).toBeDefined();
-    expect(modal.contentEl.find("h3").hidden).toBe(modal.contentEl.all("li").length === 0);
+    expect(modal.contentEl.find("h3")).toMatchObject({ hidden: false, text: `Folder: ${firstRoom.label}` });
+    plugin.onunload();
+  });
+
+  it.each([
+    [[HIT], "Showing 1 result."],
+    [[], "This search found no notes. Other folders may not have been searched. Check the spelling, or try fewer or different words."],
+  ])("uses neutral wording when the host gives its folder no readable name (%#)", async (items, message) => {
+    const host = scriptedHost();
+    host.search.mockResolvedValueOnce(page({ room: { ref: "room-blank", label: " " }, items }));
+    const plugin = await startedHost();
+    const modal = await openHost();
+    submit(modal, QUERY);
+    await settled();
+    expect(modal.contentEl.find("p", message)).toBeDefined();
+    expect(modal.contentEl.find("h3")).toMatchObject({ hidden: true, text: "" });
+    plugin.onunload();
+  });
+
+  it("words a refusal by whether this dialog had shown results, and clears it either way", async () => {
+    const host = scriptedHost();
+    const denied = { code: "access_denied", family: "access_denied", message: RAW };
+    const plugin = await startedHost();
+    for (const [answers, message] of [
+      [[], "You do not have access to search here."],
+      [[page({ items: [] })], "You do not have access to search here."],
+      [[page()], "You no longer have access to these results."],
+    ] as const) {
+      const modal = await openHost();
+      for (const answer of answers) {
+        host.search.mockResolvedValueOnce(answer);
+        submit(modal, QUERY);
+        await settled();
+      }
+      host.search.mockRejectedValueOnce(denied);
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.find("p").textContent).toBe(message);
+      expect(modal.contentEl.all("li")).toHaveLength(0);
+      expect(modal.contentEl.text).not.toContain(NOTICE);
+      expect(modal.contentEl.text).not.toContain(firstRoom.label);
+      expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
+      modal.close();
+    }
     plugin.onunload();
   });
 
@@ -1130,7 +1173,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     submit(modal, "hostile");
     await settled();
     const { contentEl } = modal;
-    expect(contentEl.find("h3").textContent).toBe("</h3><b>Blue</b>");
+    expect(contentEl.find("bdi").textContent).toBe("</h3><b>Blue</b>");
     expect(contentEl.find("button", hostile.title).children).toHaveLength(0);
     expect(contentEl.find("#text", hostile.excerpt).children).toHaveLength(0);
     for (const tag of ["img", "script", "b", "a"]) expect(contentEl.all(tag)).toHaveLength(0);
@@ -1154,7 +1197,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     await settled();
     const { contentEl } = modal;
     const fields: Array<[HostElement, string]> = [
-      [contentEl.find("h3"), room.label],
+      [contentEl.find("bdi"), room.label],
       [contentEl.find("button", item.title), item.title],
       [contentEl.find("div", item.path), item.path],
       [contentEl.all("li")[0]!.children.at(-1)!, item.excerpt],
@@ -1177,7 +1220,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   it.each([
-    [page({ state: "ready", items: [], next: CURSOR }), "This page has no results. Choose Next page to keep looking."],
+    [page({ state: "ready", items: [], next: CURSOR }), "No notes in this folder matched your search. Choose Next page to keep looking."],
     [page({ state: "building", items: [], next: CURSOR }), "Search is still getting ready. Try again soon."],
     [page({ state: "unavailable", items: [], next: CURSOR }), "Search is not available right now. Try again in a moment."],
     [page({ state: "not_enabled", items: [], next: CURSOR }), "Search is turned off by policy."],
@@ -1218,8 +1261,8 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     ["not_enabled", undefined, "Search is turned off by your organization."],
     ["conflict", undefined, "Something changed during the search. Search again."],
     ["read_only", undefined, "This workspace is read-only right now."],
-    ["declined", undefined, "Showing 1 result."],
-    ["cancelled", undefined, "Showing 1 result."],
+    ["declined", undefined, "Showing 1 result from one folder."],
+    ["cancelled", undefined, "Showing 1 result from one folder."],
     // Unknown codes are handled by their family, then as unavailable.
     ["search_unavailable", undefined, "Search is not available right now. Try again in a moment."],
     ["future_cursor_code", "invalidated", "These results expired. Search again."],
@@ -1524,7 +1567,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     await settled();
     for (const modal of [one, two]) {
       expect(modal.contentEl.all("li")).toHaveLength(0);
-      expect(modal.contentEl.all("h3")[0]?.textContent).toBe("");
+      expect(modal.contentEl.all("h3")[0]?.text).toBe("");
       expect(modal.contentEl.text).not.toContain(NOTICE);
       expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
       expect(modal.contentEl.find("p", message)).toBeDefined();

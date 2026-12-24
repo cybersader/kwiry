@@ -7,7 +7,9 @@ import type { HostSearchAccess } from "./backends/host-search-backend";
 import { markTypedWords } from "./excerpt";
 import {
   HOST_SEARCH_IDLE,
+  HOST_SEARCH_NO_ACCESS,
   HOST_SEARCH_TITLE,
+  hasFolderName,
   hostInvalidationMessage,
   hostSearchFailure,
   hostSearchPageStatus,
@@ -26,6 +28,8 @@ export class HostSearchModal extends Modal {
   private operation: AbortController | null = null;
   private activeQuery: string | null = null;
   private displayed: HostSearchPage | null = null;
+  /** Whether this dialog has shown any result, which decides how a refusal is worded. */
+  private resultsShown = false;
   private renderRevision = 0;
   /** The title buttons on screen, in order, for the arrow keys. */
   private rowButtons: HTMLElement[] = [];
@@ -157,7 +161,7 @@ export class HostSearchModal extends Modal {
     const pageControls = this.contentEl.createEl("fieldset", { cls: "kwiry-host-search-page" });
     // Every element holding service-supplied text isolates its direction, so
     // embedded bidirectional controls cannot reorder the text around it.
-    const room = pageControls.createEl("h3", { attr: { dir: "auto" } });
+    const room = pageControls.createEl("h3");
     const results = pageControls.createEl("ul", { cls: "kwiry-host-search-results" });
     const next = pageControls.createEl("button", { text: "Next page", attr: { type: "button" } });
     next.hidden = true;
@@ -170,13 +174,19 @@ export class HostSearchModal extends Modal {
     if (!this.view) return;
     const { notice, room, results, next } = this.view;
     notice.textContent = page?.notice ?? "";
-    room.textContent = page?.roomLabel ?? "";
-    // A heading over an empty page would read as a result.
-    room.hidden = !page || page.roomLabel === null || page.rows.length === 0;
+    // The folder is named on an empty page too: that is where nothing was found.
+    const folder = page?.roomLabel ?? null;
+    room.empty();
+    room.hidden = !hasFolderName(folder);
+    if (hasFolderName(folder)) {
+      room.appendText("Folder: ");
+      room.createEl("bdi", { text: folder, attr: { dir: "auto" } });
+    }
     results.empty();
     this.rowButtons = [];
     next.hidden = page === null || page.continuation === null;
     if (!page) return;
+    if (page.rows.length > 0) this.resultsShown = true;
     for (const [index, row] of page.rows.entries()) {
       const item = results.createEl("li");
       const button = item.createEl("button", { text: row.title, attr: { type: "button", dir: "auto" } });
@@ -257,11 +267,11 @@ export class HostSearchModal extends Modal {
       this.draw({ ...this.displayed, continuation: null });
     }
     if (failure.action === "discard_result" && index !== undefined && this.displayed) {
-      const rows = this.displayed.rows.filter((_, i) => i !== index);
-      const status = hostSearchPageStatus(rows.length, this.displayed.continuation !== null, true);
-      this.draw({ ...this.displayed, rows, status });
+      const page = { ...this.displayed, rows: this.displayed.rows.filter((_, i) => i !== index) };
+      this.draw({ ...page, status: hostSearchPageStatus(page, true) });
     }
-    this.setStatus(failure.message ?? this.displayed?.status ?? HOST_SEARCH_IDLE, focus && failure.message !== undefined);
+    const message = failure.action === "access_lost" && !this.resultsShown ? HOST_SEARCH_NO_ACCESS : failure.message;
+    this.setStatus(message ?? this.displayed?.status ?? HOST_SEARCH_IDLE, focus && message !== undefined);
   }
 
   private setStatus(text: string, focus = false): void {

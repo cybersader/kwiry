@@ -25,9 +25,11 @@ export const HOST_SEARCH_NOT_OFFERED =
   "This workspace does not offer a search that Kwiry can use. You can choose another kind of search in Kwiry's settings.";
 export const HOST_SEARCH_STARTING = "Search is starting…";
 export const HOST_SEARCH_ACCESS_LOST = "You no longer have access to these results.";
-/** Also says which kind of search this is: words, looked up by the workspace. */
+/** A refusal before any result was shown: nothing is known to have been lost. */
+export const HOST_SEARCH_NO_ACCESS = "You do not have access to search here.";
+/** Also says which kind of search this is: words, looked up by the workspace, perhaps in one folder only. */
 export const HOST_SEARCH_IDLE =
-  "Type one or more words, then choose Search. Your workspace looks for notes that contain those words.";
+  "Type one or more words, then choose Search. Your workspace looks for notes with those words, but may not search every folder.";
 export const HOST_SEARCH_UNAVAILABLE = "Search is not available right now. Try again in a moment.";
 export const HOST_SEARCH_EXPIRED = "These results expired. Search again.";
 export const HOST_SEARCH_WITHDRAWN = "Search is no longer available here.";
@@ -36,13 +38,27 @@ export const HOST_RESULT_UNAVAILABLE = "That note is no longer available.";
 const KNOWN_STATES = ["ready", "building", "unavailable", "not_enabled"] as const;
 type KnownState = typeof KNOWN_STATES[number];
 
-/// What a page of results amounts to. `later` marks a page after the first,
-/// where an empty page says nothing about the pages before it.
-export function hostSearchPageStatus(count: number, hasNext: boolean, later: boolean): string {
-  if (count > 0) return `Showing ${count} ${count === 1 ? "result" : "results"}.`;
-  if (hasNext) return "This page has no results. Choose Next page to keep looking.";
-  return later ? "There are no more results."
-    : "No notes matched your search. Check the spelling, or try fewer or different words.";
+/// What a page of results amounts to. Each page covers one folder, and the host
+/// does not say which others it searched or how it sorted, so this never claims
+/// that everything was searched or that the best match is first. `later` marks a
+/// page after the first.
+export function hostSearchPageStatus(
+  { rows, roomLabel, continuation }: Pick<HostSearchPage, "rows" | "roomLabel" | "continuation">,
+  later: boolean,
+): string {
+  const folder = hasFolderName(roomLabel);
+  if (rows.length > 0) {
+    return `Showing ${rows.length} ${rows.length === 1 ? "result" : "results"}${folder ? " from one folder" : ""}.`;
+  }
+  const nothing = folder ? "No notes in this folder matched your search." : "This search found no notes.";
+  if (continuation !== null) return `${nothing} Choose Next page to keep looking.`;
+  if (later) return `${nothing} There are no more pages.`;
+  return `${nothing} Other folders may not have been searched. Check the spelling, or try fewer or different words.`;
+}
+
+/// A host may name no folder, or name it with nothing readable.
+export function hasFolderName(roomLabel: string | null): roomLabel is string {
+  return roomLabel !== null && roomLabel.trim() !== "";
 }
 
 /** Search codes beyond the shared base, each with its family. */
@@ -166,12 +182,12 @@ function decodePage(value: unknown, later: boolean): HostSearchPage {
       rows.push({ noteRef: ref, path, title, excerpt });
     }
   }
+  const label = typeof roomLabel === "string" ? roomLabel : null;
   const status = known === "not_enabled" ? `Search is turned off by ${decidingLevelLabel(decidedBy)}.`
     : known === "building" ? "Search is still getting ready. Try again soon."
-      : known === "ready" ? hostSearchPageStatus(rows.length, next !== null, later)
+      : known === "ready" ? hostSearchPageStatus({ rows, roomLabel: label, continuation: next }, later)
         : HOST_SEARCH_UNAVAILABLE;
-  return { roomLabel: typeof roomLabel === "string" ? roomLabel : null,
-    rows, continuation: next, status, notice: NOTICE };
+  return { roomLabel: label, rows, continuation: next, status, notice: NOTICE };
 }
 
 export interface HostSearchFailure {
