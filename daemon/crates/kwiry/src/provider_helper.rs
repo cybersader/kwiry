@@ -310,18 +310,48 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     // reopen the directory while that work still writes to it.
     std::mem::forget(lock_data_dir(&data_dir).await?);
     let store = tokio::task::spawn_blocking(move || open_store(&data_dir, model)).await??;
-    let (listener, bound) = bind_socket(&socket).await?;
+    serve_store(store, &socket).await
+}
+
+/// Ensures [`ProviderStore::close`] runs on any deliberate exit path once
+/// embedding has started, clearing the current attempt marker.
+struct CloseOnDrop(Store);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+#[cfg(test)]
+static AFTER_RESUME: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+async fn serve_store(store: ProviderStore, socket: &Path) -> Result<()> {
+    let (listener, bound) = bind_socket(socket).await?;
+    // Before embedding starts: a stop from here on is a deliberate exit that
+    // runs `close`, never a death that counts against the partition.
+    let shutdown = crate::server::ShutdownSignal::install();
+    let store = Arc::new(store);
+    let _close = CloseOnDrop(Arc::clone(&store));
     store.resume_embedding();
+    #[cfg(test)]
+    if let Some(hook) = AFTER_RESUME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        hook();
+    }
     eprintln!(
         "provider helper (experimental) pid {} listening on {} (retrieval: {})",
         std::process::id(),
         socket.display(),
         wire::retrieval(store.semantic_enabled()).join(", ")
     );
-    let store = Arc::new(store);
     let service = router(Arc::clone(&store)).into_make_service_with_connect_info::<PeerUid>();
     let result = axum::serve(listener, service)
-        .with_graceful_shutdown(crate::server::shutdown_signal())
+        .with_graceful_shutdown(shutdown.wait())
         .await;
     // This exit is deliberate, whatever is still being embedded.
     store.close();
@@ -1032,5 +1062,232 @@ mod tests {
         assert_eq!(percent_decode("a%2"), None);
         assert_eq!(percent_decode("a%zz"), None);
         assert_eq!(percent_decode("%FF"), None);
+    }
+
+    const STARTUP_CHILD_DIR: &str = "KWIRY_PROVIDER_HELPER_STARTUP_CHILD";
+
+    struct FakeEmbedder {
+        profile: kwiry_core::EmbeddingProfile,
+        gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl FakeEmbedder {
+        fn new(gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>) -> Self {
+            Self {
+                profile: kwiry_core::EmbeddingProfile {
+                    schema_version: 1,
+                    model_id: "fake-test".to_owned(),
+                    artifact: "fake".to_owned(),
+                    precision: "f32".to_owned(),
+                    dimensions: 4,
+                    max_tokens: 128,
+                    query_prefix: String::new(),
+                    passage_prefix: String::new(),
+                    pooling: "mean".to_owned(),
+                    normalized: true,
+                    runtime: "fake".to_owned(),
+                },
+                gate,
+            }
+        }
+    }
+
+    impl kwiry_core::Embedder for FakeEmbedder {
+        fn profile(&self) -> &kwiry_core::EmbeddingProfile {
+            &self.profile
+        }
+
+        fn embed_passages(&mut self, texts: &[String]) -> kwiry_core::Result<Vec<Vec<f32>>> {
+            if let Some((entered, resume)) = self.gate.take() {
+                let _ = entered.send(());
+                let _ = resume.recv();
+            }
+            Ok(vec![vec![1.0, 0.0, 0.0, 0.0]; texts.len()])
+        }
+
+        fn embed_query(&mut self, _text: &str) -> kwiry_core::Result<Vec<f32>> {
+            Ok(vec![1.0, 0.0, 0.0, 0.0])
+        }
+    }
+
+    fn has_embedding_attempts(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if has_embedding_attempts(&path) {
+                    return true;
+                }
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "embedding-attempts")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    #[ignore = "child process of repeated_sigterm_during_startup_does_not_disable_semantic"]
+    fn startup_sigterm_child() {
+        let Some(root) = std::env::var_os(STARTUP_CHILD_DIR) else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (_resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let mut first = Some(FakeEmbedder::new(Some((entered_tx, resume_rx))));
+        let store = kwiry_core::ProviderStore::open_with_semantic(
+            &root.join("data"),
+            Box::new(FakeEmbedder::new(None)),
+            Box::new(move || {
+                Ok(Box::new(
+                    first.take().unwrap_or_else(|| FakeEmbedder::new(None)),
+                ))
+            }),
+        )
+        .unwrap();
+        let ready = root.join("ready");
+        let sent = root.join("sent");
+        *super::AFTER_RESUME.lock().unwrap() = Some(Box::new(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("embedding worker started");
+            std::fs::write(&ready, b"").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !sent.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "parent never sent SIGTERM"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(super::serve_store(store, &root.join("run/provider.sock")))
+            .unwrap();
+    }
+
+    /// Repeated SIGTERM during start-up, after the socket is bound and
+    /// embedding has started but before `axum::serve` begins, must exit
+    /// cleanly, clear the embedding attempt marker, and never disable
+    /// semantic search for the generation.
+    #[test]
+    fn repeated_sigterm_during_startup_does_not_disable_semantic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let run = root.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        {
+            let store = kwiry_core::ProviderStore::open(&data).unwrap();
+            store
+                .begin("p", 1, kwiry_core::ProviderFeedMode::Full)
+                .unwrap();
+            let body = b"quokka habitat\n";
+            store
+                .put("p", "a", &kwiry_core::hex_sha256(body), "a.md", body)
+                .unwrap();
+            store.checkpoint("p", 1).unwrap();
+            store.commit("p").unwrap();
+        }
+
+        for round in 0..4 {
+            let ready = root.path().join("ready");
+            let sent = root.path().join("sent");
+            let _ = std::fs::remove_file(&ready);
+            let _ = std::fs::remove_file(&sent);
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "provider_helper::tests::startup_sigterm_child",
+                ])
+                .env(STARTUP_CHILD_DIR, root.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !ready.exists() {
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "round {round}: child exited before embedding started"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "round {round}: child never reached startup embedding window"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            // SAFETY: kill only signals our own child process.
+            assert_eq!(
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+                0
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::fs::write(&sent, b"").unwrap();
+
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "round {round}: child did not exit after SIGTERM"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert!(
+                status.success(),
+                "round {round}: startup SIGTERM killed child uncleanly: {status}"
+            );
+            assert!(
+                !has_embedding_attempts(&data),
+                "round {round}: startup SIGTERM left embedding-attempts behind"
+            );
+            assert!(
+                !run.join("provider.sock").exists(),
+                "round {round}: startup SIGTERM left socket behind"
+            );
+        }
+
+        // Semantic search for this generation must still work after 4 startup stops.
+        let store = kwiry_core::ProviderStore::open_with_semantic(
+            &data,
+            Box::new(FakeEmbedder::new(None)),
+            Box::new(|| Ok(Box::new(FakeEmbedder::new(None)))),
+        )
+        .unwrap();
+        store.resume_embedding();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let semantic = store.status("p").unwrap().semantic.unwrap();
+            if semantic.state == ProviderState::Ready {
+                assert_eq!(semantic.pending_notes, 0);
+                break;
+            }
+            assert_ne!(
+                semantic.state,
+                ProviderState::Unavailable,
+                "repeated startup SIGTERM disabled semantic search"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "semantic did not finish embedding: {semantic:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        store.close();
     }
 }
