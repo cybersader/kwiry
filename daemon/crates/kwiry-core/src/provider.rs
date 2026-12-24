@@ -3039,7 +3039,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> ProviderResult<fs::File> {
 }
 
 pub fn hex_sha256(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::encode_lower_hex(&Sha256::digest(bytes))
 }
 
 fn owner_tag(partition: &str) -> String {

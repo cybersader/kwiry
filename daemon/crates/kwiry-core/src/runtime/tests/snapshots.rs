@@ -859,7 +859,7 @@ fn same_count_stale_partition_is_replaced_before_certifying_new_label() {
     assert_eq!(answer.hits.len(), 1);
     assert_eq!(
         answer.hits[0].require_content_sha256().unwrap().as_str(),
-        format!("{:x}", Sha256::digest(b"violets"))
+        crate::hex_sha256(b"violets")
     );
 }
 

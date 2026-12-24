@@ -389,7 +389,7 @@ describe("the tracked MIT notice pins", () => {
   it("agrees with the vendored crates, fixed derived data, the bundle, and both inventories", async () => {
     const { findings, checkedCrates, checkedFixedDerivedData } = await verifyMitNotices();
     expect(findings).toEqual([]);
-    expect(checkedCrates).toBe(10);
+    expect(checkedCrates).toBe(9);
     expect(checkedFixedDerivedData).toBe(1);
   });
 
@@ -496,7 +496,6 @@ describe("the tracked MIT notice pins", () => {
         "LICENSE",
         "LICENSE",
         "LICENSE",
-        "LICENSE",
         "LICENSE-MIT",
         "LICENSE-MIT.md",
         "LICENSE.md",
@@ -581,6 +580,6 @@ describe("the tracked MIT notice pins", () => {
       expect(notices, `roll-up line for ${license} does not match the inventory`)
         .toContain(`- ${license}: ${crates.join(", ")}.`);
     }
-    expect(covered).toBe(95);
+    expect(covered).toBe(90);
   });
 });

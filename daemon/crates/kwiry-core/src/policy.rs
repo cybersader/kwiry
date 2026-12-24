@@ -239,7 +239,7 @@ pub fn extraction_policy_fingerprint() -> &'static str {
                 format!("{}={}", format.as_str(), profile.as_str()).as_bytes(),
             );
         }
-        format!("{:x}", digest.finalize())
+        crate::encode_lower_hex(&digest.finalize())
     })
 }
 
@@ -347,7 +347,7 @@ fn identity_for_material(
         &mut digest,
         format!("extractor={extractor_version}").as_bytes(),
     );
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 /// The digest [`identity_for_material`] produces for material this build does
@@ -440,7 +440,7 @@ mod tests {
                     format!("{}={}", format.as_str(), profile.as_str()).as_bytes(),
                 );
             }
-            format!("{:x}", digest.finalize())
+            crate::encode_lower_hex(&digest.finalize())
         }
 
         let mut none = BTreeMap::new();

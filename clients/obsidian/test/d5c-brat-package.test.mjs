@@ -145,8 +145,7 @@ describe("D5C BRAT package", () => {
       generated: { trie_nodes: 9854, trie_edges: 9853 },
     });
     expect(rustDependencies).not.toContain("markup5ever");
-    expect(rustDependencies).toContain("generic-array 0.14.7 — MIT");
-    expect(rustDependencies).toContain("Copyright (c) 2015 Bartłomiej Kamiński");
+    expect(rustDependencies).not.toContain("generic-array");
     expect(rustDependencies).toContain(
       "pulldown-cmark 0.13.4 and pulldown-cmark-escape 0.11.0 — MIT",
     );
@@ -183,7 +182,7 @@ describe("D5C BRAT package", () => {
       target: "wasm32-unknown-unknown",
       features: ["internal-d5c-preview"],
     });
-    expect(tracked.dependencies).toHaveLength(95);
+    expect(tracked.dependencies).toHaveLength(90);
     // Every crate here must have a verbatim notice in licenses/Rust-DEPENDENCY-LICENSES.md,
     // because MIT is the one release license in this graph that carries no shared file.
     // The DOCX and PDF waves both grew this list without the gate running, which is how
@@ -191,7 +190,6 @@ describe("D5C BRAT package", () => {
     expect(tracked.dependencies.filter(({ release_license: license }) => license === "MIT"))
       .toEqual([
         expect.objectContaining({ name: "ecb", version: "0.2.0" }),
-        expect.objectContaining({ name: "generic-array", version: "0.14.7" }),
         expect.objectContaining({ name: "lopdf", version: "0.44.0" }),
         expect.objectContaining({ name: "nom", version: "8.0.0" }),
         expect.objectContaining({ name: "pulldown-cmark", version: "0.13.4" }),

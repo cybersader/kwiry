@@ -309,7 +309,7 @@ pub(crate) fn partition_id(resource: &ResourceKey) -> String {
     update_component(&mut digest, resource.tenant_id.as_bytes());
     update_component(&mut digest, resource.vault_id.as_bytes());
     update_component(&mut digest, resource.room_id.as_bytes());
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 pub(crate) fn partition_index_dir(partitions_dir: &Path, resource: &ResourceKey) -> PathBuf {
@@ -336,6 +336,15 @@ mod tests {
         assert_ne!(
             partition_id(&first),
             partition_id(&ResourceKey::new("other", "vault", "room"))
+        );
+    }
+
+    #[test]
+    fn partition_id_is_pinned() {
+        let resource = ResourceKey::new("tenant", "vault", "room");
+        assert_eq!(
+            partition_id(&resource),
+            "51ebc49a389f49eae55cbf39b7ed307d107d13e757090e5c2efa028dc01efc24"
         );
     }
 
