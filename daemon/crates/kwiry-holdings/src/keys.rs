@@ -403,3 +403,14 @@ pub fn verify_keyset(
     }
     Ok(next)
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn okp_thumbprint_is_pinned() {
+        assert_eq!(
+            super::okp_thumbprint("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"),
+            "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k"
+        );
+    }
+}

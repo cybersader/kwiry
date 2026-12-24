@@ -290,7 +290,6 @@ function selectReleaseLicense(candidate) {
     return "Unlicense";
   }
   const mitVersions = {
-    "generic-array": "0.14.7",
     ecb: "0.2.0",
     lopdf: "0.44.0",
     nom: "8.0.0",

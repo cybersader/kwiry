@@ -485,10 +485,7 @@ pub fn source_key(vault_id: &str, path: &str) -> String {
 }
 
 pub fn room_source_key(vault_id: &str, room: Option<&str>, path: &str) -> String {
-    format!(
-        "{:x}",
-        identity_digest(vault_id, room, path, None).finalize()
-    )
+    crate::encode_lower_hex(&identity_digest(vault_id, room, path, None).finalize())
 }
 
 fn identity_digest(
@@ -739,7 +736,7 @@ pub(crate) fn chunk_id(
         };
         digest[0] = (digest[0] & 0x3f) | tag;
     }
-    format!("{digest:x}")
+    crate::encode_lower_hex(&digest)
 }
 
 #[cfg(feature = "native")]
@@ -760,7 +757,7 @@ fn update_component(digest: &mut Sha256, bytes: &[u8]) {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::encode_lower_hex(&Sha256::digest(bytes))
 }
 
 mod frontmatter_abi {
@@ -1594,6 +1591,98 @@ views:
         assert_eq!(
             serde_json::from_str::<SourceDescriptor>(&encoded).unwrap(),
             descriptor
+        );
+    }
+
+    #[test]
+    fn source_hashes_keys_and_chunk_ids_are_pinned() {
+        assert_eq!(
+            hex_digest(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_digest(b"286"),
+            "00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+        );
+
+        let empty =
+            prepare_source_buffer(&descriptor("empty.md", SourceFormat::Markdown, b""), b"")
+                .unwrap();
+        assert_eq!(
+            empty.content_hash.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        let leading_zero = prepare_source_buffer(
+            &descriptor("zero.md", SourceFormat::Markdown, b"286"),
+            b"286",
+        )
+        .unwrap();
+        assert_eq!(
+            leading_zero.content_hash.as_deref(),
+            Some("00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60")
+        );
+
+        assert_eq!(
+            source_key("a", "note.md"),
+            "592000aef1aa6b5df19156a34feea7fd42edd28f240ee0ccaf538dd68ce26244"
+        );
+        assert_eq!(
+            room_source_key("a", Some("room-1"), "note.md"),
+            "0ac562aa8bfc8ec66d3a35f08ee2d4f8e958035f01d1fbd02bd8e7a57947da2a"
+        );
+
+        let heading = vec!["Heading".to_owned()];
+        assert_eq!(
+            chunk_id("vault", Some("room-1"), "a.md", &heading, 0, None),
+            "1970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Primary)
+            ),
+            "1970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Supporting)
+            ),
+            "5970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Latent)
+            ),
+            "9970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                None,
+                "a.md",
+                &heading,
+                49,
+                Some(ContentRole::Primary)
+            ),
+            "00cdfb32be08e535ec165196c3fc47f29cc6a2f3fce5c64dad25919b550a559a"
         );
     }
 }

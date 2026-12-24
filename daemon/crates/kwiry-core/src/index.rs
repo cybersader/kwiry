@@ -972,7 +972,7 @@ fn property_text_term(value: &str) -> String {
     if normalized.len() <= MAX_RAW_PROPERTY_TOKEN_BYTES {
         normalized
     } else {
-        format!("kwiry-long-{:x}", Sha256::digest(normalized.as_bytes()))
+        format!("kwiry-long-{}", crate::hex_sha256(normalized.as_bytes()))
     }
 }
 
@@ -1123,7 +1123,7 @@ fn hash_components(domain: &[u8], components: &[&[u8]]) -> String {
     for component in components {
         update_digest_component(&mut digest, component);
     }
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 fn escape_json_pointer_component(component: &str) -> String {
@@ -2002,5 +2002,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn property_term_digests_are_pinned() {
+        assert_eq!(
+            property_name_term("priority"),
+            "6423c2e48bed6c088a4676fd5f3d8db251dd61f50e501fd3d3476b45ad003e84"
+        );
+        assert_eq!(
+            property_path_term("priority", "/items/0"),
+            "b8e4d5df103a52cd865c17b588c21179a95f3741c169da4c9b1de2aa46588de3"
+        );
+        assert_eq!(
+            property_exact_term("priority", &PropertyValue::I64(7)),
+            "00e6844c8c7b770e4e35739cf891f6232c756ffc56e7eab66cccb67fed5ff84e"
+        );
+        assert_eq!(
+            property_path_exact_term(
+                "priority",
+                "/items/0",
+                &PropertyValue::String("alpha".to_owned()),
+            ),
+            "b2ff50b5f787d08a0dcddce8bb167e9167671ae26a2538f07249beeb68715048"
+        );
+        assert_eq!(
+            property_text_term(&"a".repeat(65)),
+            "kwiry-long-635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"
+        );
     }
 }
