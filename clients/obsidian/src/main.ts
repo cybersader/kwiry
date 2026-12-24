@@ -102,10 +102,7 @@ const DERIVED_DATA_DELETE_FAILED =
 
 export default class KwiryPlugin extends Plugin {
   settings: KwiryPluginSettings = DEFAULT_SETTINGS;
-  // The daemon uses desktop loopback transport and a local token file, not the vault adapter.
-  readonly daemonBackendAvailable = Platform.isDesktopApp
-    && typeof requestUrl === "function"
-    && hasDaemonTokenFileSupport();
+  private daemonSupport: boolean | null = null;
   /** The Obsidian mobile app itself. A browser tab reports a desktop app, even in its phone layout. */
   readonly mobileApp = Platform.isMobileApp;
   hoverPreviewSource: string | null = null;
@@ -126,6 +123,10 @@ export default class KwiryPlugin extends Plugin {
   private inPluginCacheActive = false;
   /** Owns every persistent cache store this page opens, and deletes the cache. */
   private cacheCustody: InPluginCacheCustody | null = null;
+  /** This page gave an in-plugin backend the persistent cache, so there may be stores to close. */
+  private cacheOffered = false;
+  /** A deletion the policy asked for that waits until Kwiry stops using host search. */
+  private heldDeletion: DerivedDataDeletionReason | null = null;
   /** Deletions run one after another, never two at once. */
   private derivedDataDeletion: Promise<void> = Promise.resolve();
   /** Settles when `onload` has finished, so a deletion never records into half-loaded settings. */
@@ -156,6 +157,14 @@ export default class KwiryPlugin extends Plugin {
     defaultMode: () => this.settings.defaultMode,
   });
 
+  /// The daemon uses desktop loopback transport and a local token file, not the vault adapter.
+  /// The check loads Node modules, so it runs once, when the answer is first needed.
+  get daemonBackendAvailable(): boolean {
+    return this.daemonSupport ??= Platform.isDesktopApp
+      && typeof requestUrl === "function"
+      && hasDaemonTokenFileSupport();
+  }
+
   get api(): KwirySearchApiV1 {
     return this.publicSearch.api;
   }
@@ -183,8 +192,10 @@ export default class KwiryPlugin extends Plugin {
         // Presence and absence are looked at again at every start and never saved;
         // only a backend a person chose is kept.
         this.backendProfileChosen = storedBackendProfileChosen(storedData);
-        this.settings = loadSettings(storedData, this.daemonBackendAvailable,
-          !this.backendProfileChosen && hostSearchSituation() === "available");
+        const followHost = !this.backendProfileChosen && hostSearchSituation() === "available";
+        // The daemon matters only to an automatic choice without a host, so it is not checked otherwise.
+        this.settings = loadSettings(storedData,
+          this.backendProfileChosen || followHost || this.daemonBackendAvailable, followHost);
         if (this.mobileApp) {
           // The mobile app is only ever a client of host search. Settings can be
           // synced from a desktop, so a saved choice must neither start an index
@@ -230,6 +241,7 @@ export default class KwiryPlugin extends Plugin {
               ? this.cacheCustody?.options(this.requireSourcePolicyHash())
               : undefined;
             this.inPluginCacheActive = cache !== undefined;
+            this.cacheOffered ||= cache !== undefined;
             const activationEpoch = this.activationEpoch;
             return new InPluginLexicalBackend({
               instanceId,
@@ -662,6 +674,14 @@ export default class KwiryPlugin extends Plugin {
   ): void {
     const custody = this.cacheCustody;
     if (custody === null) return;
+    // Looking for a cache loads Node modules. A web page has no local disk of its
+    // own, so while it only searches the host the look waits until another
+    // backend is used. The desktop app deletes at once, whatever it searches.
+    if (this.settings.backendProfile === "host" && !this.cacheOffered && isWebPage()) {
+      this.heldDeletion = reason;
+      return;
+    }
+    this.heldDeletion = null;
     this.derivedDataDeletion = this.derivedDataDeletion.then(async () => {
       await teardown?.catch(() => undefined);
       await this.loadFinished;
@@ -739,6 +759,9 @@ export default class KwiryPlugin extends Plugin {
     const activationEpoch = ++this.activationEpoch;
     const profile = this.settings.backendProfile;
     this.startupTimeline?.beginActivation(profile, activationEpoch);
+    if (profile !== "host" && this.heldDeletion !== null) {
+      this.deleteDerivedDataForPolicy(this.heldDeletion, undefined, pluginEpoch);
+    }
     this.hostActivationFailed = false;
     this.statusRefresh.invalidate();
     this.statusUnsubscribe?.();
@@ -1205,6 +1228,13 @@ function diagnosticProgressMilestone(progress: BackendStatus["progress"]): strin
 function optionalString(value: string): string | null {
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+/// True only for a page served over the web. The desktop app serves its window
+/// from `app:`, and any address this does not know counts as a desktop.
+function isWebPage(): boolean {
+  const protocol = window.location?.protocol;
+  return protocol === "https:" || protocol === "http:";
 }
 
 function desktopVaultRoot(adapter: unknown): string | null {

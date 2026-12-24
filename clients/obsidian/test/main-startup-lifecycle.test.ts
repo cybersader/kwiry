@@ -2408,6 +2408,53 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       plugin.onunload();
     });
 
+    async function startHostSearch(protocol: string | undefined, kind: "present" | "late" = "present") {
+      const host = scriptedHost(kind, { value: "memory_only" });
+      if (protocol !== undefined) Object.assign(window, { location: { protocol } });
+      harness.cacheOnDisk = true;
+      harness.storedData = null;
+      harness.nodeFilesystemAvailable = false;
+      const KwiryPlugin = await loadProductionPlugin();
+      const plugin = new KwiryPlugin();
+      await plugin.onload();
+      harness.layoutReady?.();
+      await settled();
+      return { host, plugin };
+    }
+
+    it.each(["app:", "file:", undefined])("host search in a desktop window (%s) still deletes at start", async (protocol) => {
+      const { plugin } = await startHostSearch(protocol);
+      expect(plugin.settings.backendProfile).toBe("host");
+      await vi.waitFor(() => expect(deletionRecords()).toHaveLength(1), { interval: 5 });
+      expect(harness.cacheOnDisk).toBe(false);
+      plugin.onunload();
+    });
+
+    it.each(["https:", "http:"])("host search in a web page (%s) deletes only once another backend is used", async (protocol) => {
+      const { host, plugin } = await startHostSearch(protocol);
+      expect(plugin.settings.backendProfile).toBe("host");
+      host.changePolicy({ value: "refuse" });
+      await settled();
+      expect({ events: harness.cacheEvents, saved: harness.savedData }).toEqual({ events: [], saved: [] });
+      await plugin.changeBackendProfile("in_plugin");
+      await vi.waitFor(() => expect(deletionRecords()).toEqual([
+        expect.objectContaining({ reason: "policy_refuse" }),
+      ]), { interval: 5 });
+      expect(harness.cacheOnDisk).toBe(false);
+      plugin.onunload();
+    });
+
+    it("a web page that offered the cache before the host arrived deletes at once", async () => {
+      const { host, plugin } = await startHostSearch("https:", "late");
+      await vi.waitFor(() => expect(harness.backendInitializations).toBe(1), { interval: 5 });
+      expect(harness.cachePolicyHashes).toHaveLength(1);
+      host.install();
+      announceProvider();
+      await vi.waitFor(() => expect(harness.cacheEvents).toContain("cache:deleted"), { interval: 5 });
+      expect(plugin.settings.backendProfile).toBe("host");
+      plugin.onunload();
+    });
+
     it("ungoverned desktop keeps the cache and records nothing", async () => {
       const { plugin } = await startInPlugin("late", "absent");
       await vi.waitFor(() => expect(harness.statusBarText).toBe("Kwiry: Ready"), { interval: 5 });
