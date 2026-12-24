@@ -410,6 +410,31 @@ impl ManifestFile {
         previous.clone()
     }
 
+    /// Whether re-reading `file` can only reproduce this row if its bytes still
+    /// hash to `content_hash`: every other input to preparation is unchanged.
+    pub(crate) fn reproducible_from(
+        &self,
+        file: &crate::model::DiscoveredFile,
+        registration_fingerprint: &str,
+    ) -> bool {
+        self.byte_length == file.byte_length
+            && self.mtime_nanos == file.mtime_nanos
+            && self.registration_fingerprint == registration_fingerprint
+            && self.identity_matches()
+    }
+
+    /// `FileIngestOutcome::clean_snapshot_input` for the outcome this row records.
+    pub(crate) fn clean_snapshot_input(&self) -> bool {
+        self.format == SourceFormat::Markdown
+            && self
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+            && self.outcome == ManifestFileOutcome::Indexed
+            && self.warning.is_none()
+            && self.coverage == crate::extract::ExtractionCoverage::IndexedComplete
+    }
+
     pub(crate) fn from_outcome(
         outcome: &FileIngestOutcome,
         registration_fingerprint: &str,

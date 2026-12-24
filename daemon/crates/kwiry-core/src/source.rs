@@ -756,7 +756,7 @@ fn update_component(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
     crate::encode_lower_hex(&Sha256::digest(bytes))
 }
 
