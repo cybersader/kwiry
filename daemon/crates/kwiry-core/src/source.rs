@@ -37,7 +37,7 @@ pub const MAX_PREPARED_CHUNKS_PER_SOURCE: usize = MAX_EXTRACTED_SECTIONS_PER_SOU
 pub const MAX_PREPARED_HEADING_BYTES_PER_SOURCE: usize = MAX_EXTRACTED_HEADING_BYTES_PER_SOURCE;
 /// Titles, aliases and tags rank every passage, so each passage carries them
 /// all. This bounds one note's total: that text times its passages.
-pub const MAX_PASSAGE_METADATA_BYTES_PER_SOURCE: usize = 16 * 1024 * 1024;
+pub const MAX_PASSAGE_METADATA_BYTES_PER_SOURCE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
