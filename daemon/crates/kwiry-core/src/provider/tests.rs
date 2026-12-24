@@ -11,6 +11,16 @@ fn put(store: &ProviderStore, p: &str, id: &str, path: &str, body: &str) {
         .unwrap();
 }
 
+/// Retires `p`, repeating a refused retire as a host would. Windows refuses to
+/// delete a file that a finishing Tantivy thread still has open.
+fn retire(store: &ProviderStore, p: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while let Err(error) = store.retire(p) {
+        assert!(cfg!(windows) && Instant::now() < deadline, "{error:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn names(partitions: &[&str]) -> Vec<String> {
     partitions.iter().map(|p| (*p).to_owned()).collect()
 }
@@ -199,7 +209,7 @@ fn provider_feeds_become_visible_only_at_commit() {
         ProviderErrorCode::NoOpenFeed
     );
 
-    store.retire("p").unwrap();
+    retire(&store, "p");
     assert_eq!(state(&store, "p").0, ProviderState::Unavailable);
 }
 
@@ -650,7 +660,7 @@ fn semantic_search_reads_only_the_asked_partitions() {
     );
 
     // Retiring B changes nothing for A.
-    store.retire("B").unwrap();
+    retire(&store, "B");
     assert_eq!(
         ordered(
             &store,
