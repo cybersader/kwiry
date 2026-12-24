@@ -802,6 +802,35 @@ fn validate_index_dir(index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tantivy names every file of a segment `<32 hex digits>.<component>`, creates
+/// it with `create_new`, and never opens it for writing again. Everything else
+/// in an index directory (`meta.json`, `.managed.json`, lock files) is mutable
+/// or locked by inode and must stay private to its generation.
+fn is_segment_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(id, component)| {
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !component.is_empty()
+        })
+}
+
+/// Shares one immutable segment file with the next generation instead of
+/// copying it. `false` means the caller must copy: the filesystem has no hard
+/// links or refused this one.
+#[cfg(unix)]
+fn link_segment(source: &Path, destination: &Path) -> bool {
+    fs::hard_link(source, destination).is_ok()
+}
+
+/// Windows refuses to delete a file that is mapped through any of its names, so
+/// a segment shared with the generation being served would keep every retired
+/// generation on disk. Copy there.
+#[cfg(not(unix))]
+fn link_segment(_: &Path, _: &Path) -> bool {
+    false
+}
+
 fn copy_tree_contents(source: &Path, destination: &Path, generation_root: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.file_type().is_symlink() {
@@ -811,7 +840,9 @@ fn copy_tree_contents(source: &Path, destination: &Path, generation_root: bool) 
         )));
     }
     if metadata.is_file() {
-        fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        if !(is_segment_file(source) && link_segment(source, destination)) {
+            fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        }
         return Ok(());
     }
     if !metadata.is_dir() {
