@@ -4,7 +4,7 @@
   "features": [
     "internal-d5c-preview"
   ],
-  "notice_bundle_sha256": "045452658ef072dfb80434cfda22472cd4ee5e19d916e4695619b8586ce7d6c8",
+  "notice_bundle_sha256": "09bda231647dcb79182304bdc43d37d4a5d213a2607014d7c4b7dce85fc4ce9b",
   "dependencies": [
     {
       "name": "adler2",
@@ -416,7 +416,7 @@
     },
     {
       "name": "serde_json",
-      "version": "1.0.151",
+      "version": "1.0.154",
       "declared_license": "MIT OR Apache-2.0",
       "release_license": "Apache-2.0"
     },
