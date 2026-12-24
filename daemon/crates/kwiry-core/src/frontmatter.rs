@@ -157,7 +157,7 @@ pub(crate) fn fit_passage_metadata(
         fits
     };
     let bag = properties.make_mut();
-    // Most useful for finding the note first; long descriptions go first.
+    // Kept in this order, so a long description is the first to be left out.
     for name in ["title", "status", "date", "aliases", "tags", "description"] {
         let keep = match bag.get_mut(name) {
             None => continue,
