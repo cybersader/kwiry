@@ -311,6 +311,7 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     std::mem::forget(lock_data_dir(&data_dir).await?);
     let store = tokio::task::spawn_blocking(move || open_store(&data_dir, model)).await??;
     let (listener, bound) = bind_socket(&socket).await?;
+    store.resume_embedding();
     eprintln!(
         "provider helper (experimental) pid {} listening on {} (retrieval: {})",
         std::process::id(),

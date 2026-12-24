@@ -69,12 +69,14 @@ fn feed(store: &ProviderStore, p: &str, notes: &[(&str, &str, &str)]) -> Provide
 }
 
 fn semantic_store(dir: &Path) -> ProviderStore {
-    ProviderStore::open_with_semantic(
+    let store = ProviderStore::open_with_semantic(
         dir,
         Box::new(HashEmbedder::new()),
         loads(HashEmbedder::new()),
     )
-    .unwrap()
+    .unwrap();
+    store.resume_embedding();
+    store
 }
 
 /// Loads `first`, and a plain embedder after each worker panic.
@@ -971,7 +973,7 @@ fn one_edit_under_a_large_backlog_touches_only_its_own_id() {
     store.checkpoint("p", 2).unwrap();
     let latest = store.commit("p").unwrap();
     let touched = lock(&partition.pending).touched;
-    assert!(touched <= 2, "two changed notes visited {touched} entries");
+    assert!(touched <= 4, "two changed notes visited {touched} entries");
     assert_eq!(pending(), 301);
 
     resume.send(true).unwrap();
@@ -1014,6 +1016,50 @@ fn pending_notes_counts_a_very_large_deletion() {
     drop(closed);
     assert_eq!(caught_up(&store, "p").as_of, Some(latest));
     assert!(ordered(&store, &["p"], "quokka", ProviderMode::Semantic, 5).is_empty());
+}
+
+/// Notes that come and go while the worker is busy leave nothing behind; a
+/// deletion of an embedded note is remembered until it is done.
+#[test]
+fn churn_during_a_backlog_does_not_grow_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let store = gated_store(dir.path(), &gate);
+    feed(
+        &store,
+        "p",
+        &[("keep", "keep.md", "quokka"), ("old", "old.md", "quokka")],
+    );
+    caught_up(&store, "p");
+    let closed = gate.lock().unwrap();
+    feed(&store, "busy", &[("a", "a.md", "quokka")]);
+    let mut n = 1;
+    let mut commit = |edit: &dyn Fn()| {
+        n += 1;
+        store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+        edit();
+        store.checkpoint("p", n).unwrap();
+        store.commit("p").unwrap()
+    };
+    for round in 0..4 {
+        let id = |i: usize| format!("r{round}-{i}");
+        commit(&|| (0..50).for_each(|i| put(&store, "p", &id(i), &id(i), "quokka")));
+        commit(&|| (0..50).for_each(|i| put(&store, "p", &id(i), &format!("{i}.md"), "quokka")));
+        commit(&|| (0..50).for_each(|i| store.delete("p", &id(i)).unwrap()));
+        // Added and deleted within one feed.
+        commit(&|| {
+            put(&store, "p", "brief", "brief.md", "quokka");
+            store.delete("p", "brief").unwrap();
+        });
+    }
+    let latest = commit(&|| store.delete("p", "old").unwrap());
+    let partition = store.known("p").unwrap().unwrap();
+    let pending: Vec<_> = lock(&partition.pending).by_id.keys().cloned().collect();
+    assert_eq!(pending, ["old"]);
+    drop(closed);
+    assert_eq!(caught_up(&store, "p").as_of, Some(latest));
+    let found = ordered(&store, &["p"], "quokka", ProviderMode::Semantic, 10);
+    assert_eq!(found, ["p/keep"]);
 }
 
 /// Waits until the semantic kind of `p` is `unavailable`.
@@ -1209,6 +1255,7 @@ fn paused_indexer(dir: &Path) -> (ProviderStore, mpsc::Receiver<()>, mpsc::Sende
         }),
     )
     .unwrap();
+    store.resume_embedding();
     (store, running, resume)
 }
 

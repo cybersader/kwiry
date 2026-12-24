@@ -114,7 +114,15 @@ How it holds:
   SHA-256, a needed file is missing or fails its checksum (Tantivy's CRC-32,
   read in full at every start), the note or passage counts differ, or it was
   written by a build with a different version, index format, preparation,
-  schema, matcher or Unicode data. A temporary read error counts as doubt too.
+  chunking, format extractor, schema, matcher or Unicode data. A temporary read
+  error counts as doubt too, and so does a symlink in place of a directory. If
+  a discarded partition cannot be deleted, the others are served all the same,
+  and `begin(full)` on its name answers `500 internal` until deleting works.
+- The store detects accidental damage, not deliberate edits by the same user.
+- If saving the record fails, `commit` answers `500 internal` and the last
+  commit stays served. A crash then may bring back either of the two, whole.
+  The next `begin` first saves the last commit again, and answers `500
+  internal` until that works.
 - `retire` deletes the record first, and durably. A directory without a record
   is deleted at start, so an interrupted retire is completed. If deleting
   fails, `retire` answers `500 internal` and can be repeated.
@@ -217,7 +225,8 @@ and every commit is also embedded:
   ends the whole process (in the native model runtime, or out of memory) is
   counted in the partition's directory: after three in a row without a
   finished embedding in between, the restarted helper no longer embeds that
-  partition, reports `unavailable` for the kind, and serves keyword search.
+  partition until its next `full` commit, reports `unavailable` for the kind,
+  and serves keyword search. A start that is refused embeds nothing.
   SIGTERM and Ctrl-C are not counted; SIGKILL during an embedding is.
 - **semantic:** the query is embedded once; each asked partition scans its
   eligible notes and ranks by best chunk (cosine-equivalent L2 on normalized
@@ -233,8 +242,8 @@ and every commit is also embedded:
   is loaded. `pendingNotes` counts the distinct notes added, changed or deleted
   by commits the semantic index does not reflect yet, across running and
   queued work. After a `full` commit or a restart that is every searchable
-  note. It is 0 while `building` only when no note changed, for example after a
-  `delta` that only moved the checkpoint, or a `full` that left no notes.
+  note. A note added and deleted before it was embedded is not counted. So it is
+  0 while `building` only when no vector has to be added, changed or removed.
 
 ### Partition scoping (why an unasked partition cannot influence a result)
 

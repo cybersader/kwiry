@@ -30,10 +30,12 @@ mod pinned_model;
 mod unicode_tables;
 mod vectors;
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, mpsc};
 use std::time::Duration;
 
@@ -111,8 +113,9 @@ const EMBED_MAX_PANICS: u32 = 2;
 const EMBED_MAX_DEATHS: u32 = 3;
 /// Pause before the worker continues after a panic.
 const EMBED_RESTART_DELAY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
-/// Present in a partition's directory while it is being embedded; holds how
+/// Present in a generation's directory while it is being embedded; holds how
 /// many processes in a row, this one included, have started and not finished.
+/// It goes with the generation, so a new full feed starts at none.
 const EMBED_ATTEMPTS: &str = "embedding-attempts";
 
 /// Why the store refused a call. The wire adapter maps each to its contract
@@ -437,10 +440,11 @@ struct Generation {
     pending_refs: Vec<RefChange>,
     /// Reference changes checkpointed but not yet committed.
     checkpointed_refs: Vec<RefChange>,
-    /// Segment lists of the last recorded commit (ranking, body words).
-    /// Holding them keeps that commit's files on disk while a later feed
-    /// checkpoints and merges, so a crash can always go back to it.
-    recorded: Option<(IndexMeta, IndexMeta)>,
+    /// Segment lists (ranking, body words) of the commit the record names, or
+    /// of both it may name after a failed save. Holding them keeps those files
+    /// on disk while a later feed checkpoints and merges, so a crash can
+    /// always go back.
+    recorded: Vec<(IndexMeta, IndexMeta)>,
 }
 
 impl Generation {
@@ -495,13 +499,14 @@ impl Generation {
             undo: Vec::new(),
             pending_refs: Vec::new(),
             checkpointed_refs: Vec::new(),
-            recorded: None,
+            recorded: Vec::new(),
         })
     }
 
     /// Reopens the generation `commit` names, exactly at that commit.
     fn reopen(partition_dir: &Path, name: &str, commit: &CommitRecord) -> ProviderResult<Self> {
         let damaged = || ProviderError::internal("the index does not match its record");
+        durable::plain_name(&commit.generation)?;
         let dir = partition_dir.join(&commit.generation);
         let index = commit.ranking.reopen(&dir)?;
         let words = WordsIndex::over(commit.words.reopen(&dir.join("words"))?)?;
@@ -524,7 +529,7 @@ impl Generation {
         }
         let (_, ranking) = IndexRecord::of(&generation.index)?;
         let (_, words) = IndexRecord::of(&generation.words.index)?;
-        generation.recorded = Some((ranking, words));
+        generation.recorded.push((ranking, words));
         Ok(generation)
     }
 
@@ -722,6 +727,7 @@ impl Generation {
             .reload()
             .map_err(ProviderError::internal)?;
         let served = Served {
+            dir: self.dir.clone(),
             owner: self.owner.clone(),
             index: self.index.clone(),
             fields: self.fields.clone(),
@@ -749,7 +755,7 @@ impl Generation {
         Ok(())
     }
 
-    /// Every searchable note, as the changes a new vector file starts from.
+    /// Every searchable note, as the changes a fresh vector file needs.
     fn searchable_notes(&self) -> Changes {
         self.notes
             .iter()
@@ -757,11 +763,14 @@ impl Generation {
             .map(|(id, record)| {
                 (
                     id.clone(),
-                    Some(NoteKey {
-                        id: id.clone(),
-                        version: record.version.clone(),
-                        path: record.path.clone(),
-                    }),
+                    Change {
+                        note: Some(NoteKey {
+                            id: id.clone(),
+                            version: record.version.clone(),
+                            path: record.path.clone(),
+                        }),
+                        embedded: false,
+                    },
                 )
             })
             .collect()
@@ -789,6 +798,8 @@ impl Generation {
 
 /// What a query reads: pinned searchers at one committed `asOf`.
 struct Served {
+    /// Directory of the generation this commit belongs to.
+    dir: PathBuf,
     owner: String,
     index: Index,
     fields: Fields,
@@ -904,6 +915,10 @@ struct Writes {
     /// `committed`: it is never served again, `delta` is refused, and only a
     /// `full` feed (same epoch allowed) can replace it.
     needs_full: bool,
+    /// Saving the record failed, so the one on disk may name either the last
+    /// commit or the one that was refused. Nothing is deleted, and no feed
+    /// opened, until the last commit has been saved again.
+    unsettled: bool,
     live: Option<Generation>,
     feed: Option<Feed>,
 }
@@ -914,9 +929,20 @@ impl Writes {
             record,
             committed: None,
             needs_full: false,
+            unsettled: false,
             live: None,
             feed: None,
         }
+    }
+
+    /// Makes the record on disk certain again after a failed save.
+    fn settle(&mut self, dir: &Path) -> ProviderResult<()> {
+        if self.unsettled {
+            self.record.save(dir)?;
+            remove_leftovers(dir, &self.record, false)?;
+            self.unsettled = false;
+        }
+        Ok(())
     }
 
     /// Drops the open feed, if any, and everything it wrote that was not
@@ -1002,8 +1028,26 @@ struct Partition {
     retired: AtomicBool,
     /// Outstanding notes in the current full generation, including the running job.
     pending: Mutex<PendingNotes>,
-    /// Processes in a row that died while embedding this partition.
-    embed_deaths: AtomicU32,
+    /// Pauses a `begin` between finding the partition and locking it.
+    #[cfg(test)]
+    before_begin: Mutex<Option<(mpsc::SyncSender<()>, mpsc::Receiver<()>)>>,
+}
+
+/// Deletes every generation in a partition's directory but the recorded one
+/// and, at start, its vector files.
+fn remove_leftovers(dir: &Path, record: &PartitionRecord, vectors: bool) -> ProviderResult<()> {
+    let committed = record.commit.as_ref().map(|c| c.generation.as_str());
+    for entry in fs::read_dir(dir).map_err(ProviderError::internal)? {
+        let entry = entry.map_err(ProviderError::internal)?;
+        let name = entry.file_name();
+        let kind = entry.file_type().map_err(ProviderError::internal)?;
+        if kind.is_dir() && name.to_str() != committed {
+            fs::remove_dir_all(entry.path()).map_err(ProviderError::internal)?;
+        } else if vectors && name.to_str().is_some_and(|n| n.starts_with("vectors-")) {
+            fs::remove_file(entry.path()).map_err(ProviderError::internal)?;
+        }
+    }
+    Ok(())
 }
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -1027,7 +1071,8 @@ impl Partition {
             full_seq: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             pending: Mutex::new(PendingNotes::default()),
-            embed_deaths: AtomicU32::new(0),
+            #[cfg(test)]
+            before_begin: Mutex::new(None),
         }
     }
 
@@ -1035,6 +1080,7 @@ impl Partition {
     /// known, but `building`). `Ok(None)` when the directory holds no
     /// partition; an error when it cannot be trusted.
     fn restore(dir: &Path) -> ProviderResult<Option<Self>> {
+        durable::real_dir(dir)?;
         let Some(record) = PartitionRecord::load(dir)? else {
             return Ok(None);
         };
@@ -1046,18 +1092,7 @@ impl Partition {
         if dir.file_name().and_then(|name| name.to_str()) != Some(&owner_tag(&record.partition)) {
             return Err(ProviderError::internal("its record is another partition's"));
         }
-        // Uncommitted full feeds, replaced generations and vector files.
-        for entry in fs::read_dir(dir).map_err(ProviderError::internal)? {
-            let entry = entry.map_err(ProviderError::internal)?;
-            let name = entry.file_name();
-            let kind = entry.file_type().map_err(ProviderError::internal)?;
-            let committed = record.commit.as_ref().map(|c| c.generation.as_str());
-            if kind.is_dir() && name.to_str() != committed {
-                fs::remove_dir_all(entry.path()).map_err(ProviderError::internal)?;
-            } else if name.to_str().is_some_and(|n| n.starts_with("vectors-")) {
-                fs::remove_file(entry.path()).map_err(ProviderError::internal)?;
-            }
-        }
+        remove_leftovers(dir, &record, true)?;
         let live = record
             .commit
             .as_ref()
@@ -1075,26 +1110,12 @@ impl Partition {
             view.served = Some(Arc::new(served));
             writes.live = Some(live);
             partition.full_seq.store(1, Ordering::Release);
-            drop((view, writes));
-            let attempts = fs::read_to_string(dir.join(EMBED_ATTEMPTS));
-            let deaths = attempts.map_or(0, |text| text.trim().parse().unwrap_or(1));
-            partition.embed_deaths.store(deaths, Ordering::Release);
         }
         Ok(Some(partition))
     }
 
     fn lock(&self) -> MutexGuard<'_, Writes> {
         lock(&self.writes)
-    }
-
-    /// Best effort: without the mark a crash is merely not counted.
-    fn mark_attempts(&self, count: u32) {
-        let path = self.dir.join(EMBED_ATTEMPTS);
-        let _ = if count == 0 {
-            fs::remove_file(path).map_err(ProviderError::internal)
-        } else {
-            write_private_file(&path, count.to_string().as_bytes())
-        };
     }
 
     fn served(&self) -> Option<Arc<Served>> {
@@ -1129,9 +1150,17 @@ struct NoteKey {
     path: String,
 }
 
-/// Net change per note id since the vectors a job starts from: the note's
-/// current state, or `None` for a deletion.
-type Changes = BTreeMap<String, Option<NoteKey>>;
+/// What a job has to do about one note.
+struct Change {
+    /// The note's current state; `None` once deleted.
+    note: Option<NoteKey>,
+    /// The vectors the job starts from hold the note. If not, deleting it
+    /// again leaves nothing to do, and nothing to remember.
+    embedded: bool,
+}
+
+/// Net change per note id since the vectors a job starts from.
+type Changes = BTreeMap<String, Change>;
 
 /// Latest lexical snapshot and the net changes needed to reach it.
 struct EmbedJob {
@@ -1206,6 +1235,29 @@ impl EmbedJob {
         self.settle();
     }
 
+    /// Adds a later job for the same partition, whose ids are already counted
+    /// as pending. A note counted twice is counted once from here on.
+    fn absorb(&mut self, newer: Self, pending: &mut PendingNotes) {
+        for (id, change) in newer.changes {
+            match self.changes.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(change);
+                }
+                Entry::Occupied(mut entry) => {
+                    pending.remove(entry.key());
+                    entry.get_mut().note = change.note;
+                    if entry.get().note.is_none() && !entry.get().embedded {
+                        pending.remove(entry.key());
+                        entry.remove();
+                    }
+                }
+            }
+        }
+        self.served = newer.served;
+        self.rebuild |= newer.rebuild;
+        self.bound();
+    }
+
     /// Too many changes to apply one by one: start a fresh vector file.
     fn bound(&mut self) {
         self.rebuild |= self.changes.len() > EMBED_MAX_PENDING_CHANGES;
@@ -1218,9 +1270,60 @@ struct EmbedQueue {
     /// Terminal failure of the only worker. Set while holding `work`, so
     /// enqueue cannot leave work behind after failure cleanup.
     failed: AtomicBool,
-    /// Set when the store is being closed: an embedding cut short from now
-    /// on is not a crash.
-    closing: Mutex<bool>,
+    attempts: Mutex<Attempts>,
+}
+
+/// Marks a generation as being embedded, on disk, while it is. A mark left
+/// behind means the process died in the middle (a crash in the native model
+/// runtime, or running out of memory), which no `catch_unwind` can see.
+#[derive(Default)]
+struct Attempts {
+    /// The marked file, and how many processes had died before this one.
+    current: Option<(PathBuf, u32)>,
+    /// The store is being closed: from now on, being cut short is no crash.
+    closing: bool,
+}
+
+impl Attempts {
+    fn deaths(served: &Served) -> u32 {
+        fs::read_to_string(served.dir.join(EMBED_ATTEMPTS))
+            .map_or(0, |text| text.trim().parse().unwrap_or(1))
+    }
+
+    /// Best effort: without the mark a crash is merely not counted.
+    fn mark(path: &Path, count: u32) {
+        if count == 0 {
+            let _ = fs::remove_file(path);
+        } else {
+            let _ = write_private_file(path, count.to_string().as_bytes());
+        }
+    }
+
+    fn start(&mut self, served: &Served) {
+        if !self.closing {
+            let (path, deaths) = (served.dir.join(EMBED_ATTEMPTS), Self::deaths(served));
+            Self::mark(&path, deaths + 1);
+            self.current = Some((path, deaths));
+        }
+    }
+
+    fn close(&mut self) {
+        self.closing = true;
+        if let Some((path, deaths)) = self.current.take() {
+            Self::mark(&path, deaths);
+        }
+    }
+}
+
+/// Ends the current attempt when dropped, also by a panic: the process lives.
+struct Attempt<'a>(&'a EmbedQueue);
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if let Some((path, _)) = lock(&self.0.attempts).current.take() {
+            Attempts::mark(&path, 0);
+        }
+    }
 }
 
 impl EmbedQueue {
@@ -1248,44 +1351,9 @@ impl EmbedQueue {
             .position(|queued| Arc::ptr_eq(&queued.partition, &partition))
             && let Some(newer) = queue.remove(index)
         {
-            for (id, change) in newer.changes {
-                if job.changes.contains_key(&id) {
-                    pending.remove(&id);
-                }
-                job.changes.insert(id, change);
-            }
-            job.served = newer.served;
-            job.rebuild |= newer.rebuild;
-            job.bound();
+            job.absorb(newer, &mut pending);
         }
         queue.push_back(job);
-    }
-}
-
-/// Marks a partition as being embedded, on disk, until dropped. A mark left
-/// behind means the process died in the middle (a crash in the native model
-/// runtime, or running out of memory), which no `catch_unwind` can see.
-struct EmbedAttempt<'a> {
-    jobs: &'a EmbedQueue,
-    partition: &'a Partition,
-}
-
-impl<'a> EmbedAttempt<'a> {
-    fn start(jobs: &'a EmbedQueue, partition: &'a Partition) -> Self {
-        let deaths = partition.embed_deaths.load(Ordering::Acquire);
-        if !*lock(&jobs.closing) {
-            partition.mark_attempts(deaths + 1);
-        }
-        Self { jobs, partition }
-    }
-}
-
-impl Drop for EmbedAttempt<'_> {
-    fn drop(&mut self) {
-        if !*lock(&self.jobs.closing) {
-            self.partition.embed_deaths.store(0, Ordering::Release);
-            self.partition.mark_attempts(0);
-        }
     }
 }
 
@@ -1332,7 +1400,7 @@ impl ProviderStore {
     /// Opens a store that also offers `semantic` and `hybrid`. Both
     /// embedders must load the same model: `query_embedder` answers queries,
     /// the one from `load_index_embedder` belongs to a background thread that
-    /// embeds commits, starting with the ones a previous run left.
+    /// embeds commits. Call [`Self::resume_embedding`] before serving.
     pub fn open_with_semantic(
         data_dir: &Path,
         query_embedder: Box<dyn Embedder>,
@@ -1367,9 +1435,6 @@ impl ProviderStore {
             jobs,
             wake,
         };
-        for partition in partitions.values() {
-            semantic.resume(partition);
-        }
         Ok(Self {
             partitions_dir,
             partitions: Mutex::new(partitions),
@@ -1377,15 +1442,22 @@ impl ProviderStore {
         })
     }
 
+    /// Starts embedding the commits a previous run left. Separate from opening
+    /// so that a start that is refused after all has embedded nothing, and
+    /// cannot be mistaken for a crash while embedding.
+    pub fn resume_embedding(&self) {
+        if let Some(semantic) = &self.semantic {
+            for partition in self.map().values() {
+                semantic.resume(partition);
+            }
+        }
+    }
+
     /// Tells the store its process is about to exit on purpose, so that an
     /// embedding cut short is not taken for a crash at the next start.
     pub fn close(&self) {
         if let Some(semantic) = &self.semantic {
-            let mut closing = lock(&semantic.jobs.closing);
-            *closing = true;
-            for partition in self.map().values() {
-                partition.mark_attempts(partition.embed_deaths.load(Ordering::Acquire));
-            }
+            lock(&semantic.jobs.attempts).close();
         }
     }
 
@@ -1438,8 +1510,21 @@ impl ProviderStore {
                 }
             }
         };
+        #[cfg(test)]
+        if let Some((entered, resume)) = lock(&partition.before_begin).take() {
+            entered.send(()).unwrap();
+            resume.recv().unwrap();
+        }
         let mut writes = partition.lock();
+        if partition.retired.load(Ordering::Acquire) {
+            // The name, and its directory, may already belong to a successor.
+            return Err(ProviderError::new(
+                ProviderErrorCode::Unavailable,
+                "the partition was retired meanwhile",
+            ));
+        }
         writes.abandon_feed()?;
+        writes.settle(&partition.dir)?;
         let committed = writes.committed;
         match mode {
             ProviderFeedMode::Delta => {
@@ -1583,6 +1668,7 @@ impl ProviderStore {
             record,
             live,
             needs_full,
+            unsettled,
             ..
         } = &mut *writes;
         // Durable first, visible second: the record is on stable storage
@@ -1594,9 +1680,12 @@ impl ProviderStore {
                 commit: Some(commit),
                 ..record.clone()
             };
+            generation.recorded.push(metas);
+            *unsettled = true;
             next.save(&partition.dir)?;
+            *unsettled = false;
             *record = next;
-            generation.recorded = Some(metas);
+            generation.recorded.drain(..generation.recorded.len() - 1);
             Ok(published)
         };
         let ((served, refs), previous) = if full {
@@ -1608,7 +1697,9 @@ impl ProviderStore {
                 Err(error) => {
                     let dir = staging.dir.clone();
                     drop(staging);
-                    let _ = fs::remove_dir_all(dir);
+                    if !writes.unsettled {
+                        let _ = fs::remove_dir_all(dir);
+                    }
                     return Err(error);
                 }
             };
@@ -1647,10 +1738,6 @@ impl ProviderStore {
                 } else {
                     partition.full_seq.load(Ordering::Acquire)
                 };
-                if full {
-                    partition.embed_deaths.store(0, Ordering::Release);
-                    partition.mark_attempts(0);
-                }
                 semantic.enqueue(EmbedJob {
                     partition: Arc::clone(&partition),
                     served,
@@ -2106,25 +2193,25 @@ fn open_data_dir(data_dir: &Path) -> ProviderResult<(PathBuf, BTreeMap<String, A
         .map_err(ProviderError::internal)?
         .next()
         .is_none();
-    if !empty && !marker.is_file() {
+    let marked = fs::symlink_metadata(&marker).is_ok_and(|marker| marker.is_file());
+    if !empty && !marked {
         return Err(ProviderError::bad(
             "data directory is not empty and was not created by this mode",
         ));
     }
     restrict_to_owner(data_dir, 0o700)?;
-    write_private_file(&marker, b"disposable provider store; safe to delete\n")?;
+    if !marked {
+        write_private_file(&marker, b"disposable provider store; safe to delete\n")?;
+    }
     let partitions_dir = data_dir.join("partitions");
     create_private_dir(&partitions_dir)?;
+    durable::real_dir(&partitions_dir)?;
     restrict_to_owner(&partitions_dir, 0o700)?;
     durable::sync_dir(data_dir)?;
     let mut partitions = BTreeMap::new();
     for entry in fs::read_dir(&partitions_dir).map_err(ProviderError::internal)? {
         let entry = entry.map_err(ProviderError::internal)?;
         let dir = entry.path();
-        if !entry.file_type().map_err(ProviderError::internal)?.is_dir() {
-            fs::remove_file(&dir).map_err(ProviderError::internal)?;
-            continue;
-        }
         // Whatever goes wrong, the answer is the same: this partition is
         // gone and says so. A panic on unexpected file contents included.
         let restored =
@@ -2134,17 +2221,24 @@ fn open_data_dir(data_dir: &Path) -> ProviderResult<(PathBuf, BTreeMap<String, A
             Ok(Some(partition)) => {
                 let name = partition.lock().record.partition.clone();
                 partitions.insert(name, Arc::new(partition));
+                continue;
             }
-            Ok(None) => durable::forget(&dir)?,
-            Err(error) => {
-                eprintln!(
-                    "provider helper: discarded partition directory {}: {}; the partition is \
-                     unavailable until the host sends a full feed",
-                    entry.file_name().display(),
-                    error.detail
-                );
-                durable::forget(&dir)?;
-            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "provider helper: discarded partition directory {}: {}; the partition is \
+                 unavailable until the host sends a full feed",
+                entry.file_name().display(),
+                error.detail
+            ),
+        }
+        // It is not served either way. Until this works, a full feed of the
+        // same name is refused, because that starts by trying again.
+        if let Err(error) = durable::forget(&dir) {
+            eprintln!(
+                "provider helper: could not delete partition directory {}: {}",
+                entry.file_name().display(),
+                error.detail
+            );
         }
     }
     Ok((partitions_dir, partitions))
@@ -2171,19 +2265,27 @@ fn semantic_state(
     }
 }
 
-/// The net effect of one delta commit, per id (the last change wins).
-fn net_changes(changes: Vec<RefChange>) -> Changes {
+/// The net effect of one delta commit, per id (the last change wins). A note
+/// the commit before already held shows up first as removed.
+fn net_changes(refs: Vec<RefChange>) -> Changes {
+    let mut changes = Changes::new();
+    for change in refs {
+        let embedded = change.reference.is_none();
+        let note = change.reference.map(|reference| NoteKey {
+            id: change.id.clone(),
+            version: reference.version.clone(),
+            path: change.path,
+        });
+        changes
+            .entry(change.id)
+            .or_insert(Change {
+                note: None,
+                embedded,
+            })
+            .note = note;
+    }
+    changes.retain(|_, change| change.note.is_some() || change.embedded);
     changes
-        .into_iter()
-        .map(|change| {
-            let key = change.reference.map(|reference| NoteKey {
-                id: change.id.clone(),
-                version: reference.version.clone(),
-                path: change.path,
-            });
-            (change.id, key)
-        })
-        .collect()
 }
 
 impl SemanticShared {
@@ -2209,7 +2311,7 @@ impl SemanticShared {
             return;
         };
         let base = partition.full_seq.load(Ordering::Acquire);
-        if partition.embed_deaths.load(Ordering::Acquire) >= EMBED_MAX_DEATHS {
+        if Attempts::deaths(&served) >= EMBED_MAX_DEATHS {
             eprintln!(
                 "provider helper: embedding a partition ended the process {EMBED_MAX_DEATHS} \
                  times in a row; its semantic search is unavailable until a full feed"
@@ -2245,25 +2347,15 @@ impl SemanticShared {
             pending.base = job.base;
             pending.by_id = HashMap::new();
         }
+        for id in job.changes.keys() {
+            pending.add(id);
+        }
         let queued = queue
             .iter_mut()
             .find(|queued| Arc::ptr_eq(&queued.partition, &partition));
         match queued {
-            Some(queued) if queued.base == job.base => {
-                for (id, change) in job.changes {
-                    if !queued.changes.contains_key(&id) {
-                        pending.add(&id);
-                    }
-                    queued.changes.insert(id, change);
-                }
-                queued.served = job.served;
-                queued.rebuild |= job.rebuild;
-                queued.bound();
-            }
+            Some(queued) if queued.base == job.base => queued.absorb(job, &mut pending),
             queued => {
-                for id in job.changes.keys() {
-                    pending.add(id);
-                }
                 job.bound();
                 match queued {
                     Some(queued) => *queued = job,
@@ -2489,6 +2581,7 @@ fn embed_worker(
     mut load: ProviderEmbedderLoader,
     dimensions: usize,
 ) {
+    let profile = embedder.profile().clone();
     let mut embedder = Some(embedder);
     while wake.recv().is_ok() {
         loop {
@@ -2521,7 +2614,7 @@ fn embed_worker(
                 load()
             }));
             match reloaded {
-                Ok(Ok(fresh)) if fresh.profile().dimensions == dimensions => {
+                Ok(Ok(fresh)) if *fresh.profile() == profile => {
                     embedder = Some(fresh);
                 }
                 _ => {
@@ -2585,7 +2678,8 @@ fn run_job(
             return Ok(false);
         }
     }
-    let _attempt = EmbedAttempt::start(jobs, &job.partition);
+    lock(&jobs.attempts).start(&job.served);
+    let _attempt = Attempt(jobs);
     match job.rebuild {
         true => {
             let notes = job.served.searchable_notes()?;
@@ -2634,14 +2728,16 @@ fn run_job(
                 .ok_or_else(|| ProviderError::internal("a delta arrived before any full feed"))?;
             let tx = vectors::begin(&mut writer.conn)?;
             for (id, change) in &job.changes {
-                if change.is_none() {
+                if change.note.is_none() {
                     vectors::remove_note(&tx, id)?;
                 }
             }
             if !embed_notes(
                 job,
                 &tx,
-                job.changes.values().filter_map(Option::as_ref),
+                job.changes
+                    .values()
+                    .filter_map(|change| change.note.as_ref()),
                 embedder,
                 dimensions,
             )? {
@@ -2924,9 +3020,22 @@ fn restrict_to_owner(path: &Path, mode: u32) -> ProviderResult<()> {
     Ok(())
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> ProviderResult<()> {
-    fs::write(path, bytes).map_err(ProviderError::internal)?;
-    restrict_to_owner(path, 0o600)
+/// Writes a new file (0600 on Unix) in place of whatever is at `path`, never
+/// through a symlink there.
+fn write_private_file(path: &Path, bytes: &[u8]) -> ProviderResult<fs::File> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(ProviderError::internal(error));
+        }
+        _ => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(ProviderError::internal)?;
+    file.write_all(bytes).map_err(ProviderError::internal)?;
+    Ok(file)
 }
 
 pub fn hex_sha256(bytes: &[u8]) -> String {

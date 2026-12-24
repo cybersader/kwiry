@@ -290,12 +290,11 @@ fn a_damaged_partition_is_discarded_and_never_served() {
 }
 
 #[test]
-fn an_index_of_another_version_or_partition_is_discarded() {
+fn a_record_that_disagrees_with_its_partition_or_this_build_is_discarded() {
     let changes: [fn(&mut PartitionRecord); 4] = [
         |record| record.format.push('x'),
         |record| record.partition = "q".to_owned(),
         |record| record.commit.as_mut().unwrap().notes += 1,
-        // Two indexes at different commits.
         |record| record.commit.as_mut().unwrap().chunks += 1,
     ];
     for change in changes {
@@ -407,12 +406,305 @@ fn repeated_process_deaths_while_embedding_do_not_loop() {
         );
         store.close();
     }
-    let store = semantic_store(&dir);
-    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
-    put(&store, "p", "a", "a.md", "quokka");
+    // The count belongs to that generation: a full feed starts afresh, even
+    // one taken while the helper ran without a model.
+    {
+        let store = ProviderStore::open(&dir).unwrap();
+        store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+        put(&store, "p", "a", "a.md", "quokka");
+        store.checkpoint("p", 3).unwrap();
+        store.commit("p").unwrap();
+    }
+    caught_up(&semantic_store(&dir), "p");
+}
+
+/// A start that is refused after the store was opened (an occupied socket)
+/// has not begun to embed, so it cannot count as a death.
+#[test]
+fn opening_the_store_does_not_start_embedding() {
+    let dir = tempfile::tempdir().unwrap();
+    commit_p(&ProviderStore::open(dir.path()).unwrap());
+    let (entered, running) = mpsc::channel();
+    let (_resume, paused) = mpsc::channel();
+    let _store = ProviderStore::open_with_semantic(
+        dir.path(),
+        Box::new(HashEmbedder::new()),
+        loads(PausedPassages {
+            inner: HashEmbedder::new(),
+            gate: Some((entered, paused)),
+        }),
+    )
+    .unwrap();
+    assert!(running.recv_timeout(Duration::from_millis(500)).is_err());
+    let mut files = Vec::new();
+    files_under(dir.path(), &mut files);
+    assert!(!files.iter().any(|file| file.ends_with(EMBED_ATTEMPTS)));
+}
+
+/// A directory outside the store, and a check that nothing touched it.
+#[cfg(unix)]
+struct Outside(tempfile::TempDir);
+
+#[cfg(unix)]
+impl Outside {
+    const NAMES: [&'static str; 4] = ["keep.txt", "meta.json", "partition.json", "words/keep.txt"];
+
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("words")).unwrap();
+        for name in Self::NAMES {
+            fs::write(dir.path().join(name), b"sentinel").unwrap();
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        Self(dir)
+    }
+
+    fn assert_untouched(&self, case: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(self.0.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{case}");
+        let mut files = Vec::new();
+        files_under(self.0.path(), &mut files);
+        assert_eq!(files.len(), Self::NAMES.len(), "{case}: {files:?}");
+        for name in Self::NAMES {
+            let kept = fs::read(self.0.path().join(name));
+            assert_eq!(
+                kept.ok().as_deref(),
+                Some(&b"sentinel"[..]),
+                "{case}: {name}"
+            );
+        }
+    }
+}
+
+/// Symlinks and names on disk never lead a start outside the data directory.
+#[cfg(unix)]
+#[test]
+fn a_start_never_reaches_outside_the_data_directory() {
+    use std::os::unix::fs::symlink;
+    let origin = tempfile::tempdir().unwrap();
+    commit_p(&ProviderStore::open(origin.path()).unwrap());
+    let tag = owner_tag("p");
+    let relative = Path::new("partitions").join(&tag);
+    let load = |root: &Path| {
+        PartitionRecord::load(&root.join(&relative))
+            .unwrap()
+            .unwrap()
+    };
+    let generation = load(origin.path()).commit.unwrap().generation;
+    let generation = relative.join(generation);
+    let links = [
+        PathBuf::from("partitions"),
+        relative.clone(),
+        generation.clone(),
+        generation.join("words"),
+    ];
+    for link in links {
+        let case = link.display().to_string();
+        let (copy, outside) = (tempfile::tempdir().unwrap(), Outside::new());
+        copy_dir(origin.path(), copy.path());
+        let link = copy.path().join(link);
+        fs::remove_dir_all(&link).unwrap();
+        symlink(outside.0.path(), &link).unwrap();
+        if let Ok(store) = ProviderStore::open(copy.path()) {
+            assert_eq!(state(&store, "p"), (ProviderState::Unavailable, None));
+        }
+        outside.assert_untouched(&case);
+    }
+    // A recorded name that leads elsewhere.
+    let outside = Outside::new();
+    for name in [outside.0.path().to_str().unwrap(), "..", "../.."] {
+        let copy = tempfile::tempdir().unwrap();
+        copy_dir(origin.path(), copy.path());
+        let mut record = load(copy.path());
+        record.commit.as_mut().unwrap().generation = name.to_owned();
+        record.save(&copy.path().join(&relative)).unwrap();
+        let store = ProviderStore::open(copy.path()).unwrap();
+        assert_eq!(state(&store, "p"), (ProviderState::Unavailable, None));
+        outside.assert_untouched(name);
+    }
+    // Files that are written by name.
+    let store = ProviderStore::open(origin.path()).unwrap();
+    let target = outside.0.path().join("keep.txt");
+    symlink(
+        &target,
+        origin.path().join(&relative).join("partition.json.new"),
+    )
+    .unwrap();
+    store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
     store.checkpoint("p", 3).unwrap();
     store.commit("p").unwrap();
-    caught_up(&store, "p");
+    outside.assert_untouched("temporary record");
+}
+
+/// One partition that can be neither read nor deleted: the others are served,
+/// and its name is refused until it can be cleaned up.
+#[cfg(unix)]
+#[test]
+fn a_partition_that_cannot_be_deleted_does_not_stop_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ProviderStore::open(dir.path()).unwrap();
+        commit_p(&store);
+        for name in ["locked", "odd"] {
+            feed(&store, name, &[("a", "a.md", "quokka")]);
+        }
+    }
+    let path = |name: &str| dir.path().join("partitions").join(owner_tag(name));
+    let allow = |mode| {
+        fs::set_permissions(path("locked"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    fs::remove_file(path("odd").join("partition.json")).unwrap();
+    fs::create_dir(path("odd").join("partition.json")).unwrap();
+    let opened = ProviderStore::open(dir.path());
+    let refused = opened
+        .as_ref()
+        .ok()
+        .map(|store| store.begin("locked", 1, ProviderFeedMode::Full));
+    allow(0o700);
+    let store = opened.unwrap();
+    assert_p(&store);
+    assert_eq!(
+        refused.unwrap().unwrap_err().code,
+        ProviderErrorCode::Internal
+    );
+    for name in ["locked", "odd"] {
+        assert_eq!(state(&store, name), (ProviderState::Unavailable, None));
+        feed(&store, name, &[("a", "a.md", "quokka")]);
+    }
+    assert_eq!(ids(&store, &["locked", "odd"], "quokka").len(), 2);
+}
+
+/// A retire that cannot see the partition's files says so instead of
+/// reporting them gone.
+#[cfg(unix)]
+#[test]
+fn a_retire_that_could_not_delete_is_not_acknowledged() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProviderStore::open(dir.path()).unwrap();
+    commit_p(&store);
+    let allow = |mode| {
+        let partitions = dir.path().join("partitions");
+        fs::set_permissions(partitions, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0o000);
+    let refused = store.retire("p");
+    allow(0o700);
+    assert_eq!(refused.unwrap_err().code, ProviderErrorCode::Internal);
+    store.retire("p").unwrap();
+    drop(store);
+    let store = ProviderStore::open(dir.path()).unwrap();
+    assert_eq!(state(&store, "p"), (ProviderState::Unavailable, None));
+}
+
+/// The record was replaced but flushing it failed: whichever record a crash
+/// leaves, its files are there, and nothing is published before it is certain.
+#[test]
+fn an_unflushed_record_keeps_both_commits_until_it_is_settled() {
+    for mode in [ProviderFeedMode::Full, ProviderFeedMode::Delta] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderStore::open(dir.path()).unwrap();
+        commit_p(&store);
+        store.begin("p", 1, mode).unwrap();
+        put(&store, "p", "a", "a.md", "quokka newer");
+        store.checkpoint("p", 3).unwrap();
+        let before = tempfile::tempdir().unwrap();
+        let record = Path::new("partitions").join(owner_tag("p"));
+        let record = record.join("partition.json");
+        fs::copy(dir.path().join(&record), before.path().join("record")).unwrap();
+
+        durable::FAIL_AFTER_RENAME.set(true);
+        assert!(store.commit("p").is_err());
+        assert_p(&store);
+        assert!(store.begin("p", 1, ProviderFeedMode::Full).is_err());
+        durable::FAIL_AFTER_RENAME.set(false);
+        assert_p(&store);
+
+        // A crash now, with the rename on disk or lost.
+        let crash = |restored: Option<&Path>| {
+            let copy = tempfile::tempdir().unwrap();
+            copy_dir(dir.path(), copy.path());
+            if let Some(old) = restored {
+                fs::copy(old, copy.path().join(&record)).unwrap();
+            }
+            copy
+        };
+        let lost = crash(Some(&before.path().join("record")));
+        assert_p(&ProviderStore::open(lost.path()).unwrap());
+
+        store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+        assert_p(&ProviderStore::open(crash(None).path()).unwrap());
+        put(&store, "p", "a", "a.md", "quokka newest");
+        store.checkpoint("p", 3).unwrap();
+        store.commit("p").unwrap();
+        drop(store);
+        let store = ProviderStore::open(dir.path()).unwrap();
+        assert_eq!(ids(&store, &["p"], "quokka"), ["p/a"]);
+        assert_eq!(state(&store, "p").1, Some(ProviderAsOf { epoch: 1, n: 3 }));
+    }
+}
+
+/// As above, with the crash straight after the failed commit: the record on
+/// disk names the refused commit, so that is what a restart serves.
+#[test]
+fn a_crash_after_an_unflushed_record_serves_the_commit_it_names() {
+    for mode in [ProviderFeedMode::Full, ProviderFeedMode::Delta] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProviderStore::open(dir.path()).unwrap();
+        commit_p(&store);
+        store.begin("p", 1, mode).unwrap();
+        put(&store, "p", "new", "new.md", "otter");
+        store.checkpoint("p", 3).unwrap();
+        durable::FAIL_AFTER_RENAME.set(true);
+        assert!(store.commit("p").is_err());
+        durable::FAIL_AFTER_RENAME.set(false);
+        let copy = tempfile::tempdir().unwrap();
+        copy_dir(dir.path(), copy.path());
+        let restarted = ProviderStore::open(copy.path()).unwrap();
+        let expected = Some(ProviderAsOf { epoch: 1, n: 3 });
+        assert_eq!(state(&restarted, "p"), (ProviderState::Ready, expected));
+        assert_eq!(ids(&restarted, &["p"], "otter"), ["p/new"]);
+    }
+}
+
+/// A full begin that found the partition just before it was retired must not
+/// write into the directory of the one created since.
+#[test]
+fn a_begin_overtaken_by_a_retire_leaves_the_successor_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProviderStore::open(dir.path()).unwrap();
+    commit_p(&store);
+    let (entered, waiting) = mpsc::sync_channel(0);
+    let (resume, paused) = mpsc::channel();
+    let old = store.known("p").unwrap().unwrap();
+    *lock(&old.before_begin) = Some((entered, paused));
+    let overtaken = std::thread::scope(|scope| {
+        let begin = scope.spawn(|| store.begin("p", 7, ProviderFeedMode::Full));
+        waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+        store.retire("p").unwrap();
+        commit_p(&store);
+        resume.send(()).unwrap();
+        begin.join().unwrap()
+    });
+    assert_p(&store);
+    drop((old, store));
+    assert_p(&ProviderStore::open(dir.path()).unwrap());
+    assert_eq!(overtaken.unwrap_err().code, ProviderErrorCode::Unavailable);
+}
+
+/// Everything that versions note preparation is part of the identity.
+#[test]
+fn the_format_identity_covers_chunking_and_every_format() {
+    let identity = durable::format_identity().unwrap();
+    let chunking = format!("; chunking {};", crate::model::CHUNKING_VERSION);
+    assert!(identity.contains(&chunking), "{identity}");
+    for (format, id) in crate::policy::active_format_identities() {
+        assert!(identity.contains(id), "{format:?} is missing: {identity}");
+    }
 }
 
 /// Stopping on purpose in the middle of an embedding is not a crash.
@@ -422,7 +714,8 @@ fn closing_while_embedding_is_not_counted_as_a_death() {
     let (store, entered, _resume) = paused_indexer(dir.path());
     commit_p(&store);
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
-    let attempts = store.known("p").unwrap().unwrap().dir.join(EMBED_ATTEMPTS);
+    let served = store.known("p").unwrap().unwrap().served().unwrap();
+    let attempts = served.dir.join(EMBED_ATTEMPTS);
     assert_eq!(fs::read_to_string(&attempts).unwrap(), "1");
     store.close();
     assert!(!attempts.exists());

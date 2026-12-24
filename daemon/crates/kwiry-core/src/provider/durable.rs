@@ -12,10 +12,13 @@
 //! A directory without a record holds nothing the host was ever told about:
 //! a partition being created, or one being retired. It is deleted. A record
 //! or file that is not exactly what was written discards the partition.
+//!
+//! Nothing here follows a symlink to write or delete, and names read from a
+//! record are plain names, so clean-up stays inside the data directory.
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -86,10 +89,15 @@ pub(super) fn format_identity() -> ProviderResult<String> {
     let schema = serde_json::to_vec(&build_schema()).map_err(ProviderError::internal)?;
     let (major, minor, patch) = super::PROVIDER_MATCHER_UNICODE_VERSION;
     Ok(format!(
-        "store {STORE_VERSION}; kwiry {}; index {}; source {}; schema {}; matcher {}; nfd {major}.{minor}.{patch}; {}",
+        "store {STORE_VERSION}; kwiry {}; index {}; source {}; chunking {}; formats {}; schema {}; matcher {}; nfd {major}.{minor}.{patch}; {}",
         env!("CARGO_PKG_VERSION"),
         crate::manifest::INDEX_FORMAT_VERSION,
         crate::source::SOURCE_PREPARATION_SCHEMA_VERSION,
+        crate::model::CHUNKING_VERSION,
+        crate::policy::active_format_identities()
+            .into_values()
+            .collect::<Vec<_>>()
+            .join(" "),
         hex_sha256(&schema),
         body_words::MATCHER_VERSION,
         tantivy::version_string(),
@@ -107,6 +115,35 @@ pub(super) fn sync_dir(dir: &Path) -> ProviderResult<()> {
     Ok(())
 }
 
+/// Refuses anything at `dir` that is not itself a directory, such as a
+/// symlink to one.
+pub(super) fn real_dir(dir: &Path) -> ProviderResult<()> {
+    let metadata = fs::symlink_metadata(dir).map_err(ProviderError::internal)?;
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(ProviderError::internal("a store directory is not one"))
+    }
+}
+
+/// Refuses a recorded name that is not one entry of its directory.
+pub(super) fn plain_name(name: &str) -> ProviderResult<()> {
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) {
+        return Err(ProviderError::internal(
+            "a recorded name is not a plain one",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next [`PartitionRecord::save`] calls fail right
+    /// after the rename.
+    pub(super) static FAIL_AFTER_RENAME: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 impl PartitionRecord {
     /// Replaces the record of the partition in `dir`. When this returns, a
     /// restart sees this record; when it fails, a restart sees either this
@@ -114,18 +151,15 @@ impl PartitionRecord {
     pub fn save(&self, dir: &Path) -> ProviderResult<()> {
         let body = serde_json::to_string(self).map_err(ProviderError::internal)?;
         let temporary = dir.join(RECORD_TEMPORARY);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
-            .open(&temporary)
-            .and_then(|mut file| {
-                write!(file, "{}\n{body}", hex_sha256(body.as_bytes()))?;
-                file.sync_all()
-            })
+        let text = format!("{}\n{body}", hex_sha256(body.as_bytes()));
+        super::write_private_file(&temporary, text.as_bytes())?
+            .sync_all()
             .and_then(|()| fs::rename(&temporary, dir.join(RECORD)))
             .map_err(ProviderError::internal)?;
+        #[cfg(test)]
+        if FAIL_AFTER_RENAME.get() {
+            return Err(ProviderError::internal("injected flush failure"));
+        }
         sync_dir(dir)
     }
 
@@ -133,7 +167,7 @@ impl PartitionRecord {
     pub fn load(dir: &Path) -> ProviderResult<Option<Self>> {
         let text = match fs::read_to_string(dir.join(RECORD)) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(ProviderError::internal(error)),
         };
         let body = text
@@ -148,20 +182,27 @@ impl PartitionRecord {
 }
 
 /// Deletes a partition so that it cannot come back: its record goes first,
-/// and durably, then its data. Idempotent.
+/// and durably, then its data. Idempotent. Only a clear "not found" counts as
+/// already gone.
 pub(super) fn forget(dir: &Path) -> ProviderResult<()> {
-    let absent = |result: std::io::Result<()>| match result {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            Err(ProviderError::internal(error))
-        }
-        _ => Ok(()),
+    let metadata = match fs::symlink_metadata(dir) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        metadata => metadata.map_err(ProviderError::internal)?,
     };
-    if !dir.exists() {
-        return Ok(());
+    if metadata.is_dir() {
+        match fs::remove_file(dir.join(RECORD)) {
+            // A directory in the record's place is not a record.
+            Err(error)
+                if !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) =>
+            {
+                return Err(ProviderError::internal(error));
+            }
+            _ => sync_dir(dir)?,
+        }
+        fs::remove_dir_all(dir).map_err(ProviderError::internal)?;
+    } else {
+        fs::remove_file(dir).map_err(ProviderError::internal)?;
     }
-    absent(fs::remove_file(dir.join(RECORD)))?;
-    sync_dir(dir)?;
-    absent(fs::remove_dir_all(dir))?;
     dir.parent().map_or(Ok(()), sync_dir)
 }
 
@@ -195,16 +236,18 @@ impl IndexRecord {
     pub fn reopen(&self, dir: &Path) -> ProviderResult<Index> {
         const META: &str = "meta.json";
         const MANAGED: &str = ".managed.json";
+        real_dir(dir)?;
+        self.files.iter().try_for_each(|file| plain_name(file))?;
         let wanted: HashSet<&str> = self.files.iter().map(String::as_str).collect();
         for entry in fs::read_dir(dir).map_err(ProviderError::internal)? {
             let entry = entry.map_err(ProviderError::internal)?;
-            let is_dir = entry.file_type().map_err(ProviderError::internal)?.is_dir();
-            if !is_dir
-                && !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| wanted.contains(name))
-            {
+            let kind = entry.file_type().map_err(ProviderError::internal)?;
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| wanted.contains(name)) {
+                if !kind.is_file() {
+                    return Err(ProviderError::internal("an index file is not a file"));
+                }
+            } else if !kind.is_dir() && name != super::EMBED_ATTEMPTS {
                 fs::remove_file(entry.path()).map_err(ProviderError::internal)?;
             }
         }
