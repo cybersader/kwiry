@@ -1,9 +1,9 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,7 +26,9 @@ mod governed_search_live_check;
 struct Daemon {
     child: Child,
     address: String,
-    _stdout: BufReader<std::process::ChildStdout>,
+    stdout: BufReader<std::process::ChildStdout>,
+    stderr: fs::File,
+    data_dir: PathBuf,
 }
 
 impl Daemon {
@@ -64,6 +66,7 @@ impl Daemon {
         prefix: &str,
         customize: impl FnOnce(&mut Command),
     ) -> Self {
+        let mut stderr = tempfile::tempfile().unwrap();
         command
             .arg("--config")
             .arg(config)
@@ -71,7 +74,7 @@ impl Daemon {
             .arg(data)
             .args(["serve", "--bind", "127.0.0.1:0"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(stderr.try_clone().unwrap()));
         customize(&mut command);
         let mut child = command.spawn().unwrap();
         let output = child.stdout.take().unwrap();
@@ -84,14 +87,30 @@ impl Daemon {
         });
         let result = receive.recv_timeout(Duration::from_secs(30));
         if result.is_err() {
+            let exited_before_kill = child.try_wait().ok().flatten();
             let _ = child.kill();
-            let _ = child.wait();
+            let final_status = child.wait().ok();
+            reader.join().unwrap();
+            let diagnostics = format_daemon_diagnostics(&mut stderr, "", data);
+            panic!(
+                "daemon did not print its startup result within 30s \
+                 (exited_before_kill={exited_before_kill:?}, final_status={final_status:?})\n{diagnostics}"
+            );
         }
         reader.join().unwrap();
-        let (stdout, line) = result
-            .expect("daemon did not print its startup result")
-            .unwrap();
-        assert!(line.starts_with(prefix), "{line}");
+        let (mut stdout, line) = result.unwrap().unwrap();
+        if !line.starts_with(prefix) {
+            let exited = child.try_wait().ok().flatten();
+            let _ = child.kill();
+            let final_status = child.wait().ok();
+            let mut trailing_stdout = line.clone();
+            let _ = stdout.read_to_string(&mut trailing_stdout);
+            let diagnostics = format_daemon_diagnostics(&mut stderr, &trailing_stdout, data);
+            panic!(
+                "daemon printed unexpected startup line (expected prefix {prefix:?}, \
+                 exited={exited:?}, final_status={final_status:?}): {line:?}\n{diagnostics}"
+            );
+        }
         let address = line
             .split("http://")
             .nth(1)
@@ -104,7 +123,9 @@ impl Daemon {
         Self {
             child,
             address,
-            _stdout: stdout,
+            stdout,
+            stderr,
+            data_dir: data.to_path_buf(),
         }
     }
 
@@ -113,9 +134,80 @@ impl Daemon {
             .args(["-TERM", &self.child.id().to_string()])
             .status()
             .unwrap();
-        let status = self.child.wait().unwrap();
-        assert!(status.success(), "daemon exited with {status}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let killed = self.child.wait().ok();
+                let mut trailing_stdout = String::new();
+                let _ = self.stdout.read_to_string(&mut trailing_stdout);
+                let diagnostics =
+                    format_daemon_diagnostics(&mut self.stderr, &trailing_stdout, &self.data_dir);
+                panic!(
+                    "daemon did not exit within 15s after SIGTERM (after SIGKILL: {killed:?})\n{diagnostics}"
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        if !status.success() {
+            let mut trailing_stdout = String::new();
+            let _ = self.stdout.read_to_string(&mut trailing_stdout);
+            let diagnostics =
+                format_daemon_diagnostics(&mut self.stderr, &trailing_stdout, &self.data_dir);
+            panic!("daemon exited with {status}\n{diagnostics}");
+        }
     }
+}
+
+fn format_daemon_diagnostics(
+    stderr: &mut fs::File,
+    trailing_stdout: &str,
+    data_dir: &Path,
+) -> String {
+    let mut stderr_text = String::new();
+    if stderr.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = stderr.read_to_string(&mut stderr_text);
+    }
+    let logs = read_daemon_logs(data_dir);
+    format!(
+        "--- daemon stderr ---\n{}\n--- daemon trailing stdout ---\n{}\n--- daemon logs ---\n{}",
+        if stderr_text.trim().is_empty() {
+            "<empty>"
+        } else {
+            stderr_text.trim_end()
+        },
+        if trailing_stdout.trim().is_empty() {
+            "<empty>"
+        } else {
+            trailing_stdout.trim_end()
+        },
+        if logs.trim().is_empty() {
+            "<none>"
+        } else {
+            logs.trim_end()
+        },
+    )
+}
+
+fn read_daemon_logs(data_dir: &Path) -> String {
+    let logs_dir = data_dir.join("logs");
+    let Ok(entries) = fs::read_dir(&logs_dir) else {
+        return String::new();
+    };
+    let mut paths: Vec<_> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    paths.sort();
+    let mut combined = String::new();
+    for path in paths {
+        if let Ok(contents) = fs::read_to_string(&path) {
+            combined.push_str(&contents);
+        }
+    }
+    combined
 }
 
 impl Drop for Daemon {
@@ -1102,7 +1194,6 @@ fn assert_startup_refused(
         }
         thread::sleep(Duration::from_millis(20));
     };
-    use std::io::{Seek, SeekFrom};
     let mut file = file;
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut output = String::new();
