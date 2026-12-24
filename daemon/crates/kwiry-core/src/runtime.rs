@@ -19,8 +19,10 @@ use crate::api::SearchFilters;
 use crate::chunk::{ingest_file_unless_recorded, ingest_file_with_room_handle};
 use crate::error::{Error, Result};
 use crate::generation::{DataRoot, DataRootLock};
+#[cfg(test)]
+use crate::index::WRITER_MEMORY_BYTES;
 use crate::index::{
-    Fields, build_schema, chunk_document, open_index_dir, partition_sources,
+    Fields, build_schema, chunk_document, index_writer, open_index_dir, partition_sources,
     register_lexical_analyzer, source_matches,
 };
 use crate::manifest::{EvictionReport, Manifest, ManifestFile, registration_fingerprint};
@@ -57,8 +59,6 @@ use crate::walk::{EnumerationResult, discover_vault};
 const HYBRID_CANDIDATES: usize = 100;
 /// The contract's permitted fusion formula, standard constant.
 const RRF_K: f64 = 60.0;
-
-const WRITER_MEMORY_BYTES: usize = 50_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationSearchResult {
@@ -2479,9 +2479,7 @@ fn apply_index_updates(
     let source_key_field = fields
         .source_key
         .ok_or_else(|| Error::Index("index is missing the source_key field".to_owned()))?;
-    let mut writer = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
     if let Some(keys) = deletes {
         for key in keys {
             writer.delete_term(Term::from_field_text(source_key_field, key));
@@ -2595,9 +2593,7 @@ fn expunge_resident_deletions(index: &Index) -> Result<()> {
     if resident.is_empty() {
         return Ok(());
     }
-    let mut writer: IndexWriter = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
     writer
         .merge(&resident)
         .wait()
