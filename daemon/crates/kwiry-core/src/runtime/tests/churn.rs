@@ -66,7 +66,10 @@ fn assert_matches_rebuild(config: &Config, runtime: &SearchRuntime, manager: &In
     let rebuilt = tempdir().unwrap();
     build_index(config, rebuilt.path()).unwrap();
     let fresh_runtime = SearchRuntime::new();
-    let fresh = IndexManager::open(config.clone(), rebuilt.path(), fresh_runtime.clone()).unwrap();
+    let mut fresh =
+        IndexManager::open(config.clone(), rebuilt.path(), fresh_runtime.clone()).unwrap();
+    // A governed index answers nothing until a pass has checked its rooms.
+    assert_eq!(fresh.reconcile(config.clone()).unwrap().changed_sources, 0);
     assert_eq!(manager.manifest().files, fresh.manifest().files);
     for query in [
         "alpha",

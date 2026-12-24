@@ -815,11 +815,18 @@ fn is_segment_file(path: &Path) -> bool {
         })
 }
 
+#[cfg(all(test, unix))]
+thread_local! { static REFUSE_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 /// Shares one immutable segment file with the next generation instead of
 /// copying it. `false` means the caller must copy: the filesystem has no hard
 /// links or refused this one.
 #[cfg(unix)]
 fn link_segment(source: &Path, destination: &Path) -> bool {
+    #[cfg(test)]
+    if REFUSE_LINKS.get() {
+        return false;
+    }
     fs::hard_link(source, destination).is_ok()
 }
 
@@ -1455,6 +1462,81 @@ mod tests {
             fs::read_to_string(clone.index_dir.join("segment")).unwrap(),
             "changed"
         );
+    }
+
+    const SEGMENT: &str = "0123456789abcdef0123456789abcdef.store";
+
+    #[test]
+    fn only_segment_files_are_shared() {
+        for (name, shared) in [
+            (SEGMENT, true),
+            ("0123456789abcdef0123456789abcdef.12.del", true),
+            ("meta.json", false),
+            (".managed.json", false),
+            (".tantivy-writer.lock", false),
+            ("0123456789abcdef0123456789abcdef", false),
+            ("0123456789abcdef0123456789abcdeg.store", false),
+        ] {
+            assert_eq!(is_segment_file(Path::new(name)), shared, "{name}");
+        }
+    }
+
+    /// A shared file is one inode under two names. Removing or replacing either
+    /// name must leave the other generation's bytes alone, and a filesystem that
+    /// refuses links must end with the same contents by copying.
+    #[cfg(unix)]
+    #[test]
+    fn segments_are_linked_or_copied_with_identical_contents() {
+        use std::os::unix::fs::MetadataExt;
+        for refuse in [false, true] {
+            let temporary = tempdir().unwrap();
+            let root = DataRoot::new(temporary.path());
+            let _lock = root.acquire_writer_lock().unwrap();
+            let candidate = complete_desktop_candidate(&root);
+            fs::write(candidate.index_dir.join(SEGMENT), "immutable").unwrap();
+            let active = root.publish(candidate).unwrap();
+
+            REFUSE_LINKS.set(refuse);
+            let clone = root.create_candidate_from(&active);
+            REFUSE_LINKS.set(false);
+            let clone = clone.unwrap();
+            let inode = |dir: &Path, name: &str| fs::metadata(dir.join(name)).unwrap().ino();
+            assert_eq!(
+                inode(&active.index_dir, SEGMENT) == inode(&clone.index_dir, SEGMENT),
+                !refuse
+            );
+            assert_ne!(
+                inode(&active.index_dir, "meta.json"),
+                inode(&clone.index_dir, "meta.json")
+            );
+            assert_eq!(
+                fs::read(clone.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+            fs::remove_file(clone.index_dir.join(SEGMENT)).unwrap();
+            assert_eq!(
+                fs::read(active.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+        }
+    }
+
+    /// The per-process memo may not hide a manifest that changed on disk.
+    #[test]
+    fn a_checked_manifest_that_changes_is_checked_again() {
+        let temporary = tempdir().unwrap();
+        let root = DataRoot::new(temporary.path());
+        let _lock = root.acquire_writer_lock().unwrap();
+        let first = publish_complete_desktop(&root);
+        let second = publish_complete_desktop(&root);
+        assert_eq!(root.valid_generations().unwrap().len(), 2);
+        fs::write(&first.manifest_path, "not-json").unwrap();
+        assert_eq!(
+            root.valid_generations().unwrap(),
+            std::slice::from_ref(&second)
+        );
+        fs::write(&second.manifest_path, "not-json").unwrap();
+        assert!(root.create_candidate_from(&second).is_err());
     }
 
     #[test]
