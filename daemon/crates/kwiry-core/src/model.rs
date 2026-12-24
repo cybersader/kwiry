@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 
@@ -611,6 +611,51 @@ fn property_string(value: &PropertyValue) -> Option<String> {
     }
 }
 
+/// A list the whole note owns. Every passage of the note points at one copy, so
+/// its memory grows with the note and not with the note times its passages. It
+/// serializes as a plain list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedList(Arc<Vec<String>>);
+
+impl SharedList {
+    #[cfg(test)]
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<String>> for SharedList {
+    fn from(values: Vec<String>) -> Self {
+        Self(Arc::new(values))
+    }
+}
+
+impl std::ops::Deref for SharedList {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedList {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chunk {
     pub chunk_id: String,
@@ -620,7 +665,7 @@ pub struct Chunk {
     pub heading_path: Vec<String>,
     pub content: String,
     pub frontmatter: Frontmatter,
-    pub links_out: Vec<String>,
+    pub links_out: SharedList,
     pub mtime: u64,
     pub content_hash: String,
     pub chunking_version: u64,
@@ -630,7 +675,7 @@ pub struct Chunk {
 pub struct RetrievalMetadata {
     pub filename: String,
     pub stem: String,
-    pub aliases: Vec<String>,
+    pub aliases: SharedList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::extract::{
@@ -15,7 +16,7 @@ use crate::formats::extract_source;
 use crate::lexical::{normalize_raw, technical_identifiers};
 use crate::model::{
     CHUNK_OVERLAP_CHARS, CHUNKING_VERSION, Chunk, Frontmatter, MAX_CHUNK_CHARS, MAX_FILE_BYTES,
-    PreparedChunk, PropertyBag, RetrievalMetadata,
+    PreparedChunk, PropertyBag, RetrievalMetadata, SharedList,
 };
 use crate::policy::{ExtractionProfile, extraction_profile_for};
 
@@ -96,6 +97,9 @@ pub struct SourcePreparation {
     /// bytes remain unchanged; HTML uses it only for its canonical title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_frontmatter: Option<Frontmatter>,
+    /// The note's links are written with its first passage only. Reading a
+    /// preparation back gives every passage the same shared list again.
+    #[serde(serialize_with = "serialize_chunks")]
     pub chunks: Vec<PreparedChunk>,
     pub kind: SourcePreparationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,7 +145,13 @@ impl<'de> Deserialize<'de> for SourcePreparation {
                 .clone()
                 .unwrap_or_else(|| Frontmatter::from_properties(&wire.frontmatter)),
         );
+        let links_out = wire
+            .chunks
+            .first()
+            .map(|chunk| chunk.chunk.links_out.clone())
+            .unwrap_or_default();
         for chunk in &mut wire.chunks {
+            chunk.chunk.links_out = links_out.clone();
             chunk.source_format = Some(wire.format);
             chunk.extraction_coverage = Some(wire.coverage);
             chunk.source_properties = wire.frontmatter.clone();
@@ -169,6 +179,23 @@ impl<'de> Deserialize<'de> for SourcePreparation {
             warning: wire.warning,
         })
     }
+}
+
+fn serialize_chunks<S>(chunks: &[PreparedChunk], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut sequence = serializer.serialize_seq(Some(chunks.len()))?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index == 0 || chunk.links_out.is_empty() {
+            sequence.serialize_element(chunk)?;
+        } else {
+            let mut chunk = chunk.clone();
+            chunk.chunk.links_out = SharedList::default();
+            sequence.serialize_element(&chunk)?;
+        }
+    }
+    sequence.end()
 }
 
 impl SourcePreparation {
@@ -327,7 +354,7 @@ pub fn prepare_source_buffer(
     .then(|| extracted.frontmatter.clone());
     let source_frontmatter = Arc::new(extracted.frontmatter);
     let properties = extracted.properties;
-    let links_out = extracted.links_out;
+    let links_out = SharedList::from(extracted.links_out);
     let coverage = extracted.coverage;
 
     let format_policy = descriptor.format.spec().policy;
@@ -602,7 +629,7 @@ pub(crate) fn retrieval_metadata(path: &str, aliases: Vec<String>) -> RetrievalM
     RetrievalMetadata {
         filename,
         stem,
-        aliases,
+        aliases: aliases.into(),
     }
 }
 
@@ -1488,6 +1515,48 @@ views:
             "serialized legacy projection unexpectedly amplified from {} to {} bytes",
             source.len(),
             encoded.len()
+        );
+    }
+
+    #[test]
+    fn a_long_index_note_keeps_one_copy_of_its_links() {
+        let mut source = String::new();
+        for topic in 0..500 {
+            source.push_str(&format!("## Topic {topic}\n\n"));
+            for note in 0..20 {
+                source.push_str(&format!(
+                    "- [[Projects/Area/Meeting notes {topic}-{note}]]\n"
+                ));
+            }
+        }
+        let prepared = prepare_source_buffer(
+            &descriptor("index.md", SourceFormat::Markdown, source.as_bytes()),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedComplete);
+        assert_eq!(prepared.chunks.len(), 500);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.links_out.len() == 10_000
+                && chunk
+                    .links_out
+                    .shares_storage_with(&prepared.chunks[0].links_out)
+        }));
+
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert!(
+            encoded.len() < source.len() * 4,
+            "serialized links unexpectedly amplified from {} to {} bytes",
+            source.len(),
+            encoded.len()
+        );
+        let restored: SourcePreparation = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, prepared);
+        assert!(
+            restored.chunks[499]
+                .links_out
+                .shares_storage_with(&restored.chunks[0].links_out)
         );
     }
 

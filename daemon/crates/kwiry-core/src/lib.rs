@@ -158,7 +158,7 @@ pub use model::{
 pub use model::{
     CHUNKING_VERSION, Chunk, ContentSha256, ExtractionCoverageCounts, Frontmatter,
     IndexFreshnessBasis, MAX_FILE_BYTES, PreparedChunk, PropertyBag, PropertyValue,
-    RetrievalMetadata, SearchHit, SourceFormatCounts,
+    RetrievalMetadata, SearchHit, SharedList, SourceFormatCounts,
 };
 #[cfg(feature = "portable")]
 pub use policy::{
