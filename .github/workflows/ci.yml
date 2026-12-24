@@ -36,7 +36,7 @@ jobs:
         with:
           workspaces: daemon
       - name: Test provider benchmark cancellation
-        run: python3 -IB bench/provider-helper/test_drive_meaning.py -v
+        run: python3 -IB bench/provider-helper/test_drive_meaning.py -v && python3 -IB scripts/test_serve_docs.py -v
       - name: Ensure GDB is available for the reader barrier
         run: command -v gdb || (sudo apt-get update && sudo apt-get install -y gdb)
       - name: Local daemon quality gate

@@ -91,7 +91,9 @@ Optional, maintainer-only: serve the repository documentation and logo previews 
 ./scripts/serve-docs.sh unmount    # remove only the /kwiry HTTPS mount
 ```
 
-The HTTPS mode preserves any existing Tailscale Serve root proxy and removes its `/kwiry` mount when the session exits.
+All modes serve a temporary export of the last commit's root Markdown files, `docs/`, and tracked files linked or embedded by those pages. Relative paths stay intact. Untracked and ignored files, symlinks, and unrelated source files are excluded; uncommitted edits are not shared. The export is removed when the server exits. The script requires Git, Python 3, and miniserve.
+
+Local mode binds to `127.0.0.1` only. Direct tailnet HTTP binds only to the machine's Tailscale IPv4 and IPv6 addresses where present, and refuses to start without a valid Tailscale address. HTTPS mode uses a loopback server behind Tailscale Serve, preserves any existing root proxy, and removes its `/kwiry` mount when the session exits. Tailnet access follows your Tailscale access rules; these modes do not open a listener on Wi-Fi or Ethernet addresses. Set `KWIRY_DOCS_PORT` to override port `32190`.
 
 ## Repository layout
 
