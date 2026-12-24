@@ -16,6 +16,8 @@ const NOTICE = "Results may be incomplete.";
 
 export const HOST_SEARCH_LABEL = "Host search · Lexical";
 export const HOST_SEARCH_NO_HOST = "Host search is unavailable: no host is providing it here.";
+export const HOST_SEARCH_NO_MOBILE_HOST =
+  "Kwiry cannot search in the mobile app yet because no sync plugin is offering host search.";
 export const HOST_SEARCH_NOT_OFFERED = "Host search is unavailable: this host does not offer search version 1.";
 export const HOST_SEARCH_STARTING = "Host search is starting…";
 export const HOST_SEARCH_ACCESS_LOST = "You no longer have access to these results.";
@@ -119,8 +121,8 @@ export function hostSearchSituation(realm: object = window): HostSearchSituation
   return lookupHostSearch(realm).situation;
 }
 
-export function hostSearchSituationMessage(situation: HostSearchSituation): string {
-  return situation === "no_host" ? HOST_SEARCH_NO_HOST
+export function hostSearchSituationMessage(situation: HostSearchSituation, mobileApp = false): string {
+  return situation === "no_host" ? (mobileApp ? HOST_SEARCH_NO_MOBILE_HOST : HOST_SEARCH_NO_HOST)
     : situation === "without_service" ? HOST_SEARCH_NOT_OFFERED
       : HOST_SEARCH_LABEL;
 }

@@ -4,10 +4,6 @@
 // Desktop diagnostics authority lives here and nowhere in the Worker graph.
 // Paths remain inside this adapter; callers receive only fixed outcomes.
 
-import { randomBytes } from "crypto";
-import * as fsPromises from "fs/promises";
-import * as path from "path";
-
 import {
   DIAGNOSTIC_EXPORT_MAX_BYTES,
   type DiagnosticsExportResult,
@@ -107,6 +103,9 @@ export function createProductionDesktopDiagnosticsExportHost(
   try {
     const remote = loadRemote();
     if (!remote?.dialog || !remote.app) return unavailableHost();
+    // Node is loaded only once Electron is known to be here, never at plugin load.
+    const path = require("path") as typeof import("path");
+    const { randomBytes } = require("crypto") as typeof import("crypto");
     const defaultDirectories = (["downloads", "documents", "desktop"] as const).flatMap((name) => {
       try {
         const value = remote.app!.getPath(name);
@@ -130,6 +129,7 @@ export function createProductionDesktopDiagnosticsExportHost(
 }
 
 export function nodeDesktopExportFileSystem(): DesktopExportFileSystem {
+  const fsPromises = require("fs/promises") as typeof import("fs/promises");
   return {
     lstat: async (target) => {
       const stats = await fsPromises.lstat(target);

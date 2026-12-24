@@ -53,7 +53,9 @@ export class KwirySettingTab extends PluginSettingTab {
     const hostSituation = hostSearchSituation();
     const hostAvailable = hostSituation === "available";
     const hostSelected = this.plugin.settings.backendProfile === "host";
-    new Setting(containerEl)
+    const mobileApp = this.plugin.mobileApp;
+    // The mobile app has one backend, so there is nothing to choose there.
+    if (!mobileApp) new Setting(containerEl)
       .setName("Search backend")
       .setDesc(hostSelected ? "Host search never switches to another backend on failure."
         : daemonAvailable
@@ -91,7 +93,7 @@ export class KwirySettingTab extends PluginSettingTab {
     if (hostSelected) {
       new Setting(containerEl).setName(HOST_SEARCH_LABEL).setDesc(hostAvailable
         ? "Search runs in the host. This plugin does not build an index in this mode."
-        : hostSearchSituationMessage(hostSituation));
+        : hostSearchSituationMessage(hostSituation, mobileApp));
     } else if (this.plugin.settings.backendProfile === "daemon") {
       this.renderDaemonSettings(containerEl);
     } else {
@@ -110,7 +112,7 @@ export class KwirySettingTab extends PluginSettingTab {
             .onClick(() => void this.plugin.rebuildInPluginIndex()),
         );
     }
-    if (this.plugin.settings.derivedDataDeleted !== null) {
+    if (!mobileApp && this.plugin.settings.derivedDataDeleted !== null) {
       new Setting(containerEl).setName("Local index cache").setDesc(DERIVED_DATA_DELETED_MESSAGE);
     }
 

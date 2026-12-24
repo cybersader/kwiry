@@ -6,5 +6,5 @@
   "description": "Search with in-plugin lexical or a local kwiry daemon; daemon mode also supports semantic and hybrid ranking.",
   "author": "cybersader",
   "authorUrl": "https://github.com/cybersader/kwiry",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }

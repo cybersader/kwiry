@@ -73,6 +73,10 @@ export const DEFAULT_SETTINGS: KwiryPluginSettings = {
 /** Stored in place of a profile when no person chose one, so every start chooses again. */
 export const AUTOMATIC_BACKEND_PROFILE = "automatic";
 
+/// The only backend in the Obsidian mobile app, whatever is saved. Host search
+/// builds nothing on the phone; without a host it stays idle.
+export const MOBILE_BACKEND_PROFILE: SearchProfile = "host";
+
 /// True only when stored data records a backend a person chose. Earlier builds
 /// saved exactly `{ backendProfile: "host" }` on their own when a host was
 /// present; that record is automatic, not a choice. Legacy settings without a

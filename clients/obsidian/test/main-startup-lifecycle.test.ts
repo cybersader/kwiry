@@ -67,9 +67,11 @@ class HostElement {
   fire(type: string): void { this.handlers.get(type)?.({ preventDefault() {} }); }
   empty(): void { this.children.length = 0; this.textContent = ""; }
   focus(): void { /* Focus is not simulated. */ }
+  blur(): void { /* Focus is not simulated. */ }
+  setAttribute(name: string, value: string): void { this.attrs[name] = value; }
 }
 
-interface HostModalDouble { contentEl: HostElement; close(): void }
+interface HostModalDouble { modalEl: HostElement; contentEl: HostElement; close(): void }
 
 interface LifecycleHarness {
   HostElement: typeof HostElement;
@@ -115,6 +117,7 @@ interface LifecycleHarness {
   savedData: unknown[];
   storedData: Record<string, unknown> | null;
   desktopApp: boolean;
+  mobileApp: boolean;
   nodeFilesystemAvailable: boolean;
   desktopTransportAvailable: boolean;
   displaySettings: (() => void) | null;
@@ -162,6 +165,7 @@ const harness: LifecycleHarness = {
   savedData: [],
   storedData: {},
   desktopApp: true,
+  mobileApp: false,
   nodeFilesystemAvailable: true,
   desktopTransportAvailable: true,
   displaySettings: null,
@@ -268,6 +272,7 @@ function stubSource(path: string): string {
       return `
         const harness = globalThis.__kwiryStartupLifecycleHarness;
         export class Modal {
+          modalEl = new harness.HostElement("frame");
           contentEl = new harness.HostElement("modal");
           constructor(app) { this.app = app; }
           setTitle() {}
@@ -397,7 +402,7 @@ function stubSource(path: string): string {
           constructor(message) { harness.notices.push(message); }
         }
         export const Platform = {
-          isDesktopApp: harness.desktopApp, isAndroidApp: false, isIosApp: false,
+          isDesktopApp: harness.desktopApp, isMobileApp: harness.mobileApp, isAndroidApp: false, isIosApp: false,
         };
         export const apiVersion = "1.8.10";
         export const requestUrl = harness.desktopTransportAvailable
@@ -846,6 +851,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     harness.savedData.length = 0;
     harness.storedData = {};
     harness.desktopApp = true;
+    harness.mobileApp = false;
     harness.nodeFilesystemAvailable = true;
     harness.desktopTransportAvailable = true;
     harness.displaySettings = null;
@@ -2290,6 +2296,108 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
         second.onunload();
       },
     );
+  });
+
+  describe("the Obsidian mobile app", () => {
+    const NO_MOBILE_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering host search.";
+
+    beforeEach(() => {
+      harness.desktopApp = false;
+      harness.mobileApp = true;
+      harness.exactSettings = true;
+    });
+
+    it.each([
+      [null, "automatic"],
+      [{ backendProfile: "automatic", resultLimit: 7 }, "automatic"],
+      [{ backendProfile: "host" }, "automatic"],
+      [{ resultLimit: 7 }, "daemon"],
+      [{ backendProfile: "daemon", resultLimit: 7 }, "daemon"],
+      [{ backendProfile: "in_plugin", resultLimit: 7 }, "in_plugin"],
+      [{ backendProfile: "host", resultLimit: 7 }, "host"],
+    ])("only ever uses host search for %j and saves the choice as %s", async (stored, saved) => {
+      harness.storedData = stored;
+      const KwiryPlugin = await loadProductionPlugin();
+      for (const offered of [false, true]) {
+        if (offered) scriptedHost();
+        const plugin = new KwiryPlugin();
+        await plugin.onload();
+        harness.layoutReady?.();
+        await settled();
+        await plugin.changeBackendProfile("in_plugin");
+        expect(plugin.settings.backendProfile).toBe("host");
+        await plugin.saveSettings();
+        plugin.onunload();
+      }
+      expect(storedProfiles()).toEqual([saved, saved]);
+      expect({ indexes: harness.backendInitializations, cache: harness.cacheEvents, touched: harness.forbidden })
+        .toEqual({ indexes: 0, cache: [], touched: [] });
+    });
+
+    it("says what is missing, and an open dialog takes up a late provider, a withdrawal and a return", async () => {
+      harness.storedData = null;
+      const host = scriptedHost("late", { value: "refuse", decidedBy: "workspace" });
+      const KwiryPlugin = await loadProductionPlugin();
+      const plugin = new KwiryPlugin();
+      await plugin.onload();
+      harness.layoutReady?.();
+      await settled();
+      const modal = await openHost();
+      expect(modal.modalEl.cls).toBe("kwiry-mobile-app");
+      expect(modal.contentEl.find("p", NO_MOBILE_HOST)).toBeDefined();
+      host.install();
+      announceProvider();
+      await settled();
+      expect(modal.contentEl.find("p", "Enter words separated by spaces to search.")).toBeDefined();
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(1);
+      // A second announcement leaves the results on screen alone.
+      announceProvider();
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(1);
+      removeSlot();
+      host.invalidate("withdrawn");
+      await settled();
+      expect(modal.contentEl.find("p", "Host search is no longer offered here.")).toBeDefined();
+      host.install();
+      announceProvider();
+      await settled();
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(1);
+      expect({ indexes: harness.backendInitializations, cache: harness.cacheEvents, notices: harness.notices })
+        .toEqual({ indexes: 0, cache: [], notices: [] });
+      plugin.onunload();
+      expect(host.listeners.size).toBe(0);
+    });
+
+    it("offers no backend choice in settings and hides a desktop's deleted-cache note", async () => {
+      harness.storedData = { backendProfile: "in_plugin", resultLimit: 7,
+        derivedDataDeleted: { at: "2026-12-01T00:00:00.000Z", reason: "policy_refuse" } };
+      const KwiryPlugin = await loadProductionPlugin();
+      const plugin = new KwiryPlugin();
+      await plugin.onload();
+      harness.displaySettings?.();
+      const names = harness.settingRows.map(({ name }) => name);
+      expect(names).not.toContain("Search backend");
+      expect(names).not.toContain("Local index cache");
+      expect(harness.settingRows).toContainEqual(expect.objectContaining({ name: HOST_LABEL, description: NO_MOBILE_HOST }));
+      plugin.onunload();
+    });
+  });
+
+  it("a browser tab in its phone layout keeps the desktop dialog, settings and automatic choice", async () => {
+    harness.desktopApp = true;
+    harness.nodeFilesystemAvailable = false;
+    harness.exactSettings = true;
+    scriptedHost();
+    const plugin = await startedHost();
+    expect((await openHost()).modalEl.cls).toBe("");
+    harness.displaySettings?.();
+    expect(harness.settingRows.map(({ name }) => name)).toContain("Search backend");
+    expect([...harness.commands.keys()]).toContain("rebuild-in-plugin-index");
+    plugin.onunload();
   });
 
   it("keeps the fresh desktop daemon default, settings controls, and status", async () => {
