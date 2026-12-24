@@ -192,7 +192,7 @@ class ServeDocsTests(unittest.TestCase):
             with self.subTest(signal=sig):
                 self.record.unlink(missing_ok=True)
                 process = self.start_held("local")
-                self.await_file(self.record)
+                self.await_file(self.record, '"files"')
                 process.send_signal(sig)
                 _, stderr = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, code, stderr)
@@ -200,9 +200,15 @@ class ServeDocsTests(unittest.TestCase):
 
     def test_tailscale_mounts_loopback_and_unmounts_on_exit(self):
         process = self.start_held("tailscale")
-        self.await_file(self.ts_log, '"--bg"')
+        # The script prints its links after the mount succeeds, so wait for the
+        # last line. Stopping it at the mount call would race with the output.
+        stdout = ""
+        for line in process.stdout:
+            stdout += line
+            if line.startswith("Press Ctrl+C"):
+                break
         process.terminate()
-        stdout, stderr = process.communicate(timeout=10)
+        _, stderr = process.communicate(timeout=10)
         self.assertEqual(process.returncode, 143, stderr)
         self.assertIn("https://docs.example.ts.net/kwiry/", stdout)
         self.assert_scope(["127.0.0.1"])
