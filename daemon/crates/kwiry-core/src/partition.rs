@@ -309,7 +309,7 @@ pub(crate) fn partition_id(resource: &ResourceKey) -> String {
     update_component(&mut digest, resource.tenant_id.as_bytes());
     update_component(&mut digest, resource.vault_id.as_bytes());
     update_component(&mut digest, resource.room_id.as_bytes());
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 pub(crate) fn partition_index_dir(partitions_dir: &Path, resource: &ResourceKey) -> PathBuf {

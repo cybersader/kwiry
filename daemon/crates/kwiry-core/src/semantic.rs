@@ -46,12 +46,7 @@ impl EmbeddingProfile {
 
     pub fn fingerprint(&self) -> String {
         let canonical = serde_json::to_string(self).expect("profile serializes");
-        let digest = Sha256::digest(canonical.as_bytes());
-        let mut out = String::with_capacity(64);
-        for byte in digest {
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out
+        crate::hex_sha256(canonical.as_bytes())
     }
 }
 
@@ -89,7 +84,7 @@ pub fn embedding_source_identity(content_hash: &str, format: SourceFormat) -> St
         digest.update((component.len() as u64).to_le_bytes());
         digest.update(component.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 pub trait Embedder: Send {

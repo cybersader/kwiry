@@ -972,7 +972,7 @@ fn property_text_term(value: &str) -> String {
     if normalized.len() <= MAX_RAW_PROPERTY_TOKEN_BYTES {
         normalized
     } else {
-        format!("kwiry-long-{:x}", Sha256::digest(normalized.as_bytes()))
+        format!("kwiry-long-{}", crate::hex_sha256(normalized.as_bytes()))
     }
 }
 
@@ -1123,7 +1123,7 @@ fn hash_components(domain: &[u8], components: &[&[u8]]) -> String {
     for component in components {
         update_digest_component(&mut digest, component);
     }
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 fn escape_json_pointer_component(component: &str) -> String {

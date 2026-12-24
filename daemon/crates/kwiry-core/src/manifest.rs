@@ -468,7 +468,7 @@ pub fn registration_fingerprint(vault: &VaultRegistration) -> String {
         &mut digest,
         vault.room.as_deref().unwrap_or_default().as_bytes(),
     );
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 fn update_component(digest: &mut Sha256, bytes: &[u8]) {

@@ -485,10 +485,7 @@ pub fn source_key(vault_id: &str, path: &str) -> String {
 }
 
 pub fn room_source_key(vault_id: &str, room: Option<&str>, path: &str) -> String {
-    format!(
-        "{:x}",
-        identity_digest(vault_id, room, path, None).finalize()
-    )
+    crate::encode_lower_hex(&identity_digest(vault_id, room, path, None).finalize())
 }
 
 fn identity_digest(
@@ -739,7 +736,7 @@ pub(crate) fn chunk_id(
         };
         digest[0] = (digest[0] & 0x3f) | tag;
     }
-    format!("{digest:x}")
+    crate::encode_lower_hex(&digest)
 }
 
 #[cfg(feature = "native")]
@@ -760,7 +757,7 @@ fn update_component(digest: &mut Sha256, bytes: &[u8]) {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    crate::encode_lower_hex(&Sha256::digest(bytes))
 }
 
 mod frontmatter_abi {

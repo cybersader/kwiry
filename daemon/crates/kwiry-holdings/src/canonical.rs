@@ -45,16 +45,20 @@ fn write(value: &Value, out: &mut String) {
     }
 }
 
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// `sha256:` followed by the lowercase hex SHA-256 of `bytes`: the form of
 /// `report_digest` (v2 §4.3) and of report evidence (§4.1).
 pub fn sha256_tagged(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(71);
-    out.push_str("sha256:");
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    format!("sha256:{}", encode_lower_hex(&Sha256::digest(bytes)))
 }
 
 /// SHA-256 over `label ‖ 0x00 ‖ JCS(value)`: a domain-separated digest.

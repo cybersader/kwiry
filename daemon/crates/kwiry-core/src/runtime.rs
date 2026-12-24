@@ -948,7 +948,10 @@ impl PartitionedSearchIndex {
             }
             digest_bytes(&mut digest, &partition.revision);
         }
-        Ok(format!("v1-{:x}", digest.finalize()))
+        Ok(format!(
+            "v1-{}",
+            crate::encode_lower_hex(&digest.finalize())
+        ))
     }
 
     fn authorized_reader(
