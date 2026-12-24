@@ -801,3 +801,62 @@ fn a_failed_full_save_keeps_staging_segments_from_gc_until_settled() {
     store.retire("p").unwrap();
     assert!(partition.lock().unsettled_recorded.is_none());
 }
+
+/// A partition that could be neither read nor deleted at start is unavailable
+/// during that run, without storing separate discard state. If access returns
+/// before the next start without a full feed replacing it, the next start
+/// checks it in full again: an intact, verified commit is served again, while
+/// a damaged one is still rejected and now deleted.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_undeletable_partition_is_rechecked_on_the_next_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let store = ProviderStore::open(dir.path()).unwrap();
+        commit_p(&store);
+        feed(&store, "damaged", &[("a", "a.md", "quokka damaged")]);
+    }
+    let path = |name: &str| dir.path().join("partitions").join(owner_tag(name));
+    // Corrupt one segment file in `damaged` while leaving `p` intact.
+    let damaged_record = PartitionRecord::load(&path("damaged")).unwrap().unwrap();
+    let damaged_commit = damaged_record.commit.unwrap();
+    let damaged_file = path("damaged")
+        .join(&damaged_commit.generation)
+        .join(&damaged_commit.ranking.files[0]);
+    let mut bytes = fs::read(&damaged_file).unwrap();
+    bytes[0] ^= 0x40;
+    fs::write(&damaged_file, bytes).unwrap();
+
+    // Make both directories unreadable and undeletable for the first restart.
+    for name in ["p", "damaged"] {
+        fs::set_permissions(path(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let first = ProviderStore::open(dir.path()).unwrap();
+    for name in ["p", "damaged"] {
+        assert_eq!(state(&first, name), (ProviderState::Unavailable, None));
+        assert_eq!(
+            first
+                .begin(name, 1, ProviderFeedMode::Full)
+                .unwrap_err()
+                .code,
+            ProviderErrorCode::Internal
+        );
+    }
+    drop(first);
+
+    // Restore permissions before the next start without sending a full feed.
+    for name in ["p", "damaged"] {
+        fs::set_permissions(path(name), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let second = ProviderStore::open(dir.path()).unwrap();
+    // `p` passes full verification and serves its exact committed state again.
+    assert_p(&second);
+    // `damaged` still fails verification and is now deleted.
+    assert_eq!(
+        state(&second, "damaged"),
+        (ProviderState::Unavailable, None)
+    );
+    assert!(!path("damaged").exists());
+}

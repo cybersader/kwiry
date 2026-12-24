@@ -92,7 +92,7 @@ every restart. What a host sees, and what it does:
 |---|---|---|
 | A commit | `ready` at exactly that commit | Everything after `asOf`, as a `delta`. An open feed is lost, including its checkpoints, whose numbers are free again. |
 | A begun partition, never committed | `building`, `null` | Everything, as a `full`. The feed is lost: `put`, `checkpoint` and `commit` answer `409 no_open_feed`, and `delta` answers `409 epoch_mismatch`. |
-| A commit it cannot trust | `unavailable`, `null` | Everything, as a `full`. `delta` answers `409 epoch_mismatch`, and the state stays `unavailable` until the `full` begins. |
+| A commit it cannot trust | `unavailable`, `null` | Everything, as a `full`. `delta` answers `409 epoch_mismatch`, and the partition stays `unavailable` during that run (and across restarts once deleted; see below if it could not be read or deleted). |
 | A retired or unknown partition | `unavailable`, `null` | Nothing, or a `full` to start it. |
 
 So `asOf` alone says what to resend, and `null` always means everything. If
@@ -115,9 +115,12 @@ How it holds:
   read in full at every start), the note or passage counts differ, or it was
   written by a build with a different version, index format, preparation,
   chunking, format extractor, schema, matcher or Unicode data. A temporary read
-  error counts as doubt too, and so does a symlink in place of a directory. If
-  a discarded partition cannot be deleted, the others are served all the same,
-  and `begin(full)` on its name answers `500 internal` until deleting works.
+  error counts as doubt too, and so does a symlink in place of a directory. If a discarded partition cannot be deleted, the others are
+  served all the same, and `begin(full)` on its name answers `500 internal`
+  until deleting works. If that partition was rejected only because it could
+  not be read, and becomes readable before the next start without a `full` feed
+  replacing it, the next start checks it in full again and serves the commit if
+  every check passes (or deletes it if it is damaged).
 - The store detects accidental damage, not deliberate edits by the same user.
 - If saving the record fails, `commit` answers `500 internal` and the last
   commit stays served. A crash then may bring back either of the two, whole.
@@ -242,8 +245,11 @@ and every commit is also embedded:
   is loaded. `pendingNotes` counts the distinct notes added, changed or deleted
   by commits the semantic index does not reflect yet, across running and
   queued work. After a `full` commit or a restart that is every searchable
-  note. A note added and deleted before it was embedded is not counted. So it is
-  0 while `building` only when no vector has to be added, changed or removed.
+  note. A note added and deleted in the same commit, or while its addition is
+  still queued and not yet running, cancels out and is not counted; if its
+  addition is already running when the deletion commits, the note stays counted
+  until both jobs finish. So it is 0 while `building` only when no vector has
+  to be added, changed or removed.
 
 ### Partition scoping (why an unasked partition cannot influence a result)
 

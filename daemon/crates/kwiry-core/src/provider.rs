@@ -2245,8 +2245,10 @@ fn open_data_dir(data_dir: &Path) -> ProviderResult<(PathBuf, BTreeMap<String, A
                 error.detail
             ),
         }
-        // It is not served either way. Until this works, a full feed of the
-        // same name is refused, because that starts by trying again.
+        // It is not served in this run. Until deleting works, a full feed of
+        // the same name is refused because that starts by trying again; if an
+        // unreadable directory becomes readable before the next start, that
+        // start verifies it in full and serves it only if intact.
         if let Err(error) = durable::forget(&dir) {
             eprintln!(
                 "provider helper: could not delete partition directory {}: {}",
