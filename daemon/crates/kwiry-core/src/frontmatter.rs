@@ -107,6 +107,75 @@ fn split_frontmatter(source: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Trims the metadata that every passage of a note carries for ranking until
+/// one passage's share fits `per_passage` bytes. Returns whether any was left
+/// out.
+///
+/// The property bag is trimmed first and everything else derives from it, so a
+/// host that reads tags from the bag keeps the same ones as a host that reads
+/// the compact frontmatter.
+pub(crate) fn fit_passage_metadata(
+    properties: &mut PropertyBag,
+    frontmatter: &mut Frontmatter,
+    aliases: &mut Vec<String>,
+    per_passage: usize,
+) -> bool {
+    // Each value costs a little beyond its own text wherever it is stored.
+    const VALUE_OVERHEAD_BYTES: usize = 16;
+    let cost = |value: &str| value.len() + VALUE_OVERHEAD_BYTES;
+    let carried = [
+        &frontmatter.title,
+        &frontmatter.description,
+        &frontmatter.status,
+        &frontmatter.date,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(frontmatter.tags.iter())
+    .chain(aliases.iter())
+    .map(|value| cost(value))
+    .sum::<usize>();
+    if carried <= per_passage {
+        return false;
+    }
+    if properties.is_empty() {
+        // Only an extracted title, such as HTML's, has no property behind it.
+        *frontmatter = Frontmatter::default();
+        aliases.clear();
+        return true;
+    }
+
+    let mut left = per_passage;
+    let mut take = |value: &PropertyValue| {
+        let Some(text) = property_string(value) else {
+            return true;
+        };
+        let fits = cost(&text) <= left;
+        if fits {
+            left -= cost(&text);
+        }
+        fits
+    };
+    let bag = properties.make_mut();
+    // Most useful for finding the note first; long descriptions go first.
+    for name in ["title", "status", "date", "aliases", "tags", "description"] {
+        let keep = match bag.get_mut(name) {
+            None => continue,
+            Some(PropertyValue::Sequence(values)) if matches!(name, "aliases" | "tags") => {
+                values.retain(&mut take);
+                true
+            }
+            Some(value) => take(value),
+        };
+        if !keep {
+            bag.remove(name);
+        }
+    }
+    *frontmatter = Frontmatter::from_properties(properties);
+    *aliases = select_aliases(properties);
+    true
+}
+
 fn select_aliases(properties: &PropertyBag) -> Vec<String> {
     let Some(value) = properties.get("aliases") else {
         return Vec::new();
@@ -331,6 +400,63 @@ mod tests {
         assert!(properties.is_empty());
         assert_eq!(body, "Body\n");
         assert_eq!(warning.as_deref(), Some("invalid YAML frontmatter"));
+    }
+
+    #[test]
+    fn rejects_references_that_repeat_a_long_value_past_the_text_limit() {
+        let long = "x".repeat(100_000);
+        let repeated = |count| {
+            let references = vec!["*long"; count].join(", ");
+            format!("---\nlong: &long {long}\nrefs: [{references}]\n---\nBody\n")
+        };
+
+        let ordinary = repeated(20);
+        let (properties, _, _, _, warning) = parse_frontmatter(&ordinary);
+        assert!(warning.is_none());
+        assert!(properties.get("refs").is_some());
+
+        let excessive = repeated(1_000);
+        let (properties, _, _, body, warning) = parse_frontmatter(&excessive);
+        assert!(properties.is_empty());
+        assert_eq!(body, "Body\n");
+        assert_eq!(warning.as_deref(), Some("invalid YAML frontmatter"));
+    }
+
+    #[test]
+    fn passage_metadata_under_its_share_is_untouched() {
+        let source = "---\ntitle: Note\ntags: [one, 2, two]\naliases: [A, B]\nother: kept\n---\n";
+        let (mut properties, mut frontmatter, mut aliases, _, _) = parse_frontmatter(source);
+        let before = (properties.clone(), frontmatter.clone(), aliases.clone());
+
+        assert!(!fit_passage_metadata(
+            &mut properties,
+            &mut frontmatter,
+            &mut aliases,
+            1_000
+        ));
+        assert_eq!(before, (properties, frontmatter, aliases));
+    }
+
+    #[test]
+    fn passage_metadata_over_its_share_keeps_the_title_then_what_fits() {
+        let long = "long ".repeat(40);
+        let source = format!(
+            "---\ntitle: Note\ntags: [one, 2, two]\naliases: [A, {long}, B]\ndescription: {long}\nother: {long}\n---\n"
+        );
+        let (mut properties, mut frontmatter, mut aliases, _, _) = parse_frontmatter(&source);
+
+        assert!(fit_passage_metadata(
+            &mut properties,
+            &mut frontmatter,
+            &mut aliases,
+            120
+        ));
+        assert_eq!(frontmatter.title(), Some("Note"));
+        assert_eq!(aliases, ["A", "B"]);
+        assert_eq!(frontmatter.tags(), ["one", "2", "two"]);
+        assert_eq!(frontmatter.description(), None);
+        assert_eq!(frontmatter, Frontmatter::from_properties(&properties));
+        assert!(properties.get("other").is_some());
     }
 
     #[test]
