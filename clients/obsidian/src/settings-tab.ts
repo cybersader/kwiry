@@ -92,7 +92,7 @@ export class KwirySettingTab extends PluginSettingTab {
 
     if (hostSelected) {
       new Setting(containerEl).setName(HOST_SEARCH_LABEL).setDesc(hostAvailable
-        ? "Your workspace looks for notes with the words you type, but may not search every folder. Kwiry does not build an index of its own."
+        ? "Your workspace looks for the words you type in the text of your notes, but may not search every folder. Kwiry does not build an index of its own."
         : hostSearchSituationMessage(hostSituation, mobileApp));
     } else if (this.plugin.settings.backendProfile === "daemon") {
       this.renderDaemonSettings(containerEl);

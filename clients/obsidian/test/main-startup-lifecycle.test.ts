@@ -610,7 +610,7 @@ const CURSOR = "opaque-continuation-marmot";
 const REF = "opaque-note-marmot";
 const PATH = "Saffron/Field Log.md";
 const EXCERPT = "<img src=x> **cobalt marmot**";
-const IDLE = "Type one or more words, then choose Search. Your workspace looks for notes with those words, but may not search every folder.";
+const IDLE = "Type one or more words, then choose Search. Your workspace looks for those words in the text of your notes, but may not search every folder.";
 const RAW = "private-stub-error-marmot";
 const HIT = { ref: REF, path: PATH, title: "Field Log", excerpt: EXCERPT };
 const firstRoom = { ref: "room-saffron", label: "<Saffron>" };

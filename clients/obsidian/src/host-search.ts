@@ -29,7 +29,7 @@ export const HOST_SEARCH_ACCESS_LOST = "You no longer have access to these resul
 export const HOST_SEARCH_NO_ACCESS = "You do not have access to search here.";
 /** Also says which kind of search this is: words, looked up by the workspace, perhaps in one folder only. */
 export const HOST_SEARCH_IDLE =
-  "Type one or more words, then choose Search. Your workspace looks for notes with those words, but may not search every folder.";
+  "Type one or more words, then choose Search. Your workspace looks for those words in the text of your notes, but may not search every folder.";
 export const HOST_SEARCH_UNAVAILABLE = "Search is not available right now. Try again in a moment.";
 export const HOST_SEARCH_EXPIRED = "These results expired. Search again.";
 export const HOST_SEARCH_WITHDRAWN = "Search is no longer available here.";
