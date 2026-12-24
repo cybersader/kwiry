@@ -814,18 +814,25 @@ fn search_opened_with_quality(
 }
 
 impl PartitionedSearchIndex {
+    #[cfg(test)]
     fn open(active: &crate::generation::GenerationPaths) -> Result<Self> {
-        Self::from_layout(active, GenerationLayout::load_generation(active)?)
+        let (manifest, _) = Manifest::load(&active.manifest_path)?.adopt();
+        Self::from_layout(
+            active,
+            GenerationLayout::load_generation(active)?,
+            &manifest,
+        )
     }
 
+    /// `manifest` is the one this generation was published with.
     fn from_layout(
         active: &crate::generation::GenerationPaths,
         layout: GenerationLayout,
+        manifest: &Manifest,
     ) -> Result<Self> {
-        let (manifest, _) = Manifest::load(&active.manifest_path)?.adopt();
         let mut partitions = BTreeMap::new();
         for partition in layout.partitions {
-            let revision = resource_revision(&manifest, &partition.resource)?;
+            let revision = resource_revision(manifest, &partition.resource)?;
             let index_dir = partition_index_dir(&active.partitions_dir, &partition.resource);
             if !index_dir.join("meta.json").is_file() {
                 return Err(Error::State(format!(
@@ -1855,7 +1862,9 @@ impl OpenClastIndexManager {
             }
         }
         let audit_cursor = manifest.state_revision as usize;
-        let search = Arc::new(PartitionedSearchIndex::from_layout(&active, layout)?);
+        let search = Arc::new(PartitionedSearchIndex::from_layout(
+            &active, layout, &manifest,
+        )?);
         runtime.set_freshness_basis(config.indexing.basis);
         runtime.install_reopened_openclast(search)?;
         Ok(Self {
@@ -2414,7 +2423,11 @@ impl OpenClastIndexManager {
                 return Err(error);
             }
             let active = self.data_root.publish(candidate)?;
-            let search = Arc::new(PartitionedSearchIndex::open(&active)?);
+            let search = Arc::new(PartitionedSearchIndex::from_layout(
+                &active,
+                GenerationLayout::load_generation(&active)?,
+                &plan.next_manifest,
+            )?);
             self.runtime.install_openclast(search);
             self.active = active;
             self.manifest = plan.next_manifest;

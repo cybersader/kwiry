@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -44,6 +45,11 @@ fn inject_storage_probe_test_fault() -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct DataRoot {
     root: PathBuf,
+    /// Published generations whose manifest this process has already parsed and
+    /// checked, with that file's length and modification time. A generation is
+    /// immutable once published, so publishing the next one need not parse every
+    /// retained manifest again. Never persisted: each start checks from scratch.
+    checked: Arc<Mutex<BTreeMap<String, (u64, SystemTime)>>>,
 }
 
 /// An active generation [`DataRoot::prepare`] refused and dropped, so the
@@ -59,7 +65,10 @@ pub struct DiscardedGeneration {
 
 impl DataRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            checked: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -227,13 +236,34 @@ impl DataRoot {
     }
 
     pub fn create_candidate_from(&self, source: &GenerationPaths) -> Result<CandidateGeneration> {
-        source.validate()?;
+        self.validate_once(source)?;
         let candidate = self.create_candidate()?;
         if let Err(error) = copy_tree_contents(&source.root, &candidate.staging_dir, true) {
             let _ = fs::remove_dir_all(&candidate.staging_dir);
             return Err(error);
         }
         Ok(candidate)
+    }
+
+    /// [`GenerationPaths::validate`], except that a manifest this process has
+    /// already checked is not parsed again while the file is unchanged. The
+    /// index directories are opened every time.
+    fn validate_once(&self, paths: &GenerationPaths) -> Result<()> {
+        let stamp = fs::metadata(&paths.manifest_path)
+            .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)))
+            .map_err(|error| io_error(&paths.manifest_path, error))?;
+        let known = self
+            .checked
+            .lock()
+            .is_ok_and(|checked| checked.get(&paths.id) == Some(&stamp));
+        if known {
+            return paths.validate_indexes().map(drop);
+        }
+        paths.validate()?;
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.insert(paths.id.clone(), stamp);
+        }
+        Ok(())
     }
 
     pub fn publish(&self, candidate: CandidateGeneration) -> Result<GenerationPaths> {
@@ -308,7 +338,7 @@ impl DataRoot {
     ) -> Result<GenerationPaths> {
         let candidate_paths =
             GenerationPaths::new(candidate.id.clone(), candidate.staging_dir.clone());
-        candidate_paths.validate()?;
+        self.validate_once(&candidate_paths)?;
         sync_tree(&candidate.staging_dir)?;
         inject_publish_fault(fault, PublishFault::CandidateSynced)?;
 
@@ -407,9 +437,12 @@ impl DataRoot {
                 continue;
             }
             let paths = GenerationPaths::new(id, entry.path());
-            if paths.validate().is_ok() {
+            if self.validate_once(&paths).is_ok() {
                 valid.push(paths);
             }
+        }
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.retain(|id, _| valid.iter().any(|paths| paths.id == *id));
         }
         valid.sort_by(|left, right| generation_order(&right.id).cmp(&generation_order(&left.id)));
         Ok(valid)
@@ -592,28 +625,57 @@ impl GenerationPaths {
     }
 
     fn validated_layout(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
+        let manifest = Manifest::load(&self.manifest_path)?;
+        let layout = self.validate_indexes()?;
+        for file in manifest.recorded_files().values() {
+            match (&file.resource, &layout) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    return Err(Error::State(format!(
+                        "desktop generation contains resource-scoped manifest entries: {}",
+                        self.root.display()
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry is missing its resource: {}",
+                        file.path
+                    )));
+                }
+                // An entry whose resource is absent from the layout is retained
+                // source state whose content is deliberately withheld until the
+                // registration can be verified and reindexed.
+                (Some(resource), Some(_)) if resource.vault_id != file.vault_id => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry does not match its vault: {}",
+                        file.path
+                    )));
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+        Ok(layout)
+    }
+
+    fn require_present(&self) -> Result<()> {
         if !is_generation_id(&self.id) || !self.root.is_dir() {
             return Err(Error::State(format!(
                 "generation is missing or invalid: {}",
                 self.root.display()
             )));
         }
-        let manifest = Manifest::load(&self.manifest_path)?;
+        Ok(())
+    }
+
+    /// Everything about a generation except its manifest rows.
+    fn validate_indexes(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
         let has_desktop_index = self.index_dir.join("meta.json").is_file();
         let has_partition_layout = self.layout_path.is_file();
         match (has_desktop_index, has_partition_layout) {
             (true, false) => {
                 validate_index_dir(&self.index_dir)?;
-                if manifest
-                    .recorded_files()
-                    .values()
-                    .any(|file| file.resource.is_some())
-                {
-                    return Err(Error::State(format!(
-                        "desktop generation contains resource-scoped manifest entries: {}",
-                        self.root.display()
-                    )));
-                }
                 Ok(None)
             }
             (false, true) => {
@@ -631,23 +693,6 @@ impl GenerationPaths {
                         )));
                     }
                     validate_index_dir(&index_dir)?;
-                }
-                for file in manifest.recorded_files().values() {
-                    let Some(resource) = &file.resource else {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry is missing its resource: {}",
-                            file.path
-                        )));
-                    };
-                    if resource.vault_id != file.vault_id {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry does not match its vault: {}",
-                            file.path
-                        )));
-                    }
-                    // An entry whose resource is absent from the layout is retained
-                    // source state whose content is deliberately withheld until the
-                    // registration can be verified and reindexed.
                 }
                 Ok(Some(layout))
             }
