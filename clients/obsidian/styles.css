@@ -373,3 +373,58 @@
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
+
+/* The Obsidian mobile app only. The dialog starts at the top and ends above the
+   on-screen keyboard, the search field stays in reach, and a whole result can be tapped. */
+.modal.kwiry-mobile-app {
+  align-self: flex-start;
+  margin-block-start: var(--safe-area-inset-top, 0px);
+  max-height: calc(100vh - var(--safe-area-inset-top, 0px) - var(--keyboard-height, 0px));
+}
+
+.kwiry-mobile-app .kwiry-host-search-form {
+  position: sticky;
+  /* Cancels the scrolling box's padding, so no result shows above the field. */
+  top: calc(-1 * var(--size-4-4));
+  z-index: 1;
+  flex-shrink: 0;
+  padding-block: var(--size-4-2);
+  background-color: var(--modal-background);
+}
+
+.kwiry-mobile-app .kwiry-host-search-form label {
+  min-inline-size: 0;
+}
+
+.kwiry-mobile-app .kwiry-host-search input,
+.kwiry-mobile-app .kwiry-host-search button {
+  min-block-size: 44px;
+}
+
+.kwiry-mobile-app .kwiry-host-search input {
+  inline-size: 100%;
+  /* iOS zooms the page into any field with smaller text. */
+  font-size: 16px;
+}
+
+.kwiry-mobile-app .kwiry-host-search-results {
+  padding: 0;
+  list-style: none;
+}
+
+.kwiry-mobile-app .kwiry-host-search-results li {
+  position: relative;
+}
+
+.kwiry-mobile-app .kwiry-host-search-results button {
+  position: static;
+  inline-size: 100%;
+  justify-content: flex-start;
+  text-align: start;
+}
+
+.kwiry-mobile-app .kwiry-host-search-results button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}

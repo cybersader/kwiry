@@ -16,6 +16,7 @@ const WASM_BUILD_FILES = [
   "test/worker-quarantine.test.mjs",
   "test/worker-runtime.test.mjs",
   "test/d5c-brat-package.test.mjs",
+  "test/mobile-app.test.mjs",
 ];
 const WASM_HEAVY_FILES = [LEXICAL_WASM_FILE, ...WASM_BUILD_FILES];
 

@@ -92,6 +92,12 @@ See [`docs/roadmap/desktop-obsidian.md`](docs/roadmap/desktop-obsidian.md), [`do
 
 D5B is independent of IG-1 acceptance. Gates 1–4 are owner-accepted GO, and beta.15 publishes the Gate 5 lifecycle plus the owner-authorized durable warm start. Publication does not close owner field, performance, daily-drive, ranking, or distribution acceptance. IG-2 remains the next governed capability lane after IG-1 acceptance; shared durability/indexing work may proceed first because it does not widen enterprise authorization or modes.
 
+### D5E — Obsidian mobile app as a client of host search — Implemented, review pending
+
+- The plugin loads in the Obsidian mobile app without Node or Electron and searches only through a host. It never builds an index on a phone, whatever backend was saved on a desktop.
+- Mobile search needs a sync plugin in the app that offers host search. No such provider is available yet, so nobody can search from the mobile app today.
+- Verified with made-up notes only. A real phone test and the provider remain open. See [issue #179](https://github.com/cybersader/kwiry/issues/179) and [`clients/obsidian/README.md`](clients/obsidian/README.md#obsidian-mobile-app).
+
 ## Identity-governed enterprise retrieval
 
 ### IG-0 — constitutional authorization boundary — Contractual

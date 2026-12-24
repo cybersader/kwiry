@@ -76,6 +76,7 @@ import {
   AUTOMATIC_BACKEND_PROFILE,
   DEFAULT_SETTINGS,
   DERIVED_DATA_DELETED_MESSAGE,
+  MOBILE_BACKEND_PROFILE,
   type DerivedDataDeletionReason,
   loadSettings,
   storedBackendProfileChosen,
@@ -105,6 +106,8 @@ export default class KwiryPlugin extends Plugin {
   readonly daemonBackendAvailable = Platform.isDesktopApp
     && typeof requestUrl === "function"
     && hasDaemonTokenFileSupport();
+  /** The Obsidian mobile app itself. A browser tab reports a desktop app, even in its phone layout. */
+  readonly mobileApp = Platform.isMobileApp;
   hoverPreviewSource: string | null = null;
   private readonly backendInvalidationCallbacks = new Set<() => void>();
   private readonly hostSearchModals = new Set<HostSearchModal>();
@@ -114,6 +117,8 @@ export default class KwiryPlugin extends Plugin {
   /** True only when a person chose the backend. An automatic choice is
    * recomputed at every start and never saved. */
   private backendProfileChosen = false;
+  /** Mobile app only: the backend saved for desktops, written back unchanged. */
+  private savedDesktopProfile: SearchProfile | null = null;
   private localIndexing: LocalIndexingWatch | null = null;
   private hostEvents: AbortController | null = null;
   private layoutReady = false;
@@ -138,7 +143,9 @@ export default class KwiryPlugin extends Plugin {
   private lastDiagnosticStatus = "";
   private readonly statusRefresh = new LatestRequestEpoch();
   private readonly diagnostics = new PluginDiagnostics(DEFAULT_SETTINGS.diagnosticsLogLevel);
-  private readonly diagnosticsExportHost = createProductionDesktopDiagnosticsExportHost();
+  private readonly diagnosticsExportHost = createProductionDesktopDiagnosticsExportHost(
+    this.mobileApp ? () => null : undefined,
+  );
   private readonly fullReportClipboardHost = createProductionFullReportClipboardHost();
   private startupTimeline: StartupTimeline | null = null;
   private privateTools: PrivateTools = createPrivateTools(this, undefined);
@@ -178,8 +185,16 @@ export default class KwiryPlugin extends Plugin {
         this.backendProfileChosen = storedBackendProfileChosen(storedData);
         this.settings = loadSettings(storedData, this.daemonBackendAvailable,
           !this.backendProfileChosen && hostSearchSituation() === "available");
+        if (this.mobileApp) {
+          // The mobile app is only ever a client of host search. Settings can be
+          // synced from a desktop, so a saved choice must neither start an index
+          // here nor be overwritten from here.
+          this.savedDesktopProfile = this.settings.backendProfile;
+          this.settings.backendProfile = MOBILE_BACKEND_PROFILE;
+        }
         // Before the first policy look: a stricter first answer deletes through it.
-        this.cacheCustody = createInPluginCacheCustody(this.app.vault);
+        // The mobile app never stores an index, so it has nothing to delete.
+        this.cacheCustody = this.mobileApp ? null : createInPluginCacheCustody(this.app.vault);
         this.localIndexing = new LocalIndexingWatch((state) => this.onLocalIndexingChanged(state, pluginEpoch));
         this.localIndexing.refresh();
         this.hostEvents?.abort();
@@ -268,11 +283,13 @@ export default class KwiryPlugin extends Plugin {
           name: "Search notes",
           callback: () => void this.openSearch(),
         });
-        this.addCommand({
-          id: "rebuild-in-plugin-index",
-          name: "Rebuild in-plugin lexical index",
-          callback: () => void this.rebuildInPluginIndex(),
-        });
+        if (!this.mobileApp) {
+          this.addCommand({
+            id: "rebuild-in-plugin-index",
+            name: "Rebuild in-plugin lexical index",
+            callback: () => void this.rebuildInPluginIndex(),
+          });
+        }
         if (this.settings.showRibbonIcon) {
           this.addRibbonIcon("search", "Kwiry search", () => void this.openSearch());
         }
@@ -349,7 +366,7 @@ export default class KwiryPlugin extends Plugin {
   }
 
   async changeBackendProfile(profile: SearchProfile): Promise<void> {
-    if (this.savingBackendProfile) return;
+    if (this.mobileApp || this.savingBackendProfile) return;
     if (profile === this.settings.backendProfile) return;
     const pluginEpoch = this.pluginEpoch;
     this.savingBackendProfile = true;
@@ -386,8 +403,9 @@ export default class KwiryPlugin extends Plugin {
     try {
       const stored = this.privateTools.prepareStoredData(settings);
       // An automatic backend is stored as "automatic" so the next start chooses again.
-      await this.saveData(chosen || typeof stored !== "object" || stored === null
-        ? stored : { ...stored, backendProfile: AUTOMATIC_BACKEND_PROFILE });
+      const backendProfile = chosen ? this.savedDesktopProfile : AUTOMATIC_BACKEND_PROFILE;
+      await this.saveData(backendProfile === null || typeof stored !== "object" || stored === null
+        ? stored : { ...stored, backendProfile });
     } catch (error) {
       this.recordCaughtFailure("settings", "save", error);
       throw error;
@@ -596,6 +614,7 @@ export default class KwiryPlugin extends Plugin {
       this.followHostStatus(this.pluginEpoch, this.activationEpoch);
       void this.refreshStatus();
     }
+    if (this.mobileApp) for (const modal of this.hostSearchModals) modal.providerArrived();
     this.settingTab?.redrawIfShown();
   }
 
@@ -998,7 +1017,7 @@ export default class KwiryPlugin extends Plugin {
         || this.activeBackendIdentity?.instanceId !== backend.identity.instanceId) return;
       // Each modal looks the service up and listens for invalidation itself.
       const modal = new HostSearchModal(this.app, backend,
-        () => { this.hostSearchModals.delete(modal); });
+        () => { this.hostSearchModals.delete(modal); }, this.mobileApp);
       this.hostSearchModals.add(modal);
       try {
         modal.open();

@@ -5,11 +5,7 @@ import type { Vault } from "obsidian";
 
 import type { IndexControllerCacheOptions } from "../backends/in-plugin-index-controller";
 import type { CacheStoreBundleAvailability, CacheStoreBundlePort } from "./cache-store";
-import {
-  deleteVaultCache,
-  openVaultCacheStore,
-  type VaultCacheDeletion,
-} from "./local-cache-store";
+import type { VaultCacheDeletion } from "./local-cache-store";
 
 const LOCKED_RETRY_ATTEMPTS = 5;
 const LOCKED_RETRY_DELAY_MS = 1_000;
@@ -42,9 +38,12 @@ export function createInPluginCacheCustody(
   dependencies: Partial<InPluginCacheCustodyDependencies> = {},
 ): InPluginCacheCustody {
   const target = { adapter: vault.adapter, vaultConfigDirName: vault.configDir };
+  // The store and the modules under it need Node, which the Obsidian mobile app
+  // does not have. Importing them on first use keeps them out of plugin load.
+  const store = () => import("./local-cache-store");
   return new CacheCustody({
-    open: dependencies.open ?? (() => openVaultCacheStore(target)),
-    remove: dependencies.remove ?? (() => deleteVaultCache(target)),
+    open: dependencies.open ?? (async () => (await store()).openVaultCacheStore(target)),
+    remove: dependencies.remove ?? (async () => (await store()).deleteVaultCache(target)),
     wait: dependencies.wait ?? ((ms) => new Promise((resolve) => { window.setTimeout(resolve, ms); })),
   });
 }

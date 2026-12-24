@@ -33,6 +33,8 @@ export class HostSearchModal extends Modal {
     app: App,
     private readonly host: HostSearchAccess,
     private readonly onClosed: () => void,
+    /** The Obsidian mobile app, not a narrow screen: a browser tab keeps the desktop dialog. */
+    private readonly mobileApp = false,
   ) {
     super(app);
   }
@@ -40,6 +42,7 @@ export class HostSearchModal extends Modal {
   onOpen(): void {
     this.setTitle(HOST_SEARCH_LABEL);
     this.contentEl.addClass("kwiry-host-search");
+    if (this.mobileApp) this.modalEl.addClass("kwiry-mobile-app");
     const view = this.view = this.createView();
     const { form, input, status, next } = view;
     // The invalidation listener is registered here, before the first page.
@@ -67,6 +70,8 @@ export class HostSearchModal extends Modal {
       }
       status.textContent = HOST_SEARCH_IDLE;
       this.activeQuery = input.value;
+      // Put the on-screen keyboard away so the results have the screen.
+      if (this.mobileApp) input.blur();
       void this.requestPage(this.activeQuery);
     });
     next.addEventListener("click", () => {
@@ -88,12 +93,18 @@ export class HostSearchModal extends Modal {
     this.onClosed();
   }
 
+  /// A provider arrived while this view was open without one: take it up now,
+  /// so the person is not left reading an outdated message.
+  providerArrived(): void {
+    if (this.view && !this.session) this.setStatus(this.attach() ?? HOST_SEARCH_IDLE);
+  }
+
   /// Holds the service object while this view is on screen. Returns the
   /// message to show when no service is offered.
   private attach(): string | null {
     if (this.session) return null;
     const found = this.host.lookup();
-    if (found.situation !== "available") return hostSearchSituationMessage(found.situation);
+    if (found.situation !== "available") return hostSearchSituationMessage(found.situation, this.mobileApp);
     const session = found.session;
     this.session = session;
     this.stopInvalidation = session.onInvalidated((reason) => {
@@ -127,6 +138,10 @@ export class HostSearchModal extends Modal {
     const form = this.contentEl.createEl("form", { cls: "kwiry-host-search-form" });
     const label = form.createEl("label", { text: "Search terms" });
     const input = label.createEl("input", { type: "text", attr: { autocomplete: "off", spellcheck: "false" } });
+    if (this.mobileApp) {
+      input.setAttribute("enterkeyhint", "search");
+      input.setAttribute("autocapitalize", "off");
+    }
     const submit = form.createEl("button", { text: "Search", attr: { type: "submit" } });
     const status = this.contentEl.createEl("p", { attr: { role: "status", tabindex: "-1" } });
     const notice = this.contentEl.createEl("p", { attr: { role: "status" } });

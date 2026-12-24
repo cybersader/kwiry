@@ -7,6 +7,7 @@ The presentation plugin does not own parsing, chunking, ranking, authorization, 
 ## Current requirements
 
 - **Daemon** profile: a running kwiry daemon (`kwiry serve`, add `--semantic` for semantic/hybrid modes).
+- **Obsidian mobile app:** a sync plugin in the app that offers host search. No such plugin is available yet, so Kwiry loads there but cannot search. See [Obsidian mobile app](#obsidian-mobile-app).
 - **In-plugin · Lexical:** desktop Obsidian; no daemon or token file; supported multi-format extraction, with HTML on by default and PDF and Excel off by default.
 
 ## Host search (provisional)
@@ -18,6 +19,19 @@ Until someone picks a backend in the settings tab, the backend is chosen automat
 Use **Kwiry Search: Search notes**, submit terms explicitly, and choose **Next page** when offered. The modal shows one host-supplied group at a time, as plain text, with the host's constant notice. Opening a result asks the host to open it; the plugin does not resolve paths itself. A denial clears only the search that received it; when the host reports that access, the workspace or the page changed, or that it stopped offering search, every open host search modal clears its results. The plugin neither builds nor restores an index for this profile and does not keep a query or result history. Host search is modal-only: the cross-plugin API's `ready()` and valid `search()` calls reject with `backend_unavailable` while this profile is selected.
 
 When a host slot exists, **In-plugin · Lexical** follows the host's local indexing policy: it builds in memory only (Workers allowed) with its persistent cache switched off, and it does not start at all when the policy refuses local indexing, showing which level decided. A slot without a policy service means memory only. Without a host slot nothing changes.
+
+## Obsidian mobile app
+
+In the Obsidian mobile app, Kwiry is only a client of host search. A sync plugin in the app sends the search to its server, and Kwiry shows the results. **No sync plugin offers this yet, so mobile search does not work today.** Until one does, Kwiry stays idle, and both the search dialog and the settings tab say that no sync plugin is offering host search. If a provider appears later, Kwiry starts using it, even in a dialog that is already open.
+
+- **No local index.** Kwiry never reads the vault to build an index on a phone and never starts an index Worker. In-plugin · Lexical is not offered there because its cache needs desktop file access, so the whole vault would be indexed again at every start. It also misses its added-memory target on desktop and has not been tested in a mobile webview.
+- **No daemon.** The daemon needs a local connection and a token file, which the mobile app does not have.
+- **Synced settings are safe.** A backend chosen on a desktop has no effect on the phone, and saving other settings on the phone does not change it.
+- **Touch.** The dialog stays above the on-screen keyboard, the search field stays in view while you scroll, and you can tap anywhere on a result to open it.
+
+These rules apply to the mobile app, not to narrow screens. A browser tab that runs Obsidian behaves like the desktop app, even in its phone layout.
+
+The automated test runs the production bundle without Node, Electron, `process` or `Buffer`. It has not been tried on a real phone.
 
 ## In-plugin profile status
 

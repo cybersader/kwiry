@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import * as fs from "fs";
-import * as path from "path";
+// Node is loaded when the token reader is used, never at plugin load: the
+// Obsidian mobile app has no Node, and its plugin loader may answer with nothing.
+const nodeFs = () => require("fs") as typeof import("fs");
+const nodePath = () => require("path") as typeof import("path");
 
 const MAX_TOKEN_FILE_BYTES = 128;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
@@ -67,18 +69,22 @@ export function normalizeDaemonToken(raw: string): string {
 
 /** Check the host APIs used by the reader without touching any token file. */
 export function hasDaemonTokenFileSupport(): boolean {
-  return typeof fs.lstatSync === "function"
+  const fs = nodeFs() as Partial<typeof import("fs")> | null | undefined;
+  const path = nodePath() as Partial<typeof import("path")> | null | undefined;
+  return typeof fs?.lstatSync === "function"
     && typeof fs.openSync === "function"
     && typeof fs.fstatSync === "function"
     && typeof fs.readSync === "function"
     && typeof fs.closeSync === "function"
     && typeof fs.constants?.O_RDONLY === "number"
-    && typeof path.isAbsolute === "function"
+    && typeof path?.isAbsolute === "function"
     && typeof Buffer !== "undefined"
     && typeof Buffer.alloc === "function";
 }
 
 export function readDaemonToken(tokenFilePath: string): string {
+  const fs = nodeFs();
+  const path = nodePath();
   const configuredPath = tokenFilePath.trim();
   if (!configuredPath || !path.isAbsolute(configuredPath)) {
     throw new DaemonCredentialError(
