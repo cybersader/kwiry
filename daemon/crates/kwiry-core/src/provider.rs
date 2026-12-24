@@ -14,12 +14,17 @@
 //! and visible at the commit after it. When an embedding model is loaded,
 //! every commit is also embedded in the background into the partition's own
 //! vector file; that kind has its own state and `asOf`. Nothing here reads a
-//! workspace on disk and nothing is kept across restarts.
+//! workspace on disk.
+//!
+//! A restart serves each partition's last commit again, or discards the
+//! partition when anything about it is in doubt (see `durable`). Vectors are
+//! not kept: the restarted store embeds the commit again by itself.
 //!
 //! Desktop and non-governed: no access control, no member identity, no
 //! excerpt or score on the way out. See `docs/provider-helper-trial.md`.
 
 mod body_words;
+mod durable;
 #[cfg(feature = "semantic-onnx")]
 mod pinned_model;
 mod unicode_tables;
@@ -28,21 +33,23 @@ mod vectors;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, mpsc};
+use std::time::Duration;
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tantivy::collector::{Collector, DocSetCollector, SegmentCollector};
 use tantivy::columnar::Column;
 use tantivy::query::{BooleanQuery, Occur, Query, TermQuery};
 use tantivy::schema::{
-    FAST, Field, INDEXED, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, Value,
+    FAST, Field, INDEXED, IndexRecordOption, STORED, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::tokenizer::{PreTokenizedString, Token};
 use tantivy::{
-    DocId, Index, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher, SegmentOrdinal,
-    SegmentReader, TantivyDocument, Term,
+    DocAddress, DocId, Index, IndexMeta, IndexReader, IndexWriter, ReloadPolicy, Score, Searcher,
+    SegmentOrdinal, SegmentReader, TantivyDocument, Term,
 };
 
 use crate::api::SearchFilters;
@@ -56,6 +63,8 @@ use crate::semantic::{Embedder, embedding_text, rrf_fuse};
 use crate::source::{
     SourceDescriptor, SourcePreparationKind, prepare_source_buffer, room_source_key,
 };
+
+use durable::{CommitRecord, IndexRecord, PartitionRecord, StoredNote};
 
 #[cfg(feature = "semantic-onnx")]
 pub use pinned_model::{PINNED_MODEL_FILES, PINNED_MODEL_REVISION, load_pinned_embedder};
@@ -94,6 +103,17 @@ const EMBED_CHUNKS_PER_BATCH: usize = 128;
 const EMBED_BYTES_PER_BATCH: usize = 1 << 20;
 /// Cap queued delta bookkeeping, independent of how many commits arrive.
 const EMBED_MAX_PENDING_CHANGES: usize = 4096;
+/// How often one partition's embedding may crash before its semantic kind
+/// stays `unavailable` until the next full feed: panics of the worker while
+/// it works on one job, and, counted separately, whole-process deaths during
+/// embedding with nothing embedded in between.
+const EMBED_MAX_PANICS: u32 = 2;
+const EMBED_MAX_DEATHS: u32 = 3;
+/// Pause before the worker continues after a panic.
+const EMBED_RESTART_DELAY: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+/// Present in a partition's directory while it is being embedded; holds how
+/// many processes in a row, this one included, have started and not finished.
+const EMBED_ATTEMPTS: &str = "embedding-attempts";
 
 /// Why the store refused a call. The wire adapter maps each to its contract
 /// token and HTTP status; the store knows neither.
@@ -230,7 +250,8 @@ pub struct ProviderQuery<'a> {
 pub struct ProviderKindStatus {
     pub state: ProviderState,
     pub as_of: Option<ProviderAsOf>,
-    /// Notes committed lexically whose embedding is not finished yet.
+    /// Notes added, changed or deleted by commits the semantic index does
+    /// not reflect yet.
     pub pending_notes: usize,
 }
 
@@ -250,10 +271,10 @@ pub struct ProviderStatus {
     pub semantic: Option<ProviderKindStatus>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum NoteOutcome {
     Indexed,
-    Partial(&'static str),
+    Partial(String),
     Excluded(String),
 }
 
@@ -262,8 +283,8 @@ struct NoteRecord {
     version: String,
     /// Empty for a note excluded before its path was read.
     path: String,
-    /// Body-words document of a searchable note.
-    slot: Option<u64>,
+    /// The note's document in the body-words index.
+    slot: u64,
     outcome: NoteOutcome,
 }
 
@@ -282,21 +303,23 @@ struct RefChange {
     reference: Option<Arc<ProviderReference>>,
 }
 
-/// The body-words index of one generation: one document per searchable
-/// note, holding its `current-body-words-v1` words, so "which notes contain
-/// all of these words" is exact.
+/// The body-words index of one generation: one document per note, holding its
+/// `current-body-words-v1` words (none for an excluded note), so "which notes
+/// contain all of these words" is exact. Each document also stores the note's
+/// record, from which a restart rebuilds the note list.
 struct WordsIndex {
+    index: Index,
     writer: IndexWriter,
     reader: IndexReader,
     slot: Field,
     words: Field,
+    note: Field,
     #[cfg(test)]
     fail_commit: bool,
 }
 
 impl WordsIndex {
-    fn create(dir: &Path) -> ProviderResult<Self> {
-        create_private_dir(dir)?;
+    fn schema() -> (Schema, Field, Field, Field) {
         let mut builder = Schema::builder();
         let slot = builder.add_u64_field("slot", INDEXED | FAST);
         let words = builder.add_text_field(
@@ -307,7 +330,17 @@ impl WordsIndex {
                     .set_index_option(IndexRecordOption::WithFreqs),
             ),
         );
-        let index = Index::create_in_dir(dir, builder.build()).map_err(ProviderError::internal)?;
+        let note = builder.add_text_field("note", STORED);
+        (builder.build(), slot, words, note)
+    }
+
+    fn create(dir: &Path) -> ProviderResult<Self> {
+        create_private_dir(dir)?;
+        Self::over(Index::create_in_dir(dir, Self::schema().0).map_err(ProviderError::internal)?)
+    }
+
+    fn over(index: Index) -> ProviderResult<Self> {
+        let (_, slot, words, note) = Self::schema();
         let writer = index
             .writer_with_num_threads(1, WORDS_WRITER_MEMORY_BYTES)
             .map_err(ProviderError::internal)?;
@@ -317,10 +350,12 @@ impl WordsIndex {
             .try_into()
             .map_err(ProviderError::internal)?;
         Ok(Self {
+            index,
             writer,
             reader,
             slot,
             words,
+            note,
             #[cfg(test)]
             fail_commit: false,
         })
@@ -337,7 +372,7 @@ impl WordsIndex {
         Ok(())
     }
 
-    fn add(&mut self, slot: u64, words: &[String]) -> ProviderResult<()> {
+    fn add(&mut self, note: &StoredNote, words: &[String]) -> ProviderResult<()> {
         let tokens = words
             .iter()
             .enumerate()
@@ -350,7 +385,11 @@ impl WordsIndex {
             })
             .collect();
         let mut document = TantivyDocument::default();
-        document.add_u64(self.slot, slot);
+        document.add_u64(self.slot, note.slot);
+        document.add_text(
+            self.note,
+            serde_json::to_string(note).map_err(ProviderError::internal)?,
+        );
         document.add_pre_tokenized_text(
             self.words,
             PreTokenizedString {
@@ -398,6 +437,10 @@ struct Generation {
     pending_refs: Vec<RefChange>,
     /// Reference changes checkpointed but not yet committed.
     checkpointed_refs: Vec<RefChange>,
+    /// Segment lists of the last recorded commit (ranking, body words).
+    /// Holding them keeps that commit's files on disk while a later feed
+    /// checkpoints and merges, so a crash can always go back to it.
+    recorded: Option<(IndexMeta, IndexMeta)>,
 }
 
 impl Generation {
@@ -406,12 +449,24 @@ impl Generation {
             fs::remove_dir_all(&dir).map_err(ProviderError::internal)?;
         }
         create_private_dir(&dir)?;
-        let schema = build_schema();
+        let index = Index::create_in_dir(&dir, build_schema()).map_err(ProviderError::internal)?;
+        let words = WordsIndex::create(&dir.join("words"))?;
+        Self::over(dir, partition, epoch, n, index, words)
+    }
+
+    fn over(
+        dir: PathBuf,
+        partition: &str,
+        epoch: u64,
+        n: u64,
+        index: Index,
+        words: WordsIndex,
+    ) -> ProviderResult<Self> {
+        let schema = index.schema();
         let fields = Fields::from_schema(&schema).map_err(ProviderError::internal)?;
         let source_key = fields
             .source_key
             .ok_or_else(|| ProviderError::internal("schema has no source_key field"))?;
-        let index = Index::create_in_dir(&dir, schema).map_err(ProviderError::internal)?;
         register_lexical_analyzer(&index);
         let writer = index
             .writer(WRITER_MEMORY_BYTES)
@@ -421,7 +476,6 @@ impl Generation {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()
             .map_err(ProviderError::internal)?;
-        let words = WordsIndex::create(&dir.join("words"))?;
         Ok(Self {
             dir,
             partition: partition.to_owned(),
@@ -441,7 +495,59 @@ impl Generation {
             undo: Vec::new(),
             pending_refs: Vec::new(),
             checkpointed_refs: Vec::new(),
+            recorded: None,
         })
+    }
+
+    /// Reopens the generation `commit` names, exactly at that commit.
+    fn reopen(partition_dir: &Path, name: &str, commit: &CommitRecord) -> ProviderResult<Self> {
+        let damaged = || ProviderError::internal("the index does not match its record");
+        let dir = partition_dir.join(&commit.generation);
+        let index = commit.ranking.reopen(&dir)?;
+        let words = WordsIndex::over(commit.words.reopen(&dir.join("words"))?)?;
+        let mut generation = Self::over(dir, name, commit.epoch, commit.n, index, words)?;
+        if generation.reader.searcher().num_docs() != commit.chunks {
+            return Err(damaged());
+        }
+        let mut slots = HashSet::new();
+        for note in stored_notes(&generation.words.reader.searcher(), generation.words.note)? {
+            generation.next_slot = generation.next_slot.max(note.slot + 1);
+            if !slots.insert(note.slot) || generation.track(note).is_some() {
+                return Err(damaged());
+            }
+        }
+        let searchable = generation.notes.values().filter(|n| n.searchable()).count();
+        if generation.notes.len() as u64 != commit.notes
+            || generation.ids_by_path.len() != searchable
+        {
+            return Err(damaged());
+        }
+        let (_, ranking) = IndexRecord::of(&generation.index)?;
+        let (_, words) = IndexRecord::of(&generation.words.index)?;
+        generation.recorded = Some((ranking, words));
+        Ok(generation)
+    }
+
+    /// Describes the last checkpoint for the partition's record, with the
+    /// segment lists to hold for as long as that record stands.
+    fn describe(&self) -> ProviderResult<(CommitRecord, (IndexMeta, IndexMeta))> {
+        let (ranking, ranking_metas) = IndexRecord::of(&self.index)?;
+        let (words, words_metas) = IndexRecord::of(&self.words.index)?;
+        let generation = self
+            .dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| ProviderError::internal("a generation has no directory name"))?;
+        let record = CommitRecord {
+            generation: generation.to_owned(),
+            epoch: self.epoch,
+            n: self.n,
+            notes: self.notes.len() as u64,
+            chunks: self.reader.searcher().num_docs(),
+            ranking,
+            words,
+        };
+        Ok((record, (ranking_metas, words_metas)))
     }
 
     fn key_term(&self, path: &str) -> Term {
@@ -451,20 +557,72 @@ impl Generation {
     /// Removes `id` from the index and the bookkeeping; returns its record.
     fn detach(&mut self, id: &str) -> Option<NoteRecord> {
         let record = self.notes.remove(id)?;
+        self.words.remove(record.slot);
         if record.searchable() {
             self.ids_by_path.remove(&record.path);
             self.writer.delete_term(self.key_term(&record.path));
-            if let Some(slot) = record.slot {
-                self.words.remove(slot);
-                self.pending_refs.push(RefChange {
-                    id: id.to_owned(),
-                    path: record.path.clone(),
-                    slot,
-                    reference: None,
-                });
-            }
+            self.pending_refs.push(RefChange {
+                id: id.to_owned(),
+                path: record.path.clone(),
+                slot: record.slot,
+                reference: None,
+            });
         }
         Some(record)
+    }
+
+    /// Adds a note's record and body words; its passages are the caller's.
+    fn attach(
+        &mut self,
+        id: &str,
+        version: &str,
+        path: &str,
+        outcome: NoteOutcome,
+        words: &[String],
+    ) -> ProviderResult<()> {
+        let note = StoredNote {
+            slot: self.next_slot,
+            id: id.to_owned(),
+            version: version.to_owned(),
+            path: path.to_owned(),
+            outcome,
+        };
+        self.next_slot += 1;
+        self.words.add(&note, words)?;
+        self.track(note);
+        Ok(())
+    }
+
+    /// Enters a stored note in the bookkeeping; returns a record it replaced.
+    fn track(&mut self, note: StoredNote) -> Option<NoteRecord> {
+        let record = NoteRecord {
+            version: note.version,
+            path: note.path,
+            slot: note.slot,
+            outcome: note.outcome,
+        };
+        if record.searchable() {
+            self.ids_by_path
+                .insert(record.path.clone(), note.id.clone());
+            self.pending_refs.push(RefChange {
+                id: note.id.clone(),
+                path: record.path.clone(),
+                slot: record.slot,
+                reference: Some(Arc::new(ProviderReference {
+                    partition: self.partition.clone(),
+                    id: note.id.clone(),
+                    version: record.version.clone(),
+                })),
+            });
+        }
+        self.notes.insert(note.id, record)
+    }
+
+    /// Records `id` as not searchable without having read it.
+    fn exclude(&mut self, id: &str, reason: &str) -> ProviderResult<()> {
+        let previous = self.detach(id);
+        self.undo.push((id.to_owned(), previous));
+        self.attach(id, "", "", NoteOutcome::Excluded(reason.to_owned()), &[])
     }
 
     fn remove(&mut self, id: &str) {
@@ -504,31 +662,7 @@ impl Generation {
                 .add_document(document)
                 .map_err(ProviderError::internal)?;
         }
-        let mut record = NoteRecord {
-            version: version.to_owned(),
-            path: path.to_owned(),
-            slot: None,
-            outcome: prepared.outcome,
-        };
-        if record.searchable() {
-            let slot = self.next_slot;
-            self.next_slot += 1;
-            self.words.add(slot, &prepared.words)?;
-            record.slot = Some(slot);
-            self.ids_by_path.insert(path.to_owned(), id.to_owned());
-            self.pending_refs.push(RefChange {
-                id: id.to_owned(),
-                path: path.to_owned(),
-                slot,
-                reference: Some(Arc::new(ProviderReference {
-                    partition: self.partition.clone(),
-                    id: id.to_owned(),
-                    version: version.to_owned(),
-                })),
-            });
-        }
-        self.notes.insert(id.to_owned(), record);
-        Ok(())
+        self.attach(id, version, path, prepared.outcome, &prepared.words)
     }
 
     /// Makes the writes so far durable as checkpoint `n` (not yet visible).
@@ -578,6 +712,10 @@ impl Generation {
         self.check_usable()?;
         self.poisoned = true;
         self.rollback()?;
+        self.pin()
+    }
+
+    fn pin(&mut self) -> ProviderResult<(Served, Vec<RefChange>)> {
         self.reader.reload().map_err(ProviderError::internal)?;
         self.words
             .reader
@@ -591,6 +729,7 @@ impl Generation {
             searcher: self.reader.searcher(),
             words: self.words.reader.searcher(),
             words_field: self.words.words,
+            note_field: self.words.note,
             as_of: ProviderAsOf {
                 epoch: self.epoch,
                 n: self.n,
@@ -610,19 +749,19 @@ impl Generation {
         Ok(())
     }
 
-    /// Every searchable note: `(id, version, path)`.
-    fn searchable_notes(&self) -> BTreeMap<String, NoteKey> {
+    /// Every searchable note, as the changes a new vector file starts from.
+    fn searchable_notes(&self) -> Changes {
         self.notes
             .iter()
             .filter(|(_, record)| record.searchable())
             .map(|(id, record)| {
                 (
                     id.clone(),
-                    NoteKey {
+                    Some(NoteKey {
                         id: id.clone(),
                         version: record.version.clone(),
                         path: record.path.clone(),
-                    },
+                    }),
                 )
             })
             .collect()
@@ -637,7 +776,7 @@ impl Generation {
                 NoteOutcome::Indexed => notes += 1,
                 NoteOutcome::Partial(reason) => {
                     notes += 1;
-                    *partial.entry((*reason).to_owned()).or_insert(0) += 1;
+                    *partial.entry(reason.clone()).or_insert(0) += 1;
                 }
                 NoteOutcome::Excluded(reason) => {
                     *excluded.entry(reason.clone()).or_insert(0) += 1;
@@ -658,7 +797,43 @@ struct Served {
     /// The body-words index at the same commit.
     words: Searcher,
     words_field: Field,
+    note_field: Field,
     as_of: ProviderAsOf,
+}
+
+impl Served {
+    /// Every searchable note of this commit, by id.
+    fn searchable_notes(&self) -> ProviderResult<Vec<NoteKey>> {
+        let mut notes: Vec<_> = stored_notes(&self.words, self.note_field)?
+            .into_iter()
+            .filter(|note| !matches!(note.outcome, NoteOutcome::Excluded(_)))
+            .map(|note| NoteKey {
+                id: note.id,
+                version: note.version,
+                path: note.path,
+            })
+            .collect();
+        notes.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+        Ok(notes)
+    }
+}
+
+/// The note records stored in a body-words index.
+fn stored_notes(words: &Searcher, note: Field) -> ProviderResult<Vec<StoredNote>> {
+    let mut notes = Vec::with_capacity(words.num_docs() as usize);
+    for (segment, reader) in words.segment_readers().iter().enumerate() {
+        for doc in reader.doc_ids_alive() {
+            let document: TantivyDocument = words
+                .doc(DocAddress::new(segment as u32, doc))
+                .map_err(ProviderError::internal)?;
+            let stored = document
+                .get_first(note)
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| ProviderError::internal("a note has no stored record"))?;
+            notes.push(serde_json::from_str(stored).map_err(ProviderError::internal)?);
+        }
+    }
+    Ok(notes)
 }
 
 /// Note counts of one commit: searchable notes, excluded and partial notes by
@@ -715,11 +890,11 @@ struct Feed {
     staging: Option<Generation>,
 }
 
-#[derive(Default)]
 struct Writes {
-    /// Highest epoch any `begin` has opened, committed or abandoned. A `full`
-    /// feed may not go below it.
-    highest_epoch: u64,
+    /// What a restart would find. Its `highest_epoch` is the highest any
+    /// `begin` has opened, committed or abandoned: a `full` feed may not go
+    /// below it.
+    record: PartitionRecord,
     /// What the last commit made visible; `None` before the first. Kept apart
     /// from `live.n`, which also moves at checkpoints that are never
     /// committed.
@@ -734,6 +909,16 @@ struct Writes {
 }
 
 impl Writes {
+    fn new(record: PartitionRecord) -> Self {
+        Self {
+            record,
+            committed: None,
+            needs_full: false,
+            live: None,
+            feed: None,
+        }
+    }
+
     /// Drops the open feed, if any, and everything it wrote that was not
     /// committed.
     fn abandon_feed(&mut self) -> ProviderResult<()> {
@@ -817,6 +1002,8 @@ struct Partition {
     retired: AtomicBool,
     /// Outstanding notes in the current full generation, including the running job.
     pending: Mutex<PendingNotes>,
+    /// Processes in a row that died while embedding this partition.
+    embed_deaths: AtomicU32,
 }
 
 fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
@@ -830,21 +1017,84 @@ fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Partition {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, record: PartitionRecord) -> Self {
         Self {
             dir,
-            writes: Mutex::new(Writes::default()),
+            writes: Mutex::new(Writes::new(record)),
             view: RwLock::new(View::default()),
             semantic: RwLock::new(SemanticState::default()),
             vector_writer: Mutex::new(None),
             full_seq: AtomicU64::new(0),
             retired: AtomicBool::new(false),
             pending: Mutex::new(PendingNotes::default()),
+            embed_deaths: AtomicU32::new(0),
         }
+    }
+
+    /// Brings back the partition in `dir` at its last commit (none yet:
+    /// known, but `building`). `Ok(None)` when the directory holds no
+    /// partition; an error when it cannot be trusted.
+    fn restore(dir: &Path) -> ProviderResult<Option<Self>> {
+        let Some(record) = PartitionRecord::load(dir)? else {
+            return Ok(None);
+        };
+        if record.format != durable::format_identity()? {
+            return Err(ProviderError::internal(
+                "it was indexed by a different version",
+            ));
+        }
+        if dir.file_name().and_then(|name| name.to_str()) != Some(&owner_tag(&record.partition)) {
+            return Err(ProviderError::internal("its record is another partition's"));
+        }
+        // Uncommitted full feeds, replaced generations and vector files.
+        for entry in fs::read_dir(dir).map_err(ProviderError::internal)? {
+            let entry = entry.map_err(ProviderError::internal)?;
+            let name = entry.file_name();
+            let kind = entry.file_type().map_err(ProviderError::internal)?;
+            let committed = record.commit.as_ref().map(|c| c.generation.as_str());
+            if kind.is_dir() && name.to_str() != committed {
+                fs::remove_dir_all(entry.path()).map_err(ProviderError::internal)?;
+            } else if name.to_str().is_some_and(|n| n.starts_with("vectors-")) {
+                fs::remove_file(entry.path()).map_err(ProviderError::internal)?;
+            }
+        }
+        let live = record
+            .commit
+            .as_ref()
+            .map(|commit| Generation::reopen(dir, &record.partition, commit))
+            .transpose()?;
+        let partition = Self::new(dir.to_owned(), record);
+        if let Some(mut live) = live {
+            let (served, _) = live.pin()?;
+            let refs = std::mem::take(&mut live.pending_refs);
+            let mut view = write_lock(&partition.view);
+            view.apply(&refs);
+            view.counts = live.status_counts();
+            let mut writes = partition.lock();
+            writes.committed = Some(served.as_of);
+            view.served = Some(Arc::new(served));
+            writes.live = Some(live);
+            partition.full_seq.store(1, Ordering::Release);
+            drop((view, writes));
+            let attempts = fs::read_to_string(dir.join(EMBED_ATTEMPTS));
+            let deaths = attempts.map_or(0, |text| text.trim().parse().unwrap_or(1));
+            partition.embed_deaths.store(deaths, Ordering::Release);
+        }
+        Ok(Some(partition))
     }
 
     fn lock(&self) -> MutexGuard<'_, Writes> {
         lock(&self.writes)
+    }
+
+    /// Best effort: without the mark a crash is merely not counted.
+    fn mark_attempts(&self, count: u32) {
+        let path = self.dir.join(EMBED_ATTEMPTS);
+        let _ = if count == 0 {
+            fs::remove_file(path).map_err(ProviderError::internal)
+        } else {
+            write_private_file(&path, count.to_string().as_bytes())
+        };
     }
 
     fn served(&self) -> Option<Arc<Served>> {
@@ -879,26 +1129,21 @@ struct NoteKey {
     path: String,
 }
 
-enum EmbedWork {
-    Full(BTreeMap<String, NoteKey>),
-    Delta(BTreeMap<String, Option<NoteKey>>),
-}
+/// Net change per note id since the vectors a job starts from: the note's
+/// current state, or `None` for a deletion.
+type Changes = BTreeMap<String, Option<NoteKey>>;
 
-impl EmbedWork {
-    fn visit_ids(&self, mut visit: impl FnMut(&str)) {
-        match self {
-            Self::Full(notes) => notes.keys().for_each(|id| visit(id)),
-            Self::Delta(changes) => changes.keys().for_each(|id| visit(id)),
-        }
-    }
-}
-
-/// Latest lexical snapshot and net work needed to reach it.
+/// Latest lexical snapshot and the net changes needed to reach it.
 struct EmbedJob {
     partition: Arc<Partition>,
     served: Arc<Served>,
     base: u64,
-    work: EmbedWork,
+    /// Embed every note of `served` into a fresh vector file. `changes` then
+    /// only says which notes are waiting for it.
+    rebuild: bool,
+    changes: Changes,
+    /// Worker panics so far while on this work.
+    panics: u32,
 }
 
 #[derive(Default)]
@@ -906,21 +1151,31 @@ struct PendingNotes {
     base: u64,
     /// One entry per affected id; a running job and a queued job can overlap.
     by_id: HashMap<String, usize>,
+    /// Entries visited so far, to pin what one edit costs.
+    #[cfg(test)]
+    touched: usize,
 }
 
 impl PendingNotes {
-    fn add(&mut self, work: &EmbedWork) {
-        work.visit_ids(|id| *self.by_id.entry(id.to_owned()).or_default() += 1);
+    fn add(&mut self, id: &str) {
+        #[cfg(test)]
+        {
+            self.touched += 1;
+        }
+        *self.by_id.entry(id.to_owned()).or_default() += 1;
     }
 
-    fn remove(&mut self, work: &EmbedWork) {
-        work.visit_ids(|id| {
-            let count = self.by_id.get_mut(id).expect("settling a pending id");
+    fn remove(&mut self, id: &str) {
+        #[cfg(test)]
+        {
+            self.touched += 1;
+        }
+        if let Some(count) = self.by_id.get_mut(id) {
             *count -= 1;
             if *count == 0 {
                 self.by_id.remove(id);
             }
-        });
+        }
     }
 }
 
@@ -929,13 +1184,31 @@ impl EmbedJob {
     fn settle(&self) {
         let mut pending = lock(&self.partition.pending);
         if pending.base == self.base {
-            pending.remove(&self.work);
+            for id in self.changes.keys() {
+                pending.remove(id);
+            }
         }
     }
 
     fn moot(&self) -> bool {
         self.partition.retired.load(Ordering::Acquire)
             || self.base != self.partition.full_seq.load(Ordering::Acquire)
+    }
+
+    /// Ends this work with the semantic kind `unavailable` until the next
+    /// full feed.
+    fn fail(&self) {
+        let mut state = write_lock(&self.partition.semantic);
+        if !self.moot() {
+            state.base = self.base;
+            state.failed = true;
+        }
+        self.settle();
+    }
+
+    /// Too many changes to apply one by one: start a fresh vector file.
+    fn bound(&mut self) {
+        self.rebuild |= self.changes.len() > EMBED_MAX_PENDING_CHANGES;
     }
 }
 
@@ -945,6 +1218,9 @@ struct EmbedQueue {
     /// Terminal failure of the only worker. Set while holding `work`, so
     /// enqueue cannot leave work behind after failure cleanup.
     failed: AtomicBool,
+    /// Set when the store is being closed: an embedding cut short from now
+    /// on is not a crash.
+    closing: Mutex<bool>,
 }
 
 impl EmbedQueue {
@@ -955,6 +1231,60 @@ impl EmbedQueue {
         }
         for job in queue.drain(..) {
             lock(&job.partition.pending).by_id.clear();
+        }
+    }
+
+    /// Queues a job again after a panic, together with whatever was queued
+    /// for its partition meanwhile. Its ids are still counted as pending.
+    fn retry(&self, mut job: EmbedJob) {
+        let mut queue = lock(&self.work);
+        let partition = Arc::clone(&job.partition);
+        let mut pending = lock(&partition.pending);
+        if pending.base != job.base {
+            return;
+        }
+        if let Some(index) = queue
+            .iter()
+            .position(|queued| Arc::ptr_eq(&queued.partition, &partition))
+            && let Some(newer) = queue.remove(index)
+        {
+            for (id, change) in newer.changes {
+                if job.changes.contains_key(&id) {
+                    pending.remove(&id);
+                }
+                job.changes.insert(id, change);
+            }
+            job.served = newer.served;
+            job.rebuild |= newer.rebuild;
+            job.bound();
+        }
+        queue.push_back(job);
+    }
+}
+
+/// Marks a partition as being embedded, on disk, until dropped. A mark left
+/// behind means the process died in the middle (a crash in the native model
+/// runtime, or running out of memory), which no `catch_unwind` can see.
+struct EmbedAttempt<'a> {
+    jobs: &'a EmbedQueue,
+    partition: &'a Partition,
+}
+
+impl<'a> EmbedAttempt<'a> {
+    fn start(jobs: &'a EmbedQueue, partition: &'a Partition) -> Self {
+        let deaths = partition.embed_deaths.load(Ordering::Acquire);
+        if !*lock(&jobs.closing) {
+            partition.mark_attempts(deaths + 1);
+        }
+        Self { jobs, partition }
+    }
+}
+
+impl Drop for EmbedAttempt<'_> {
+    fn drop(&mut self) {
+        if !*lock(&self.jobs.closing) {
+            self.partition.embed_deaths.store(0, Ordering::Release);
+            self.partition.mark_attempts(0);
         }
     }
 }
@@ -977,54 +1307,86 @@ pub struct ProviderStore {
     semantic: Option<SemanticShared>,
 }
 
+/// Loads the embedding model for the background worker: once when the store
+/// opens, and again after the worker panicked.
+pub type ProviderEmbedderLoader = Box<dyn FnMut() -> ProviderResult<Box<dyn Embedder>> + Send>;
+
 impl ProviderStore {
-    /// Opens a lexical-only store in `data_dir`, discarding anything a
-    /// previous run left there. Refuses a non-empty directory this store did
-    /// not create, so a mistyped path cannot wipe unrelated data.
+    /// Opens a lexical-only store in `data_dir`. Every partition a previous
+    /// run committed there is served again at exactly that commit; one that
+    /// cannot be trusted is discarded and reported on stderr. Refuses a
+    /// non-empty directory this store did not create, so a mistyped path
+    /// cannot wipe unrelated data.
     ///
     /// Directories it creates are private to the user (0700 on Unix); the
     /// files inside follow the process umask, which the helper sets to 0077.
     pub fn open(data_dir: &Path) -> ProviderResult<Self> {
-        let partitions_dir = prepare_data_dir(data_dir)?;
+        let (partitions_dir, partitions) = open_data_dir(data_dir)?;
         Ok(Self {
             partitions_dir,
-            partitions: Mutex::new(BTreeMap::new()),
+            partitions: Mutex::new(partitions),
             semantic: None,
         })
     }
 
     /// Opens a store that also offers `semantic` and `hybrid`. Both
     /// embedders must load the same model: `query_embedder` answers queries,
-    /// `index_embedder` is moved to a background thread that embeds commits.
+    /// the one from `load_index_embedder` belongs to a background thread that
+    /// embeds commits, starting with the ones a previous run left.
     pub fn open_with_semantic(
         data_dir: &Path,
         query_embedder: Box<dyn Embedder>,
-        index_embedder: Box<dyn Embedder>,
+        mut load_index_embedder: ProviderEmbedderLoader,
     ) -> ProviderResult<Self> {
+        let index_embedder = load_index_embedder()?;
         if query_embedder.profile() != index_embedder.profile() {
             return Err(ProviderError::bad(
                 "query and index embedders load different models",
             ));
         }
         let dimensions = query_embedder.profile().dimensions;
-        let partitions_dir = prepare_data_dir(data_dir)?;
+        let (partitions_dir, partitions) = open_data_dir(data_dir)?;
         let jobs = Arc::new(EmbedQueue::default());
         let worker_jobs = Arc::clone(&jobs);
         let (wake, receiver) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("provider-embed".to_owned())
-            .spawn(move || embed_worker(&worker_jobs, receiver, index_embedder, dimensions))
+            .spawn(move || {
+                embed_worker(
+                    &worker_jobs,
+                    receiver,
+                    index_embedder,
+                    load_index_embedder,
+                    dimensions,
+                )
+            })
             .map_err(ProviderError::internal)?;
+        let semantic = SemanticShared {
+            dimensions,
+            query_embedder: Mutex::new(query_embedder),
+            jobs,
+            wake,
+        };
+        for partition in partitions.values() {
+            semantic.resume(partition);
+        }
         Ok(Self {
             partitions_dir,
-            partitions: Mutex::new(BTreeMap::new()),
-            semantic: Some(SemanticShared {
-                dimensions,
-                query_embedder: Mutex::new(query_embedder),
-                jobs,
-                wake,
-            }),
+            partitions: Mutex::new(partitions),
+            semantic: Some(semantic),
         })
+    }
+
+    /// Tells the store its process is about to exit on purpose, so that an
+    /// embedding cut short is not taken for a crash at the next start.
+    pub fn close(&self) {
+        if let Some(semantic) = &self.semantic {
+            let mut closing = lock(&semantic.jobs.closing);
+            *closing = true;
+            for partition in self.map().values() {
+                partition.mark_attempts(partition.embed_deaths.load(Ordering::Acquire));
+            }
+        }
     }
 
     /// Whether `semantic` and `hybrid` are offered (an embedding model is
@@ -1059,9 +1421,22 @@ impl ProviderStore {
         validate_partition(name)?;
         let partition = {
             let mut map = self.map();
-            Arc::clone(map.entry(name.to_owned()).or_insert_with(|| {
-                Arc::new(Partition::new(self.partitions_dir.join(owner_tag(name))))
-            }))
+            match map.get(name) {
+                Some(partition) => Arc::clone(partition),
+                // Nothing to change in place, and nothing starts building:
+                // the partition stays unknown until a full feed.
+                None if mode == ProviderFeedMode::Delta => {
+                    return Err(ProviderError::new(
+                        ProviderErrorCode::EpochMismatch,
+                        "delta needs a committed epoch",
+                    ));
+                }
+                None => {
+                    let partition = Arc::new(self.create_partition(name, epoch)?);
+                    map.insert(name.to_owned(), Arc::clone(&partition));
+                    partition
+                }
+            }
         };
         let mut writes = partition.lock();
         writes.abandon_feed()?;
@@ -1076,7 +1451,7 @@ impl ProviderStore {
                 }
             }
             ProviderFeedMode::Full => {
-                if epoch < writes.highest_epoch {
+                if epoch < writes.record.highest_epoch {
                     return Err(ProviderError::new(
                         ProviderErrorCode::EpochRegressed,
                         "full needs an epoch at least the highest begun",
@@ -1096,9 +1471,40 @@ impl ProviderStore {
                 Some(Generation::create(dir, name, epoch, floor)?)
             }
         };
-        writes.highest_epoch = writes.highest_epoch.max(epoch);
+        if epoch > writes.record.highest_epoch {
+            let record = PartitionRecord {
+                highest_epoch: epoch,
+                ..writes.record.clone()
+            };
+            if let Err(error) = record.save(&partition.dir) {
+                if let Some(staging) = staging {
+                    let dir = staging.dir.clone();
+                    drop(staging);
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(error);
+            }
+            writes.record = record;
+        }
         writes.feed = Some(Feed { mode, staging });
         Ok(())
+    }
+
+    /// Creates `name` with its record, so that a restart before the first
+    /// commit still knows the partition and reports `building`.
+    fn create_partition(&self, name: &str, epoch: u64) -> ProviderResult<Partition> {
+        let dir = self.partitions_dir.join(owner_tag(name));
+        durable::forget(&dir)?;
+        create_private_dir(&dir)?;
+        let record = PartitionRecord {
+            format: durable::format_identity()?,
+            partition: name.to_owned(),
+            highest_epoch: epoch,
+            commit: None,
+        };
+        record.save(&dir)?;
+        durable::sync_dir(&self.partitions_dir)?;
+        Ok(Partition::new(dir, record))
     }
 
     pub fn put(
@@ -1138,19 +1544,7 @@ impl ProviderStore {
         validate_id(id)?;
         let partition = self.feeding(name)?;
         let mut writes = partition.lock();
-        let target = writes.target()?;
-        let previous = target.detach(id);
-        target.undo.push((id.to_owned(), previous));
-        target.notes.insert(
-            id.to_owned(),
-            NoteRecord {
-                version: String::new(),
-                path: String::new(),
-                slot: None,
-                outcome: NoteOutcome::Excluded(PROVIDER_OVER_TRANSPORT_CAP.to_owned()),
-            },
-        );
-        Ok(())
+        writes.target()?.exclude(id, PROVIDER_OVER_TRANSPORT_CAP)
     }
 
     pub fn delete(&self, name: &str, id: &str) -> ProviderResult<()> {
@@ -1161,8 +1555,8 @@ impl ProviderStore {
         Ok(())
     }
 
-    /// Makes every write so far durable as checkpoint `n`. Visible at the
-    /// next commit.
+    /// Fixes every write so far as checkpoint `n`. Visible, and kept across
+    /// a restart, from the next commit.
     pub fn checkpoint(&self, name: &str, n: u64) -> ProviderResult<()> {
         let partition = self.feeding(name)?;
         let mut writes = partition.lock();
@@ -1185,11 +1579,31 @@ impl ProviderStore {
         let mut writes = partition.lock();
         let feed = writes.feed.take().ok_or_else(ProviderError::no_open_feed)?;
         let full = feed.mode == ProviderFeedMode::Full;
+        let Writes {
+            record,
+            live,
+            needs_full,
+            ..
+        } = &mut *writes;
+        // Durable first, visible second: the record is on stable storage
+        // before any query or the host learns of the commit.
+        let mut publish = |generation: &mut Generation| {
+            let published = generation.publish()?;
+            let (commit, metas) = generation.describe()?;
+            let next = PartitionRecord {
+                commit: Some(commit),
+                ..record.clone()
+            };
+            next.save(&partition.dir)?;
+            *record = next;
+            generation.recorded = Some(metas);
+            Ok(published)
+        };
         let ((served, refs), previous) = if full {
             let mut staging = feed
                 .staging
                 .ok_or_else(|| ProviderError::internal("full feed without an index"))?;
-            let result = match staging.publish() {
+            let result = match publish(&mut staging) {
                 Ok(result) => result,
                 Err(error) => {
                     let dir = staging.dir.clone();
@@ -1199,18 +1613,15 @@ impl ProviderStore {
                 }
             };
             // Keep the previous generation's files until after swapping the view.
-            let previous = writes.live.replace(staging);
-            writes.needs_full = false;
+            let previous = live.replace(staging);
+            *needs_full = false;
             (result, previous)
         } else {
-            let live = writes
-                .live
-                .as_mut()
-                .ok_or_else(ProviderError::no_open_feed)?;
-            match live.publish() {
+            let live = live.as_mut().ok_or_else(ProviderError::no_open_feed)?;
+            match publish(live) {
                 Ok(result) => (result, None),
                 Err(error) => {
-                    writes.needs_full = true;
+                    *needs_full = true;
                     return Err(error);
                 }
             }
@@ -1236,20 +1647,22 @@ impl ProviderStore {
                 } else {
                     partition.full_seq.load(Ordering::Acquire)
                 };
-                let work = if full {
-                    EmbedWork::Full(live.searchable_notes())
-                } else {
-                    delta_work(refs)
-                };
-                semantic.enqueue(
-                    EmbedJob {
-                        partition: Arc::clone(&partition),
-                        served,
-                        base,
-                        work,
+                if full {
+                    partition.embed_deaths.store(0, Ordering::Release);
+                    partition.mark_attempts(0);
+                }
+                semantic.enqueue(EmbedJob {
+                    partition: Arc::clone(&partition),
+                    served,
+                    base,
+                    rebuild: full,
+                    changes: if full {
+                        live.searchable_notes()
+                    } else {
+                        net_changes(refs)
                     },
-                    live,
-                );
+                    panics: 0,
+                });
             }
         }
         writes.committed = Some(as_of);
@@ -1261,15 +1674,18 @@ impl ProviderStore {
         Ok(as_of)
     }
 
-    /// Forgets the partition and deletes its data. Idempotent.
+    /// Forgets the partition and deletes its data. When this returns, no
+    /// restart brings it back. Idempotent, also after an error.
     pub fn retire(&self, name: &str) -> ProviderResult<()> {
         validate_partition(name)?;
         // The map stays locked until the directory is gone, so a `begin` of
         // the same name cannot create its index inside a directory that is
         // being removed.
         let mut map = self.map();
+        let dir = self.partitions_dir.join(owner_tag(name));
         let Some(partition) = map.remove(name) else {
-            return Ok(());
+            // Nothing to do, unless an earlier retire could not finish.
+            return durable::forget(&dir);
         };
         partition.retired.store(true, Ordering::Release);
         let mut writes = partition.lock();
@@ -1284,9 +1700,10 @@ impl ProviderStore {
             pending.base = u64::MAX;
             pending.by_id.clear();
         }
-        *writes = Writes::default();
-        let _ = fs::remove_dir_all(&partition.dir);
-        Ok(())
+        writes.feed = None;
+        writes.live = None;
+        writes.committed = None;
+        durable::forget(&dir)
     }
 
     /// Lexical query with terms derived from `text` (see [`Self::ask`]).
@@ -1681,7 +2098,8 @@ fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn prepare_data_dir(data_dir: &Path) -> ProviderResult<PathBuf> {
+/// Prepares `data_dir` and brings back every partition committed there.
+fn open_data_dir(data_dir: &Path) -> ProviderResult<(PathBuf, BTreeMap<String, Arc<Partition>>)> {
     create_private_dir(data_dir)?;
     let marker = data_dir.join(DATA_MARKER);
     let empty = fs::read_dir(data_dir)
@@ -1696,11 +2114,40 @@ fn prepare_data_dir(data_dir: &Path) -> ProviderResult<PathBuf> {
     restrict_to_owner(data_dir, 0o700)?;
     write_private_file(&marker, b"disposable provider store; safe to delete\n")?;
     let partitions_dir = data_dir.join("partitions");
-    if partitions_dir.exists() {
-        fs::remove_dir_all(&partitions_dir).map_err(ProviderError::internal)?;
-    }
     create_private_dir(&partitions_dir)?;
-    Ok(partitions_dir)
+    restrict_to_owner(&partitions_dir, 0o700)?;
+    durable::sync_dir(data_dir)?;
+    let mut partitions = BTreeMap::new();
+    for entry in fs::read_dir(&partitions_dir).map_err(ProviderError::internal)? {
+        let entry = entry.map_err(ProviderError::internal)?;
+        let dir = entry.path();
+        if !entry.file_type().map_err(ProviderError::internal)?.is_dir() {
+            fs::remove_file(&dir).map_err(ProviderError::internal)?;
+            continue;
+        }
+        // Whatever goes wrong, the answer is the same: this partition is
+        // gone and says so. A panic on unexpected file contents included.
+        let restored =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Partition::restore(&dir)))
+                .unwrap_or_else(|_| Err(ProviderError::internal("reading it panicked")));
+        match restored {
+            Ok(Some(partition)) => {
+                let name = partition.lock().record.partition.clone();
+                partitions.insert(name, Arc::new(partition));
+            }
+            Ok(None) => durable::forget(&dir)?,
+            Err(error) => {
+                eprintln!(
+                    "provider helper: discarded partition directory {}: {}; the partition is \
+                     unavailable until the host sends a full feed",
+                    entry.file_name().display(),
+                    error.detail
+                );
+                durable::forget(&dir)?;
+            }
+        }
+    }
+    Ok((partitions_dir, partitions))
 }
 
 /// Classify coverage against the lexical snapshot under the view lock.
@@ -1725,20 +2172,18 @@ fn semantic_state(
 }
 
 /// The net effect of one delta commit, per id (the last change wins).
-fn delta_work(changes: Vec<RefChange>) -> EmbedWork {
-    EmbedWork::Delta(
-        changes
-            .into_iter()
-            .map(|change| {
-                let key = change.reference.map(|reference| NoteKey {
-                    id: change.id.clone(),
-                    version: reference.version.clone(),
-                    path: change.path,
-                });
-                (change.id, key)
-            })
-            .collect(),
-    )
+fn net_changes(changes: Vec<RefChange>) -> Changes {
+    changes
+        .into_iter()
+        .map(|change| {
+            let key = change.reference.map(|reference| NoteKey {
+                id: change.id.clone(),
+                version: reference.version.clone(),
+                path: change.path,
+            });
+            (change.id, key)
+        })
+        .collect()
 }
 
 impl SemanticShared {
@@ -1756,55 +2201,76 @@ impl SemanticShared {
         )
     }
 
+    /// Embeds a restored partition's commit again, unless doing so has
+    /// already taken the process down several times in a row.
+    fn resume(&self, partition: &Arc<Partition>) {
+        let writes = partition.lock();
+        let (Some(live), Some(served)) = (&writes.live, partition.served()) else {
+            return;
+        };
+        let base = partition.full_seq.load(Ordering::Acquire);
+        if partition.embed_deaths.load(Ordering::Acquire) >= EMBED_MAX_DEATHS {
+            eprintln!(
+                "provider helper: embedding a partition ended the process {EMBED_MAX_DEATHS} \
+                 times in a row; its semantic search is unavailable until a full feed"
+            );
+            let mut state = write_lock(&partition.semantic);
+            state.base = base;
+            state.failed = true;
+            return;
+        }
+        self.enqueue(EmbedJob {
+            partition: Arc::clone(partition),
+            served,
+            base,
+            rebuild: true,
+            changes: live.searchable_notes(),
+            panics: 0,
+        });
+    }
+
     /// Never waits for passage embedding or a vector transaction. The view
     /// lock pairs pending accounting with the lexical commit that queued it.
-    fn enqueue(&self, mut job: EmbedJob, live: &Generation) {
+    /// Joining work already queued for the partition visits only the ids of
+    /// the new commit, however much is queued.
+    fn enqueue(&self, mut job: EmbedJob) {
         let partition = Arc::clone(&job.partition);
         let mut queue = lock(&self.jobs.work);
         if self.jobs.failed.load(Ordering::Acquire) {
             return;
         }
-        let queued = queue
-            .iter()
-            .position(|old| Arc::ptr_eq(&old.partition, &partition));
         let mut pending = lock(&partition.pending);
         if pending.base != job.base {
-            *pending = PendingNotes {
-                base: job.base,
-                by_id: HashMap::new(),
-            };
+            // Work for an earlier full feed no longer counts.
+            pending.base = job.base;
+            pending.by_id = HashMap::new();
         }
-        if let Some(index) = queued
-            && let Some(previous) = queue.remove(index)
-            && previous.base == job.base
-        {
-            pending.remove(&previous.work);
-            if let EmbedWork::Delta(changes) = job.work {
-                job.work = match previous.work {
-                    EmbedWork::Full(mut notes) => {
-                        for (id, change) in changes {
-                            if let Some(note) = change {
-                                notes.insert(id, note);
-                            } else {
-                                notes.remove(&id);
-                            }
-                        }
-                        EmbedWork::Full(notes)
+        let queued = queue
+            .iter_mut()
+            .find(|queued| Arc::ptr_eq(&queued.partition, &partition));
+        match queued {
+            Some(queued) if queued.base == job.base => {
+                for (id, change) in job.changes {
+                    if !queued.changes.contains_key(&id) {
+                        pending.add(&id);
                     }
-                    EmbedWork::Delta(mut earlier) => {
-                        earlier.extend(changes);
-                        EmbedWork::Delta(earlier)
-                    }
-                };
+                    queued.changes.insert(id, change);
+                }
+                queued.served = job.served;
+                queued.rebuild |= job.rebuild;
+                queued.bound();
+            }
+            queued => {
+                for id in job.changes.keys() {
+                    pending.add(id);
+                }
+                job.bound();
+                match queued {
+                    Some(queued) => *queued = job,
+                    None => queue.push_back(job),
+                }
             }
         }
-        if matches!(&job.work, EmbedWork::Delta(changes) if changes.len() > EMBED_MAX_PENDING_CHANGES)
-        {
-            job.work = EmbedWork::Full(live.searchable_notes());
-        }
-        pending.add(&job.work);
-        let index = queued.unwrap_or(queue.len());
-        queue.insert(index, job);
         drop(pending);
         // Full is fine: the worker already has a wakeup. If it disconnected,
         // no partition's backlog can be processed.
@@ -2009,38 +2475,85 @@ impl SegmentCollector for SlotSegmentCollector {
 }
 
 /// One worker, draining one coalesced job per partition in queue order.
+///
+/// A panic ends neither the worker nor other partitions' work. The embedder
+/// and the vector connection it unwound through are not trusted again: both
+/// are replaced, and the job is queued once more, last. A second panic on it
+/// makes that partition's semantic kind `unavailable` until its next full
+/// feed. So a job that always panics runs twice per full feed, never in a
+/// loop. Only when the model cannot be loaded again does the whole lane stop.
 fn embed_worker(
     jobs: &EmbedQueue,
     wake: mpsc::Receiver<()>,
-    mut embedder: Box<dyn Embedder>,
+    embedder: Box<dyn Embedder>,
+    mut load: ProviderEmbedderLoader,
     dimensions: usize,
 ) {
+    let mut embedder = Some(embedder);
     while wake.recv().is_ok() {
         loop {
-            let Some(job) = lock(&jobs.work).pop_front() else {
+            let Some(mut job) = lock(&jobs.work).pop_front() else {
                 break;
             };
-            // Catch a panic only to retire the lane and account for the lost
-            // work. Never reuse the embedder or its writer after unwinding.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let embedder = embedder.as_deref_mut().expect("reloaded after a panic");
                 // `true` means the job already settled while publishing coverage.
-                let result = run_job(&job, embedder.as_mut(), dimensions);
-                if !matches!(result, Ok(true)) {
-                    let mut state = write_lock(&job.partition.semantic);
-                    if let Err(error) = result
-                        && !job.moot()
-                    {
-                        eprintln!("provider helper: embedding failed: {}", error.detail);
-                        state.base = job.base;
-                        state.failed = true;
+                match run_job(jobs, &job, embedder, dimensions) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _state = write_lock(&job.partition.semantic);
+                        job.settle();
                     }
-                    job.settle();
+                    Err(error) => {
+                        if !job.moot() {
+                            eprintln!("provider helper: embedding failed: {}", error.detail);
+                        }
+                        job.fail();
+                    }
                 }
             }));
-            if result.is_err() {
-                jobs.fail(&mut lock(&jobs.work), Some(&job));
-                return;
+            if result.is_ok() {
+                continue;
             }
+            std::thread::sleep(EMBED_RESTART_DELAY);
+            let reloaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(embedder.take());
+                load()
+            }));
+            match reloaded {
+                Ok(Ok(fresh)) if fresh.profile().dimensions == dimensions => {
+                    embedder = Some(fresh);
+                }
+                _ => {
+                    eprintln!(
+                        "provider helper: the embedding worker crashed and its model could not \
+                         be loaded again; semantic search is unavailable until a restart"
+                    );
+                    jobs.fail(&mut lock(&jobs.work), Some(&job));
+                    return;
+                }
+            }
+            job.panics += 1;
+            if job.panics >= EMBED_MAX_PANICS {
+                eprintln!(
+                    "provider helper: embedding crashed {EMBED_MAX_PANICS} times on one \
+                     partition; its semantic search is unavailable until a full feed"
+                );
+                job.fail();
+                continue;
+            }
+            if !job.moot() {
+                let mut writer = lock(&job.partition.vector_writer);
+                if let Some(VectorWriter { path, conn }) = writer.take() {
+                    drop(conn);
+                    // SQLite still holds the last published transaction.
+                    *writer = vectors::open(&path, dimensions)
+                        .ok()
+                        .map(|conn| VectorWriter { path, conn });
+                }
+                job.rebuild |= writer.is_none();
+            }
+            jobs.retry(job);
         }
     }
 }
@@ -2056,7 +2569,12 @@ impl Drop for StagedVectors {
     }
 }
 
-fn run_job(job: &EmbedJob, embedder: &mut dyn Embedder, dimensions: usize) -> ProviderResult<bool> {
+fn run_job(
+    jobs: &EmbedQueue,
+    job: &EmbedJob,
+    embedder: &mut dyn Embedder,
+    dimensions: usize,
+) -> ProviderResult<bool> {
     if job.moot() {
         return Ok(false);
     }
@@ -2067,8 +2585,10 @@ fn run_job(job: &EmbedJob, embedder: &mut dyn Embedder, dimensions: usize) -> Pr
             return Ok(false);
         }
     }
-    match &job.work {
-        EmbedWork::Full(notes) => {
+    let _attempt = EmbedAttempt::start(jobs, &job.partition);
+    match job.rebuild {
+        true => {
+            let notes = job.served.searchable_notes()?;
             let mut staged = StagedVectors(job.partition.dir.join(format!(
                 "vectors-{}-{}.sqlite",
                 job.base,
@@ -2076,7 +2596,7 @@ fn run_job(job: &EmbedJob, embedder: &mut dyn Embedder, dimensions: usize) -> Pr
             )));
             let mut conn = vectors::open(&staged.0, dimensions)?;
             let tx = vectors::begin(&mut conn)?;
-            if !embed_notes(job, &tx, notes.values(), embedder, dimensions)? {
+            if !embed_notes(job, &tx, notes.iter(), embedder, dimensions)? {
                 return Ok(false);
             }
             vectors::commit(tx)?;
@@ -2107,13 +2627,13 @@ fn run_job(job: &EmbedJob, embedder: &mut dyn Embedder, dimensions: usize) -> Pr
             }
             Ok(true)
         }
-        EmbedWork::Delta(changes) => {
+        false => {
             let mut writer = lock(&job.partition.vector_writer);
             let writer = writer
                 .as_mut()
                 .ok_or_else(|| ProviderError::internal("a delta arrived before any full feed"))?;
             let tx = vectors::begin(&mut writer.conn)?;
-            for (id, change) in changes {
+            for (id, change) in &job.changes {
                 if change.is_none() {
                     vectors::remove_note(&tx, id)?;
                 }
@@ -2121,7 +2641,7 @@ fn run_job(job: &EmbedJob, embedder: &mut dyn Embedder, dimensions: usize) -> Pr
             if !embed_notes(
                 job,
                 &tx,
-                changes.values().filter_map(Option::as_ref),
+                job.changes.values().filter_map(Option::as_ref),
                 embedder,
                 dimensions,
             )? {
@@ -2317,9 +2837,9 @@ fn prepare(owner: &str, path: &str, bytes: &[u8]) -> ProviderResult<Prepared> {
         .as_deref()
         .is_some_and(|warning| warning.contains("frontmatter"))
     {
-        NoteOutcome::Partial("frontmatter_not_extracted")
+        NoteOutcome::Partial("frontmatter_not_extracted".to_owned())
     } else {
-        NoteOutcome::Partial("partial_extraction")
+        NoteOutcome::Partial("partial_extraction".to_owned())
     };
     Ok(Prepared {
         outcome,

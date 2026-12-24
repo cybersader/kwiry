@@ -37,11 +37,11 @@ kwiry --data-dir <dir> provider-helper --socket <dir>/provider.sock \
   only from `--model-dir` (see "Model files" below) and never downloaded.
 - **Read-only on the workspace:** it never opens a workspace file. It indexes
   only the bytes it is sent.
-- **Data directory:** disposable. Cleared at start (refused if non-empty and
-  not created by this mode — marker file `.provider-store`). Nothing is kept
-  across restarts: after a restart every partition is `unavailable` until the
-  host feeds it again with `begin(full)`. The helper locks the directory for
-  its whole life before clearing anything, so a second helper on the same
+- **Data directory:** disposable, and refused if non-empty and not created by
+  this mode (marker file `.provider-store`). Each partition's last commit is
+  served again after a restart; see "After a restart or a crash". The helper
+  locks the directory for its whole life before touching anything, so a second
+  helper on the same
   directory (under any socket name) refuses to start; a restart waits up to
   five seconds for the old helper to exit. The directory and every directory
   under it are mode `0700`; the helper runs with umask `0077`, so every file
@@ -63,10 +63,11 @@ about 375 MiB per edit at 62,000 notes — and would dominate one-edit timings):
   the committed index keeps serving until `commit` swaps the new one in, so
   every id not put since the `begin` is gone.
 - `begin(delta)` changes the committed index in place.
-- `checkpoint(n)` makes the writes so far durable in both Tantivy indexes;
-  `commit` makes everything up to the last checkpoint visible (reader reload
-  and a swap of the path → reference map). Writes after the last checkpoint
-  are dropped at commit.
+- `checkpoint(n)` flushes the writes so far to both Tantivy indexes;
+  `commit` records everything up to the last checkpoint as the partition's
+  durable state and then makes it visible (reader reload and a swap of the
+  path → reference map). Writes after the last checkpoint are dropped at
+  commit.
 
 Deleted documents stay in their segment until Tantivy's merge policy rewrites
 it (the daemon expunges them at every publication; this mode does not).
@@ -75,8 +76,52 @@ count dead copies until a merge, so ranking after many edits can differ
 slightly from a rebuild of the same notes.
 
 Each generation also holds a small **body-words index**: one document per
-searchable note with its `current-body-words-v1` words (see below), used only
-to decide which notes contain all of a query's `terms`.
+note with its `current-body-words-v1` words (see below; none for an excluded
+note), used only to decide which notes contain all of a query's `terms`. Each
+document also stores the note's id, version, path and outcome, from which a
+restart rebuilds the note list.
+
+### After a restart or a crash
+
+The contract (v2 §2.2) allows a restarted provider two answers: exactly the
+last commit, or `building`. The helper gives the first, because nothing would
+be building on its own and a host would have to send every note again after
+every restart. What a host sees, and what it does:
+
+| What the helper had | `state`, `asOf` after the restart | What the host resends |
+|---|---|---|
+| A commit | `ready` at exactly that commit | Everything after `asOf`, as a `delta`. An open feed is lost, including its checkpoints, whose numbers are free again. |
+| A begun partition, never committed | `building`, `null` | Everything, as a `full`. The feed is lost: `put`, `checkpoint` and `commit` answer `409 no_open_feed`, and `delta` answers `409 epoch_mismatch`. |
+| A commit it cannot trust | `unavailable`, `null` | Everything, as a `full`. `delta` answers `409 epoch_mismatch`, and the state stays `unavailable` until the `full` begins. |
+| A retired or unknown partition | `unavailable`, `null` | Nothing, or a `full` to start it. |
+
+So `asOf` alone says what to resend, and `null` always means everything. If
+the helper dies between recording a commit and answering it, the restarted
+helper reports that commit although the host saw no reply.
+
+How it holds:
+
+- Each partition directory has one small record, `partition.json`: its name,
+  the highest epoch begun, and for the last commit its `asOf` and the exact
+  segment list and files of both Tantivy indexes. `commit` replaces it
+  atomically and flushes it to disk before anything becomes visible and before
+  it returns. One record covers both indexes, so they cannot be reopened at
+  two different commits.
+- While a feed is open, the files of the recorded commit stay on disk even
+  when checkpoints and merges stop using them. At start, every other file is
+  deleted, so uncommitted text does not remain either.
+- A partition is **discarded**, with a line on stderr, if its record fails its
+  SHA-256, a needed file is missing or fails its checksum (Tantivy's CRC-32,
+  read in full at every start), the note or passage counts differ, or it was
+  written by a build with a different version, index format, preparation,
+  schema, matcher or Unicode data. A temporary read error counts as doubt too.
+- `retire` deletes the record first, and durably. A directory without a record
+  is deleted at start, so an interrupted retire is completed. If deleting
+  fails, `retire` answers `500 internal` and can be repeated.
+- **Vectors are not kept.** The restarted helper embeds the commit again by
+  itself: the semantic kind is `building` with `asOf: null` and a falling
+  `pendingNotes`, and needs nothing from the host. For a large partition this
+  repeats the whole first embedding.
 
 ### Lexical: ranking and the recall obligation
 
@@ -147,7 +192,8 @@ and every commit is also embedded:
 - **Background embedding:** a lexical commit does not wait for embedding.
   One worker handles one running job and at most one queued job per
   partition. It coalesces pending changes at the latest commit and rebuilds
-  from that snapshot if more than 4,096 distinct changes accumulate. Passage
+  from that snapshot if more than 4,096 distinct changes accumulate. Adding a
+  commit to a queued job visits only that commit's notes. Passage
   batches hold at most 128 chunks and 1 MiB of text, except that a larger
   single chunk runs alone. A `full` build publishes a fresh file only when
   complete; a `delta` streams into a single SQLite transaction. A later
@@ -157,13 +203,22 @@ and every commit is also embedded:
   `building` at the last fully embedded commit of the current full feed,
   or at `null` with no semantic refs until that feed has vectors. On an
   embedding failure, the current generation is `unavailable`; a new `full`
-  feed is needed to recover. If the sole worker exits unexpectedly, all
-  semantic coverage becomes `unavailable`, outstanding work is discarded,
-  and the helper must restart to resume embedding. Lexical stays available.
+  feed (or a restart) embeds it again. Lexical stays available.
   Semantic answers exclude vectors whose note version does not match the
   lexical snapshot. Scans do not hold the lexical view while waiting for
   SQLite or scoring; they retry if lexical or semantic publication changes
   the snapshot they read.
+- **Crashes:** if the worker panics, it pauses for a second, loads the model
+  again and tries the same work once more, after the other partitions; the
+  kind stays `building` meanwhile. A second panic on that work makes this
+  partition's semantic kind `unavailable` until its next `full` feed, and the
+  worker goes on with the others. If the model cannot be loaded again, all
+  semantic coverage is `unavailable` until the helper restarts. A crash that
+  ends the whole process (in the native model runtime, or out of memory) is
+  counted in the partition's directory: after three in a row without a
+  finished embedding in between, the restarted helper no longer embeds that
+  partition, reports `unavailable` for the kind, and serves keyword search.
+  SIGTERM and Ctrl-C are not counted; SIGKILL during an embedding is.
 - **semantic:** the query is embedded once; each asked partition scans its
   eligible notes and ranks by best chunk (cosine-equivalent L2 on normalized
   vectors), then `id` bytes, before cutting at the limit. The per-partition
@@ -175,8 +230,11 @@ and every commit is also embedded:
   entries per partition: `mode: "lexical"` and `mode: "semantic"`. The
   recall obligation is a lexical rule and does not apply to `hybrid`.
 - **status** adds `"semantic": {"state", "asOf", "pendingNotes"}` when a model
-  is loaded. `pendingNotes` counts distinct note ids with outstanding work
-  across running and queued jobs, including pending deletions.
+  is loaded. `pendingNotes` counts the distinct notes added, changed or deleted
+  by commits the semantic index does not reflect yet, across running and
+  queued work. After a `full` commit or a restart that is every searchable
+  note. It is 0 while `building` only when no note changed, for example after a
+  `delta` that only moved the checkpoint, or a `full` that left no notes.
 
 ### Partition scoping (why an unasked partition cannot influence a result)
 
@@ -295,7 +353,8 @@ host recovers as contract §2.2 rule 2 describes for a lost feed: a `full`
 resync with the same epoch, whose checkpoints count from the committed `n`
 (so resending the abandoned checkpoint number is accepted). A `delta`
 abandoned before any checkpoint leaves nothing behind and needs no resync,
-unless a checkpoint failed. If either index fails a checkpoint, the helper
+unless a checkpoint failed. A restart also ends the refusal, because it goes
+back to the recorded commit. If either index fails a checkpoint, the helper
 cannot know whether both persisted the same writes. It refuses to publish
 or to take another delta on that generation, and keeps serving the last
 commit until a full resync succeeds.
@@ -335,8 +394,9 @@ arrives is prepared and searched unless the preparation itself excludes it.
 - `coverage`: exactly one entry per requested partition and kind (two for
   `hybrid`): `ready` (a committed feed is served, possibly with a newer feed
   open), `building` (known, nothing committed yet; for the semantic kind also
-  while embedding lags), `unavailable` (unknown or retired; semantic after an
-  embedding failure). `asOf` is `null` when nothing is committed.
+  while embedding lags), `unavailable` (unknown, retired or discarded at
+  start; semantic after an embedding failure). `asOf` is `null` when nothing is
+  committed.
 - `refs`: one per (partition, id), deterministic order, with the version that
   was committed at that partition's `asOf`. No scores, text or excerpts.
 
@@ -376,9 +436,12 @@ returned as refs. An unknown partition answers `state: "unavailable"`.
 - Socket tests: `cargo test -j 2 -p kwiry --test provider_helper` drive the
   whole wire above, including every refusal listed, recovery from an
   abandoned delta checkpoint, data-directory permissions, a chunked body
-  over the cap, and exclusion between helper instances.
+  over the cap, exclusion between helper instances, SIGKILL after every step
+  of a feed, at arbitrary moments of a continuous one and inside commits, and
+  a damaged index.
 - Store tests: `cargo test -j 2 -p kwiry-core --lib provider::` (feeds,
-  abandoned-delta recovery, the recall obligation including the partner's
+  abandoned-delta recovery, restart, every file of a partition damaged in four
+  ways, worker panics, processes killed while embedding, the recall obligation including the partner's
   `galka` case, partition scoping of vector search, embedding lag, the
   matcher port, the vector file, and — with `--features semantic-onnx` — the
   refusal of missing or different model files).

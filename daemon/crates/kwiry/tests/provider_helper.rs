@@ -2,8 +2,9 @@
 //! minimal HTTP/1.1 client, following the search provider contract (DRAFT
 //! v1) wire form: hello, full feed, commit, query, a delta edit and delete,
 //! status, partition sets, refusals, retire; plus recovery from an abandoned
-//! delta, data-directory permissions, the streamed-body cap, and exclusion
-//! between helper instances (audit K-1).
+//! delta, data-directory permissions, the streamed-body cap, exclusion
+//! between helper instances (audit K-1), and what a helper killed with SIGKILL
+//! or started on damaged files serves.
 #![cfg(unix)]
 
 use std::io::{Read, Write};
@@ -11,6 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -822,7 +825,7 @@ fn provider_helper_replaces_a_stale_socket_once_under_concurrent_starts() {
 }
 
 /// Audit K-1: a replacement started right after SIGTERM, before the old helper
-/// has exited, waits for the data directory and then serves an empty store.
+/// has exited, waits for the data directory and then serves its last commit.
 #[test]
 fn provider_helper_restart_right_after_sigterm_takes_over() {
     let root = tempfile::tempdir().unwrap();
@@ -845,6 +848,321 @@ fn provider_helper_restart_right_after_sigterm_takes_over() {
     assert_serves_hello(&new);
     let (status, report) = call(&new, "GET", "/v1/partitions/p1/status", None);
     assert_eq!(status, 200);
-    assert_eq!(report["asOf"], json!(null), "{report}");
+    assert_eq!(report["state"], "ready", "{report}");
+    assert_eq!(report["asOf"], json!({"epoch": 1, "n": 1}), "{report}");
+    assert_eq!(refs(&query(&new, &["p1"], "quokka")), ["p1/id-a"]);
     terminate(&mut new);
+}
+
+/// Kills the helper with SIGKILL and starts another on the same data.
+fn kill_and_restart(root: &Path, mut helper: Helper) -> Helper {
+    helper.child.kill().unwrap();
+    helper.child.wait().unwrap();
+    let next = spawn(&root.join("data"), &helper.socket, Stdio::null());
+    wait_serving(&next);
+    next
+}
+
+fn status(helper: &Helper, p: &str) -> Value {
+    let (code, report) = call(helper, "GET", &format!("/v1/partitions/{p}/status"), None);
+    assert_eq!(code, 200);
+    report
+}
+
+/// SIGKILL after each step of a feed: the restarted helper reports the last
+/// commit it acknowledged, serves exactly its notes, and takes the resend.
+#[test]
+fn provider_helper_killed_during_a_feed_serves_the_last_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut helper = start(root.path());
+    let ok = (200, json!({}));
+
+    // Before the first commit there is nothing to serve, and the feed is lost.
+    assert_eq!(begin(&helper, "p1", 1, "full"), ok);
+    put(&helper, "p1", "id-a", "a.md", "quokka one\n");
+    assert_eq!(checkpoint(&helper, "p1", 1), ok);
+    helper = kill_and_restart(root.path(), helper);
+    let report = status(&helper, "p1");
+    assert_eq!(
+        (&report["state"], &report["asOf"]),
+        (&json!("building"), &json!(null))
+    );
+    assert_eq!(code(&commit(&helper, "p1")), (409, "no_open_feed"));
+    assert_eq!(
+        code(&begin(&helper, "p1", 1, "delta")),
+        (409, "epoch_mismatch")
+    );
+
+    assert_eq!(begin(&helper, "p1", 1, "full"), ok);
+    put(&helper, "p1", "id-a", "a.md", "quokka one\n");
+    put(&helper, "p1", "id-b", "b.md", "quokka two\n");
+    assert_eq!(checkpoint(&helper, "p1", 1), ok);
+    assert_eq!(commit(&helper, "p1").0, 200);
+
+    let last = json!({"epoch": 1, "n": 1});
+    let expect_last = |helper: &Helper, at: &str| {
+        let report = status(helper, "p1");
+        assert_eq!(report["state"], "ready", "killed after {at}");
+        assert_eq!(report["asOf"], last, "killed after {at}");
+        assert_eq!(report["notes"], 2, "killed after {at}");
+        let answer = query(helper, &["p1"], "quokka");
+        assert_eq!(answer["coverage"][0]["asOf"], last, "killed after {at}");
+        assert_eq!(refs(&answer), ["p1/id-a", "p1/id-b"], "killed after {at}");
+        let one = answer["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "id-a")
+            .unwrap();
+        assert_eq!(one["version"], sha256(b"quokka one\n"), "killed after {at}");
+    };
+    // Each kind of feed, killed after each of its steps before the commit.
+    for (mode, epoch) in [("delta", 1), ("full", 1), ("full", 2)] {
+        for steps in 0..5 {
+            helper = kill_and_restart(root.path(), helper);
+            let at = format!("step {steps} of a {mode} feed at epoch {epoch}");
+            assert_eq!(begin(&helper, "p1", epoch, mode), ok, "{at}");
+            if steps > 0 {
+                put(&helper, "p1", "id-a", "a.md", "quokka edited\n");
+            }
+            if steps > 1 {
+                put(&helper, "p1", "ghost", "ghost.md", "quokka ghost\n");
+                let gone = call(&helper, "DELETE", "/v1/partitions/p1/items/id-b", None);
+                assert_eq!(gone, ok);
+            }
+            if steps > 2 {
+                assert_eq!(checkpoint(&helper, "p1", 2), ok);
+            }
+            if steps > 3 {
+                put(&helper, "p1", "ghost2", "ghost2.md", "quokka ghost\n");
+                assert_eq!(checkpoint(&helper, "p1", 3), ok);
+            }
+            helper = kill_and_restart(root.path(), helper);
+            expect_last(&helper, &at);
+        }
+    }
+
+    // Retired is retired, whatever happens next.
+    assert_eq!(call(&helper, "DELETE", "/v1/partitions/p1", None), ok);
+    helper = kill_and_restart(root.path(), helper);
+    let report = status(&helper, "p1");
+    assert_eq!(
+        (&report["state"], &report["asOf"]),
+        (&json!("unavailable"), &json!(null))
+    );
+    assert!(refs(&query(&helper, &["p1"], "quokka")).is_empty());
+}
+
+/// Sends one request and reports whether a complete 200 came back: the
+/// helper may be killed at any moment.
+fn try_call(socket: &Path, head: String, body: &[u8]) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return false;
+    };
+    let mut reply = Vec::new();
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.read_to_end(&mut reply);
+    reply.starts_with(b"HTTP/1.1 200") && reply.ends_with(b"}")
+}
+
+fn try_post(socket: &Path, verb: &str, body: Value) -> bool {
+    let body = body.to_string();
+    let head = format!(
+        "POST /v1/partitions/p1/{verb} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+         Search-Provider-Profile: v1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    try_call(socket, head, body.as_bytes())
+}
+
+/// The notes of commit `n` below: one edited by every commit, and the three
+/// newest of a series that gains one note and loses one.
+fn notes_at(n: u64) -> Vec<(String, String)> {
+    let mut notes = vec![("cur".to_owned(), format!("quokka revision {n}\n"))];
+    for tick in n.saturating_sub(2).max(1)..=n {
+        notes.push((format!("t{tick}"), format!("quokka tick {tick}\n")));
+    }
+    notes
+}
+
+/// Feeds commits `from`.. until a call fails; returns the last commit that
+/// was acknowledged and the last one that was asked for. `progress` is odd
+/// while a commit is in flight, and goes up by two per commit.
+fn feed_until_killed(socket: &Path, from: u64, progress: &AtomicU64) -> (u64, u64) {
+    let mut acknowledged = from - 1;
+    for n in from.. {
+        let put = |id: &str, body: &str| {
+            let head = format!(
+                "PUT /v1/partitions/p1/items/{id} HTTP/1.1\r\nHost: localhost\r\n\
+                 Connection: close\r\nSearch-Provider-Profile: v1\r\n\
+                 Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+                 Provider-Item-Version: {}\r\nProvider-Item-Path: {id}.md\r\n\r\n",
+                body.len(),
+                sha256(body.as_bytes())
+            );
+            try_call(socket, head, body.as_bytes())
+        };
+        let dropped = n.saturating_sub(3);
+        let delete = format!(
+            "DELETE /v1/partitions/p1/items/t{dropped} HTTP/1.1\r\nHost: localhost\r\n\
+             Connection: close\r\nSearch-Provider-Profile: v1\r\n\r\n"
+        );
+        // Two checkpoints per commit, so that the files of the last commit
+        // are already superseded on disk when the second one runs.
+        let fed = try_post(socket, "begin", json!({"epoch": 1, "mode": "delta"}))
+            && put("cur", &format!("quokka draft {n}\n"))
+            && try_post(socket, "checkpoint", json!({"n": 2 * n}))
+            && put("cur", &format!("quokka revision {n}\n"))
+            && put(&format!("t{n}"), &format!("quokka tick {n}\n"))
+            && try_call(socket, delete, b"")
+            && try_post(socket, "checkpoint", json!({"n": 2 * n + 1}));
+        if !fed {
+            return (acknowledged, acknowledged);
+        }
+        progress.fetch_add(1, Ordering::AcqRel);
+        if !try_post(socket, "commit", json!({})) {
+            return (acknowledged, n);
+        }
+        acknowledged = n;
+        progress.fetch_add(1, Ordering::AcqRel);
+    }
+    unreachable!("the helper is always killed")
+}
+
+/// SIGKILL at arbitrary moments of a continuous feed. Whatever was going on,
+/// the restarted helper is at a commit no older than the last one it
+/// acknowledged and holds exactly that commit's notes.
+#[test]
+fn provider_helper_killed_at_arbitrary_moments_never_mixes_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let mut helper = start(root.path());
+    assert_eq!(begin(&helper, "p1", 1, "full"), (200, json!({})));
+    put(&helper, "p1", "cur", "cur.md", "quokka revision 0\n");
+    assert_eq!(checkpoint(&helper, "p1", 1), (200, json!({})));
+    assert_eq!(commit(&helper, "p1").0, 200);
+
+    // Commit `n` is checkpoint `2n + 1`; the one above is commit 0.
+    let mut at = 0;
+    let (mut during_commit, mut unacknowledged) = (0, 0);
+    for round in 0..24_u64 {
+        let socket = helper.socket.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let fed = Arc::clone(&progress);
+        let started = Instant::now();
+        let feeder = std::thread::spawn(move || feed_until_killed(&socket, at + 1, &fed));
+        let reach = |step: u64| {
+            while progress.load(Ordering::Acquire) < step {
+                assert!(started.elapsed() < Duration::from_secs(30), "no progress");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        };
+        reach(4);
+        if round % 2 == 0 {
+            // A different phase of the whole feed each time.
+            std::thread::sleep(started.elapsed() / 2 * round as u32 / 24);
+        } else {
+            // A different moment inside the third commit each time.
+            reach(5);
+            std::thread::sleep(Duration::from_micros(round * 300));
+        }
+        helper.child.kill().unwrap();
+        let (acknowledged, asked) = feeder.join().unwrap();
+        helper = kill_and_restart(root.path(), helper);
+
+        let report = status(&helper, "p1");
+        assert_eq!(report["state"], "ready", "round {round}: {report}");
+        assert_eq!(report["asOf"]["epoch"], 1);
+        let n = (report["asOf"]["n"].as_u64().unwrap() - 1) / 2;
+        assert!(
+            (acknowledged..=asked).contains(&n),
+            "round {round}: at {n}, acknowledged {acknowledged}, asked {asked}"
+        );
+        during_commit += u64::from(asked > acknowledged);
+        unacknowledged += u64::from(n > acknowledged);
+        let answer = query(&helper, &["p1"], "quokka");
+        let mut found: Vec<_> = answer["refs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].clone(), r["version"].clone()))
+            .collect();
+        found.sort_by_key(|(id, _)| id.to_string());
+        let mut expected: Vec<_> = notes_at(n)
+            .into_iter()
+            .map(|(id, body)| (json!(id), json!(sha256(body.as_bytes()))))
+            .collect();
+        expected.sort_by_key(|(id, _)| id.to_string());
+        assert_eq!(found, expected, "round {round} at commit {n}");
+        at = n;
+    }
+    assert!(at >= 48, "the feed barely ran: {at} commits");
+    assert!(during_commit > 0, "no kill landed inside a commit");
+    eprintln!(
+        "{at} commits over 24 kills, {during_commit} of them during a commit, \
+         {unacknowledged} of those durable without a reply"
+    );
+}
+
+/// A damaged index is discarded with a message, not served; the rest of the
+/// store is unaffected and a full feed recovers it.
+#[test]
+fn provider_helper_discards_a_damaged_partition() {
+    let root = tempfile::tempdir().unwrap();
+    let mut helper = start(root.path());
+    for p in ["p1", "p2"] {
+        assert_eq!(begin(&helper, p, 1, "full"), (200, json!({})));
+        put(&helper, p, "id-a", "a.md", "quokka\n");
+        assert_eq!(checkpoint(&helper, p, 1), (200, json!({})));
+        assert_eq!(commit(&helper, p).0, 200);
+    }
+    helper.child.kill().unwrap();
+    helper.child.wait().unwrap();
+    // Flip one bit in one file of the committed index.
+    let partition = root.path().join("data/partitions").join(sha256(b"p1"));
+    let generation = std::fs::read_dir(&partition)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    let store = std::fs::read_dir(&generation)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "store"))
+        .unwrap();
+    let mut bytes = std::fs::read(&store).unwrap();
+    bytes[3] ^= 1;
+    std::fs::write(&store, bytes).unwrap();
+
+    let mut helper = spawn(&root.path().join("data"), &helper.socket, Stdio::piped());
+    wait_serving(&helper);
+    let report = status(&helper, "p1");
+    assert_eq!(
+        (&report["state"], &report["asOf"]),
+        (&json!("unavailable"), &json!(null))
+    );
+    assert!(!partition.exists());
+    let answer = query(&helper, &["p1", "p2"], "quokka");
+    assert_eq!(answer["coverage"][0]["state"], "unavailable");
+    assert_eq!(answer["coverage"][1]["state"], "ready");
+    assert_eq!(refs(&answer), ["p2/id-a"]);
+
+    assert_eq!(
+        code(&begin(&helper, "p1", 1, "delta")),
+        (409, "epoch_mismatch")
+    );
+    assert_eq!(status(&helper, "p1")["state"], "unavailable");
+    assert_eq!(begin(&helper, "p1", 1, "full"), (200, json!({})));
+    put(&helper, "p1", "id-a", "a.md", "quokka\n");
+    assert_eq!(checkpoint(&helper, "p1", 1), (200, json!({})));
+    assert_eq!(commit(&helper, "p1").0, 200);
+    assert_eq!(refs(&query(&helper, &["p1"], "quokka")), ["p1/id-a"]);
+
+    terminate(&mut helper);
+    let mut stderr = String::new();
+    let mut pipe = helper.child.stderr.take().unwrap();
+    pipe.read_to_string(&mut stderr).unwrap();
+    assert!(stderr.contains("discarded partition"), "{stderr}");
+    assert!(stderr.contains("full feed"), "{stderr}");
 }

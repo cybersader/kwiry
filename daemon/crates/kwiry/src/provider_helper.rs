@@ -303,11 +303,11 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
     // the mask is set once, before the first file is created.
     // SAFETY: umask only swaps the process file-mode mask.
     unsafe { libc::umask(0o077) };
-    // Taken before the store clears anything: a second helper on the same
-    // directory, under any socket name, refuses instead of wiping a live
+    // Taken before the store touches anything: a second helper on the same
+    // directory, under any socket name, refuses instead of changing a live
     // index. Never dropped, so the kernel releases it when the process exits:
     // blocking store work can outlive this function, and a successor must not
-    // clear the directory while that work still writes to it.
+    // reopen the directory while that work still writes to it.
     std::mem::forget(lock_data_dir(&data_dir).await?);
     let store = tokio::task::spawn_blocking(move || open_store(&data_dir, model)).await??;
     let (listener, bound) = bind_socket(&socket).await?;
@@ -317,10 +317,13 @@ pub(crate) async fn run(socket: PathBuf, data_dir: PathBuf, model: ModelOptions)
         socket.display(),
         wire::retrieval(store.semantic_enabled()).join(", ")
     );
-    let service = router(Arc::new(store)).into_make_service_with_connect_info::<PeerUid>();
+    let store = Arc::new(store);
+    let service = router(Arc::clone(&store)).into_make_service_with_connect_info::<PeerUid>();
     let result = axum::serve(listener, service)
         .with_graceful_shutdown(crate::server::shutdown_signal())
         .await;
+    // This exit is deliberate, whatever is still being embedded.
+    store.close();
     // The listener is closed by now; remove the path only if it still names
     // the socket this process bound, never a successor's.
     bound.remove().await;
@@ -509,15 +512,17 @@ fn open_store(data_dir: &Path, model: ModelOptions) -> Result<ProviderStore> {
     };
     #[cfg(feature = "semantic-onnx")]
     {
-        let index = kwiry_core::load_pinned_embedder(&model_dir, model.embed_threads)
-            .map_err(anyhow)
-            .context("semantic search refused")?;
         // Queries embed a few words; a small thread count keeps them off the
         // cores the background worker is using.
         let query = kwiry_core::load_pinned_embedder(&model_dir, Some(2))
             .map_err(anyhow)
             .context("semantic search refused")?;
-        ProviderStore::open_with_semantic(data_dir, query, index).map_err(anyhow)
+        // Loaded now, and again if the background worker crashes.
+        let index =
+            Box::new(move || kwiry_core::load_pinned_embedder(&model_dir, model.embed_threads));
+        ProviderStore::open_with_semantic(data_dir, query, index)
+            .map_err(anyhow)
+            .context("semantic search refused")
     }
     #[cfg(not(feature = "semantic-onnx"))]
     {

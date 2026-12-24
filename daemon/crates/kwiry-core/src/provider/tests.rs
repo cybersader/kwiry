@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::semantic::test_support::HashEmbedder;
 
+mod restart;
+
 fn put(store: &ProviderStore, p: &str, id: &str, path: &str, body: &str) {
     store
         .put(p, id, &hex_sha256(body.as_bytes()), path, body.as_bytes())
@@ -70,9 +72,19 @@ fn semantic_store(dir: &Path) -> ProviderStore {
     ProviderStore::open_with_semantic(
         dir,
         Box::new(HashEmbedder::new()),
-        Box::new(HashEmbedder::new()),
+        loads(HashEmbedder::new()),
     )
     .unwrap()
+}
+
+/// Loads `first`, and a plain embedder after each worker panic.
+fn loads(first: impl Embedder + 'static) -> ProviderEmbedderLoader {
+    let mut first: Option<Box<dyn Embedder>> = Some(Box::new(first));
+    Box::new(move || {
+        Ok(first
+            .take()
+            .unwrap_or_else(|| Box::new(HashEmbedder::new())))
+    })
 }
 
 /// Waits until the semantic kind of `p` has caught up with its lexical kind.
@@ -669,7 +681,7 @@ fn hybrid_retries_if_an_edit_and_delete_land_between_legs() {
             inner: HashEmbedder::new(),
             gate: Some((entered, released)),
         }),
-        Box::new(HashEmbedder::new()),
+        loads(HashEmbedder::new()),
     )
     .unwrap();
     feed(
@@ -934,36 +946,221 @@ fn pending_notes_counts_distinct_ids_across_running_and_queued_work() {
     assert_eq!(caught_up(&store, "p").as_of, Some(latest));
 }
 
+/// One edit while a large job waits costs the edit, not the job: the ids
+/// already queued are neither counted nor copied again.
 #[test]
-fn embedding_worker_panic_marks_running_and_queued_partitions_unavailable() {
+fn one_edit_under_a_large_backlog_touches_only_its_own_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, entered, resume) = paused_indexer(dir.path());
+    feed(&store, "busy", &[("a", "a.md", "quokka")]);
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    for n in 0..300 {
+        put(&store, "p", &format!("n{n}"), &format!("{n}.md"), "quokka");
+    }
+    store.checkpoint("p", 1).unwrap();
+    store.commit("p").unwrap();
+    let partition = store.known("p").unwrap().unwrap();
+    let pending = || store.status("p").unwrap().semantic.unwrap().pending_notes;
+    assert_eq!(pending(), 300);
+
+    lock(&partition.pending).touched = 0;
+    store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+    put(&store, "p", "n7", "7.md", "quokka edited");
+    put(&store, "p", "new", "new.md", "quokka new");
+    store.checkpoint("p", 2).unwrap();
+    let latest = store.commit("p").unwrap();
+    let touched = lock(&partition.pending).touched;
+    assert!(touched <= 2, "two changed notes visited {touched} entries");
+    assert_eq!(pending(), 301);
+
+    resume.send(true).unwrap();
+    assert_eq!(caught_up(&store, "p").as_of, Some(latest));
+    let answer = ask(&store, &["p"], "edited", ProviderMode::Semantic, None, 200);
+    assert_eq!(answer.refs.len(), 200);
+    let edited = answer.refs.iter().find(|r| r.id == "n7").unwrap();
+    assert_eq!(edited.version, hex_sha256(b"quokka edited"));
+}
+
+/// Over 4,096 changes the vectors are rebuilt instead of edited. The deleted
+/// notes stay counted until that is done, so the count is not 0 while the
+/// kind is `building`.
+#[test]
+fn pending_notes_counts_a_very_large_deletion() {
+    let count = EMBED_MAX_PENDING_CHANGES + 4;
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let store = gated_store(dir.path(), &gate);
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    for n in 0..count {
+        put(&store, "p", &format!("n{n}"), &format!("{n}.md"), "quokka");
+    }
+    store.checkpoint("p", 1).unwrap();
+    store.commit("p").unwrap();
+    caught_up(&store, "p");
+
+    // Keep the worker busy elsewhere while everything is deleted.
+    let closed = gate.lock().unwrap();
+    feed(&store, "busy", &[("a", "a.md", "quokka")]);
+    store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+    for n in 0..count {
+        store.delete("p", &format!("n{n}")).unwrap();
+    }
+    store.checkpoint("p", 2).unwrap();
+    let latest = store.commit("p").unwrap();
+    let semantic = store.status("p").unwrap().semantic.unwrap();
+    assert_eq!(semantic.state, ProviderState::Building);
+    assert_eq!(semantic.pending_notes, count);
+    drop(closed);
+    assert_eq!(caught_up(&store, "p").as_of, Some(latest));
+    assert!(ordered(&store, &["p"], "quokka", ProviderMode::Semantic, 5).is_empty());
+}
+
+/// Waits until the semantic kind of `p` is `unavailable`.
+fn gave_up(store: &ProviderStore, p: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let semantic = store.status(p).unwrap().semantic.unwrap();
+        if semantic.state == ProviderState::Unavailable {
+            assert_eq!((semantic.as_of, semantic.pending_notes), (None, 0));
+            return;
+        }
+        assert!(Instant::now() < deadline, "still {semantic:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn embedding_worker_panic_recovers_running_and_queued_partitions() {
     let dir = tempfile::tempdir().unwrap();
     let (store, entered, resume) = paused_indexer(dir.path());
     feed(&store, "running", &[("a", "a.md", "quokka")]);
     entered.recv_timeout(Duration::from_secs(10)).unwrap();
     for p in ["queued1", "queued2"] {
         feed(&store, p, &[("a", "a.md", "quokka")]);
-        assert_eq!(store.status(p).unwrap().semantic.unwrap().pending_notes, 1);
     }
+    // More work for the partition whose job is about to crash.
+    store.begin("running", 1, ProviderFeedMode::Delta).unwrap();
+    put(&store, "running", "a", "a.md", "quokka edited");
+    put(&store, "running", "b", "b.md", "quokka second");
+    store.checkpoint("running", 2).unwrap();
+    let latest = store.commit("running").unwrap();
     resume.send(false).unwrap();
-    let queue = &store.semantic.as_ref().unwrap().jobs;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !queue.failed.load(Ordering::Acquire) {
-        assert!(Instant::now() < deadline, "worker panic not recorded");
-        std::thread::sleep(Duration::from_millis(5));
+    for p in ["running", "queued1", "queued2"] {
+        // Also asserts that nothing is left pending.
+        caught_up(&store, p);
     }
-    assert!(lock(&queue.work).is_empty());
-    // A new full feed cannot resurrect a dead worker.
+    assert_eq!(caught_up(&store, "running").as_of, Some(latest));
+    let mut found = ordered(&store, &["running"], "quokka", ProviderMode::Semantic, 5);
+    found.sort();
+    assert_eq!(found, ["running/a", "running/b"]);
+}
+
+/// Panics on every batch holding the word `poison`, and counts them.
+struct PoisonedPassages(HashEmbedder, Arc<AtomicU64>);
+
+impl Embedder for PoisonedPassages {
+    fn profile(&self) -> &crate::semantic::EmbeddingProfile {
+        self.0.profile()
+    }
+
+    fn embed_passages(&mut self, texts: &[String]) -> crate::Result<Vec<Vec<f32>>> {
+        if texts.iter().any(|text| text.contains("poison")) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+            panic!("injected: poisoned passage");
+        }
+        self.0.embed_passages(texts)
+    }
+
+    fn embed_query(&mut self, text: &str) -> crate::Result<Vec<f32>> {
+        self.0.embed_query(text)
+    }
+}
+
+/// A note that always crashes the worker costs its own partition the semantic
+/// kind, after two attempts, and nobody else anything.
+#[test]
+fn a_note_that_always_crashes_the_worker_is_given_up_after_two_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let panics = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&panics);
+    let store = ProviderStore::open_with_semantic(
+        dir.path(),
+        Box::new(HashEmbedder::new()),
+        Box::new(move || {
+            Ok(Box::new(PoisonedPassages(
+                HashEmbedder::new(),
+                Arc::clone(&counter),
+            )))
+        }),
+    )
+    .unwrap();
+    feed(&store, "p", &[("a", "a.md", "quokka")]);
+    caught_up(&store, "p");
+    store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+    put(&store, "p", "bad", "bad.md", "quokka poison");
+    store.checkpoint("p", 2).unwrap();
+    store.commit("p").unwrap();
+    feed(&store, "other", &[("a", "a.md", "quokka")]);
+    gave_up(&store, "p");
+    caught_up(&store, "other");
+    assert_eq!(ids(&store, &["p"], "quokka"), ["p/a", "p/bad"]);
+    let answer = ask(
+        &store,
+        &["p", "other"],
+        "quokka",
+        ProviderMode::Semantic,
+        None,
+        5,
+    );
+    assert_eq!(answer.coverage[0].state, ProviderState::Unavailable);
+    assert_eq!(answer.coverage[1].state, ProviderState::Ready);
+    assert_eq!(answer.refs.len(), 1);
+
+    // It stays that way: neither time nor another edit starts it again.
+    store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+    put(&store, "p", "c", "c.md", "quokka");
+    store.checkpoint("p", 3).unwrap();
+    store.commit("p").unwrap();
+    std::thread::sleep(EMBED_RESTART_DELAY * 5);
+    gave_up(&store, "p");
+    assert_eq!(panics.load(Ordering::Acquire), 2);
+
+    // A full feed without the note recovers it.
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    put(&store, "p", "a", "a.md", "quokka");
+    store.checkpoint("p", 4).unwrap();
+    store.commit("p").unwrap();
+    caught_up(&store, "p");
+}
+
+#[test]
+fn a_model_that_cannot_be_loaded_again_leaves_semantic_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (entered, running) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let mut first = Some(PausedPassages {
+        inner: HashEmbedder::new(),
+        gate: Some((entered, paused)),
+    });
+    let store = ProviderStore::open_with_semantic(
+        dir.path(),
+        Box::new(HashEmbedder::new()),
+        Box::new(move || match first.take() {
+            Some(first) => Ok(Box::new(first)),
+            None => Err(ProviderError::internal("injected: model is gone")),
+        }),
+    )
+    .unwrap();
+    feed(&store, "running", &[("a", "a.md", "quokka")]);
+    running.recv_timeout(Duration::from_secs(10)).unwrap();
+    feed(&store, "queued", &[("a", "a.md", "quokka")]);
+    resume.send(false).unwrap();
+    gave_up(&store, "running");
     feed(&store, "later", &[("a", "a.md", "quokka")]);
-    let partitions = ["running", "queued1", "queued2", "later"];
+    let partitions = ["running", "queued", "later"];
     for p in partitions {
-        let status = store.status(p).unwrap();
-        assert_eq!(status.state, ProviderState::Ready);
-        let semantic = status.semantic.unwrap();
-        assert_eq!(semantic.state, ProviderState::Unavailable);
-        assert_eq!(semantic.as_of, None);
-        assert_eq!(semantic.pending_notes, 0);
-        let partition = store.known(p).unwrap().unwrap();
-        assert!(lock(&partition.pending).by_id.is_empty());
+        gave_up(&store, p);
     }
     let answer = ask(
         &store,
@@ -974,13 +1171,7 @@ fn embedding_worker_panic_marks_running_and_queued_partitions_unavailable() {
         5,
     );
     assert!(answer.refs.is_empty());
-    assert!(
-        answer
-            .coverage
-            .iter()
-            .all(|c| c.state == ProviderState::Unavailable)
-    );
-    assert_eq!(ids(&store, &partitions, "quokka").len(), 4);
+    assert_eq!(ids(&store, &partitions, "quokka").len(), 3);
 }
 
 struct PausedPassages {
@@ -1012,7 +1203,7 @@ fn paused_indexer(dir: &Path) -> (ProviderStore, mpsc::Receiver<()>, mpsc::Sende
     let store = ProviderStore::open_with_semantic(
         dir,
         Box::new(HashEmbedder::new()),
-        Box::new(PausedPassages {
+        loads(PausedPassages {
             inner: HashEmbedder::new(),
             gate: Some((entered, paused)),
         }),
@@ -1028,7 +1219,7 @@ fn embedding_large_delta_limits_passages_per_call() {
     let store = ProviderStore::open_with_semantic(
         dir.path(),
         Box::new(HashEmbedder::new()),
-        Box::new(RecordingEmbedder {
+        loads(RecordingEmbedder {
             inner: HashEmbedder::new(),
             batches: Arc::clone(&batches),
         }),
@@ -1081,7 +1272,7 @@ fn gated_store(dir: &Path, gate: &Arc<Mutex<()>>) -> ProviderStore {
     ProviderStore::open_with_semantic(
         dir,
         Box::new(HashEmbedder::new()),
-        Box::new(GatedEmbedder {
+        loads(GatedEmbedder {
             inner: HashEmbedder::new(),
             gate: Arc::clone(gate),
         }),
@@ -1120,7 +1311,7 @@ fn semantic_lag_is_reported_and_never_serves_stale_versions() {
     let store = ProviderStore::open_with_semantic(
         dir.path(),
         Box::new(HashEmbedder::new()),
-        Box::new(GatedEmbedder {
+        loads(GatedEmbedder {
             inner: HashEmbedder::new(),
             gate: Arc::clone(&gate),
         }),
@@ -1247,4 +1438,52 @@ fn semantic_lag_is_reported_and_never_serves_stale_versions() {
         ),
         ["A/z1"]
     );
+}
+
+/// Measurement, not a check: how long one edit takes while a large job is
+/// queued for its partition. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn edit_latency_under_a_large_embedding_backlog() {
+    const NOTES: usize = 20_000;
+    const EDITS: usize = 41;
+    let dir = tempfile::tempdir().unwrap();
+    let (store, entered, resume) = paused_indexer(dir.path());
+    feed(&store, "busy", &[("a", "a.md", "quokka")]);
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    for n in 0..NOTES {
+        let id = format!("{n:043}");
+        put(&store, "p", &id, &format!("{n}.md"), "quokka");
+    }
+    store.checkpoint("p", 1).unwrap();
+    store.commit("p").unwrap();
+    let mut commits = Vec::new();
+    let mut edits = Vec::new();
+    for n in 0..EDITS {
+        let started = Instant::now();
+        store.begin("p", 1, ProviderFeedMode::Delta).unwrap();
+        put(
+            &store,
+            "p",
+            &format!("{n:043}"),
+            &format!("{n}.md"),
+            "otter",
+        );
+        store.checkpoint("p", 2 + n as u64).unwrap();
+        let committing = Instant::now();
+        store.commit("p").unwrap();
+        commits.push(committing.elapsed());
+        edits.push(started.elapsed());
+    }
+    commits.sort();
+    edits.sort();
+    eprintln!(
+        "{NOTES} notes queued, {EDITS} edits: commit median {:?} max {:?}; whole edit median {:?} max {:?}",
+        commits[EDITS / 2],
+        commits[EDITS - 1],
+        edits[EDITS / 2],
+        edits[EDITS - 1],
+    );
+    resume.send(true).unwrap();
 }
