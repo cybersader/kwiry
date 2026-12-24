@@ -57,7 +57,7 @@ export class KwirySettingTab extends PluginSettingTab {
     // The mobile app has one backend, so there is nothing to choose there.
     if (!mobileApp) new Setting(containerEl)
       .setName("Search backend")
-      .setDesc(hostSelected ? "Host search never switches to another backend on failure."
+      .setDesc(hostSelected ? "Your workspace does the searching. If that fails, Kwiry does not switch to another kind of search."
         : daemonAvailable
           ? "Backend selection is explicit. A daemon failure never activates in-plugin search."
           : DAEMON_HOST_UNAVAILABLE_GUIDANCE)
@@ -92,7 +92,7 @@ export class KwirySettingTab extends PluginSettingTab {
 
     if (hostSelected) {
       new Setting(containerEl).setName(HOST_SEARCH_LABEL).setDesc(hostAvailable
-        ? "Search runs in the host. This plugin does not build an index in this mode."
+        ? "Your workspace looks for the words you type in the text of your notes, but may not search every folder. Kwiry does not build an index of its own."
         : hostSearchSituationMessage(hostSituation, mobileApp));
     } else if (this.plugin.settings.backendProfile === "daemon") {
       this.renderDaemonSettings(containerEl);

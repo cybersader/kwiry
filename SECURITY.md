@@ -10,7 +10,7 @@ claims in [ROADMAP.md](ROADMAP.md).
 
 ## Report a vulnerability privately
 
-Use [GitHub private vulnerability reporting](https://github.com/cybersader/kwir/security/advisories/new)
+Use [GitHub private vulnerability reporting](https://github.com/cybersader/kwiry/security/advisories/new)
 (**Security → Report a vulnerability**) when the form is available. The owner must
 enable private vulnerability reporting in repository settings before this route
 can accept reports. If the form is unavailable, open a public issue requesting a
