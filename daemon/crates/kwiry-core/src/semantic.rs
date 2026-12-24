@@ -46,12 +46,7 @@ impl EmbeddingProfile {
 
     pub fn fingerprint(&self) -> String {
         let canonical = serde_json::to_string(self).expect("profile serializes");
-        let digest = Sha256::digest(canonical.as_bytes());
-        let mut out = String::with_capacity(64);
-        for byte in digest {
-            out.push_str(&format!("{byte:02x}"));
-        }
-        out
+        crate::hex_sha256(canonical.as_bytes())
     }
 }
 
@@ -89,7 +84,7 @@ pub fn embedding_source_identity(content_hash: &str, format: SourceFormat) -> St
         digest.update((component.len() as u64).to_le_bytes());
         digest.update(component.as_bytes());
     }
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 pub trait Embedder: Send {
@@ -747,5 +742,20 @@ mod tests {
         let fused = rrf_fuse(&["b".to_owned()], &["a".to_owned()], 60.0);
         assert_eq!(fused[0].0, "a");
         assert_eq!(fused[1].0, "b");
+    }
+
+    #[test]
+    fn embedding_profile_and_source_identities_are_pinned() {
+        assert_eq!(
+            EmbeddingProfile::bge_small_en_v15().fingerprint(),
+            "de6dbd104ea4918d5fae37af19c103170e9301bf0e8ca913b8edbd27e54d40e3"
+        );
+        assert_eq!(
+            embedding_source_identity(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                SourceFormat::Markdown,
+            ),
+            "849c6b25bb92da8cd0c24c05e1b43c2c4c666128ee2abe0d76c6e8c80d88484c"
+        );
     }
 }

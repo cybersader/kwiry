@@ -965,7 +965,7 @@ fn canonical_hash<T: Serialize>(domain: &[u8], value: &T) -> String {
     digest.update(domain);
     digest.update((canonical.len() as u64).to_be_bytes());
     digest.update(canonical);
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 #[cfg(test)]

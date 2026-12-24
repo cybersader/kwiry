@@ -304,6 +304,45 @@ fn fr11_ingest_config_refuses_openclast_before_desktop_discovery() {
     );
 }
 
+#[cfg(feature = "portable")]
+pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(all(test, feature = "portable"))]
+#[test]
+fn encode_lower_hex_preserves_leading_zeros_and_lowercase_nibbles() {
+    assert_eq!(encode_lower_hex(&[]), "");
+    assert_eq!(encode_lower_hex(&[0x00]), "00");
+    assert_eq!(
+        encode_lower_hex(&[0x00, 0x01, 0x0a, 0x0f, 0x10, 0xab, 0xff]),
+        "00010a0f10abff"
+    );
+}
+
+#[cfg(all(test, feature = "native"))]
+#[test]
+fn sha256_hex_outputs_are_pinned_for_empty_standard_and_leading_zero_inputs() {
+    assert_eq!(
+        hex_sha256(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        hex_sha256(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        hex_sha256(b"286"),
+        "00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+    );
+}
+
 #[cfg(feature = "native")]
 pub use config::{valid_room_identifier, valid_tenant_identifier};
 #[cfg(feature = "native")]

@@ -17,7 +17,7 @@ use crate::profile::{
 };
 use crate::{b64, grammar, jws};
 use hkdf::Hkdf;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashSet, VecDeque};

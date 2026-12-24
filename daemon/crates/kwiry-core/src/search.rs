@@ -2972,7 +2972,6 @@ mod tests {
 
     #[test]
     fn hit_hash_covers_raw_crlf_bom_and_frontmatter_bytes_and_agrees_across_chunks() {
-        use sha2::{Digest, Sha256};
         let temp = tempdir().unwrap();
         let root = temp.path().join("notes");
         let data = temp.path().join("data");
@@ -3004,7 +3003,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap(); // Hydration cannot consult the current source.
         let hits = search(&data, "greenplum", 20);
         for (path, bytes) in notes {
-            let expected = format!("{:x}", Sha256::digest(bytes));
+            let expected = crate::hex_sha256(bytes);
             let matching: Vec<_> = hits.iter().filter(|hit| hit.path == path).collect();
             assert_eq!(matching.len(), if path == "lines.md" { 2 } else { 1 });
             for hit in matching {

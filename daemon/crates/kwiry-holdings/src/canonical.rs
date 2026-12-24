@@ -45,16 +45,20 @@ fn write(value: &Value, out: &mut String) {
     }
 }
 
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// `sha256:` followed by the lowercase hex SHA-256 of `bytes`: the form of
 /// `report_digest` (v2 §4.3) and of report evidence (§4.1).
 pub fn sha256_tagged(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(71);
-    out.push_str("sha256:");
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    format!("sha256:{}", encode_lower_hex(&Sha256::digest(bytes)))
 }
 
 /// SHA-256 over `label ‖ 0x00 ‖ JCS(value)`: a domain-separated digest.
@@ -95,6 +99,27 @@ mod tests {
             tagged,
             "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            super::sha256_tagged(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_tagged(b"286"),
+            "sha256:00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+        );
         assert!(!super::is_sha256_tagged("sha256:ABC"));
+    }
+
+    #[test]
+    fn labelled_digest_is_pinned() {
+        let value = serde_json::json!({"b": "x", "a": 1});
+        assert_eq!(
+            super::labelled_digest("test-label", &value),
+            [
+                0x8e, 0x87, 0xe0, 0xe2, 0x29, 0x8c, 0x2b, 0x0e, 0xa7, 0x4d, 0x71, 0xc0, 0x8e, 0xba,
+                0xb6, 0x6d, 0xe0, 0xc7, 0xa0, 0x46, 0x6b, 0xa6, 0x95, 0x90, 0x72, 0x21, 0x3c, 0xb0,
+                0x92, 0x87, 0xa9, 0x72,
+            ]
+        );
     }
 }
