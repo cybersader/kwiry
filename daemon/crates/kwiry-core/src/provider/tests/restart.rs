@@ -720,3 +720,84 @@ fn closing_while_embedding_is_not_counted_as_a_death() {
     store.close();
     assert!(!attempts.exists());
 }
+
+/// A failed save of a full feed may already have renamed `partition.json` to
+/// the new generation. Dropping the staging writer must not drop the
+/// `IndexMeta` values protecting those segments while a finishing background
+/// merge can still garbage-collect them; settling or retiring releases them.
+#[test]
+fn a_failed_full_save_keeps_staging_segments_from_gc_until_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProviderStore::open(dir.path()).unwrap();
+    commit_p(&store);
+
+    // Build a full feed with two segments in both indexes so a merge replaces
+    // the recorded segments and triggers Tantivy garbage collection.
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    put(&store, "p", "first", "first.md", "quokka first");
+    store.checkpoint("p", 3).unwrap();
+    put(&store, "p", "second", "second.md", "quokka second");
+    store.checkpoint("p", 4).unwrap();
+
+    // Clone both Tantivy `Index` handles so we share their segment-meta
+    // inventories with the staging generation after `commit` drops it.
+    let partition = store.known("p").unwrap().unwrap();
+    let (ranking_index, words_index) = {
+        let writes = partition.lock();
+        let staging = writes.feed.as_ref().unwrap().staging.as_ref().unwrap();
+        (staging.index.clone(), staging.words.index.clone())
+    };
+
+    durable::FAIL_AFTER_RENAME.set(true);
+    let failed = store.commit("p");
+    durable::FAIL_AFTER_RENAME.set(false);
+    assert!(failed.is_err());
+    assert_p(&store);
+
+    // Simulate a background merge finishing and running GC on both indexes
+    // after `staging` was dropped in the error path.
+    for (label, index) in [("ranking", &ranking_index), ("words", &words_index)] {
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        let segment_ids: Vec<_> = index
+            .load_metas()
+            .unwrap()
+            .segments
+            .into_iter()
+            .map(|segment| segment.id())
+            .collect();
+        assert!(
+            segment_ids.len() >= 2,
+            "{label} needs at least 2 segments to merge, got {}",
+            segment_ids.len()
+        );
+        writer.merge(&segment_ids).wait().unwrap();
+        writer.garbage_collect_files().wait().unwrap();
+    }
+
+    // Because the rename succeeded, a crash now must reopen the new generation
+    // intact rather than discarding the partition due to GC'd segment files.
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), copy.path());
+    let restarted = ProviderStore::open(copy.path()).unwrap();
+    assert_eq!(
+        state(&restarted, "p"),
+        (ProviderState::Ready, Some(ProviderAsOf { epoch: 1, n: 4 }))
+    );
+    assert_eq!(ids(&restarted, &["p"], "quokka"), ["p/first", "p/second"]);
+
+    // Settling via the next `begin` releases the failed generation's pinned
+    // metas and deletes its directory, so failed generations cannot pile up.
+    assert!(partition.lock().unsettled_recorded.is_some());
+    store.begin("p", 1, ProviderFeedMode::Full).unwrap();
+    assert!(partition.lock().unsettled_recorded.is_none());
+
+    // Retiring while unsettled also releases the pinned metas.
+    put(&store, "p", "third", "third.md", "quokka third");
+    store.checkpoint("p", 3).unwrap();
+    durable::FAIL_AFTER_RENAME.set(true);
+    assert!(store.commit("p").is_err());
+    durable::FAIL_AFTER_RENAME.set(false);
+    assert!(partition.lock().unsettled_recorded.is_some());
+    store.retire("p").unwrap();
+    assert!(partition.lock().unsettled_recorded.is_none());
+}
