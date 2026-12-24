@@ -1094,6 +1094,42 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     plugin.onunload();
   });
 
+  it("words a refusal the same way when the host announces lost access just before it", async () => {
+    const host = scriptedHost();
+    const plugin = await startedHost();
+    for (const [answers, message] of [
+      [[], "You do not have access to search here."],
+      [[page({ items: [] })], "You do not have access to search here."],
+      [[page()], "You no longer have access to these results."],
+    ] as const) {
+      const modal = await openHost();
+      for (const answer of answers) {
+        host.search.mockResolvedValueOnce(answer);
+        submit(modal, QUERY);
+        await settled();
+      }
+      // OpenClast's tab rejects the search and queues the invalidation in one step,
+      // so the listener runs before the rejection has reached the dialog.
+      host.search.mockImplementationOnce(() => {
+        const refusal = Promise.reject({ code: "access_denied", family: "access_denied", message: RAW });
+        queueMicrotask(() => host.invalidate("access"));
+        return refusal;
+      });
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.find("p").textContent).toBe(message);
+      expect(modal.contentEl.find("p").focused).toBe(1);
+      expect(modal.contentEl.find("input").value).toBe("");
+      expect(modal.contentEl.all("li")).toHaveLength(0);
+      // Lost access does not detach: the same dialog can search again.
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(1);
+      modal.close();
+    }
+    plugin.onunload();
+  });
+
   it("moves between the field, the results and Next page with the arrow keys", async () => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(page({ items: [HIT, hitTwin], next: CURSOR }));
@@ -1570,7 +1606,9 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       expect(modal.contentEl.all("h3")[0]?.text).toBe("");
       expect(modal.contentEl.text).not.toContain(NOTICE);
       expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
-      expect(modal.contentEl.find("p", message)).toBeDefined();
+      // The second dialog has shown no result, so it had no access to lose.
+      expect(modal.contentEl.find("p").textContent).toBe(reason === "access" && modal === two
+        ? "You do not have access to search here." : message);
     }
     // A withdrawn or unknown invalidation releases the service object.
     expect(host.listeners.size).toBe(listenersAfter);

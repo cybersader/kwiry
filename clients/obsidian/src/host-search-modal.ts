@@ -126,7 +126,8 @@ export class HostSearchModal extends Modal {
       const { message, detach } = hostInvalidationMessage(reason);
       this.clearInteraction();
       if (detach) this.detach();
-      this.setStatus(message, true);
+      // A host may announce lost access just before it refuses a first search.
+      this.setStatus(reason === "access" && !this.resultsShown ? HOST_SEARCH_NO_ACCESS : message, true);
     });
     return null;
   }
