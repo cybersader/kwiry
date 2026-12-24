@@ -2829,7 +2829,13 @@ function projectPreparation(preparation: SourcePreparation): ProjectedPreparatio
     return { preparation, frontmatter, rows: [] };
   }
 
-  const rows = preparation.chunks.map((chunk) => projectChunk(preparation, chunk, frontmatter));
+  // Every row carries these, so they are built once and shared by all rows.
+  const shared = {
+    aliases: preparation.retrieval.aliases.join(" "),
+    title: sourceTitle(preparation, frontmatter),
+    tags: legacyTags(frontmatter),
+  };
+  const rows = preparation.chunks.map((chunk) => projectChunk(preparation, chunk, shared));
   return { preparation, frontmatter, rows };
 }
 
@@ -2889,7 +2895,7 @@ function validateChangeIdentities(
 function projectChunk(
   preparation: SourcePreparation,
   prepared: PreparedChunk,
-  sourceFrontmatter: PreparedFrontmatter,
+  { aliases, title, tags }: { aliases: string; title: string; tags: string },
 ): ProjectedChunk {
   const chunk = prepared.chunk;
   if (chunk.vault_id !== preparation.vault_id
@@ -2906,9 +2912,6 @@ function projectChunk(
       throw new Error("prepared role-tagged chunk has an invalid content-role tag");
     }
   }
-  const aliases = preparation.retrieval.aliases.join(" ");
-  const title = sourceTitle(preparation, sourceFrontmatter);
-  const tags = legacyTags(sourceFrontmatter);
   const fields = [
     preparation.retrieval.filename,
     preparation.retrieval.stem,
