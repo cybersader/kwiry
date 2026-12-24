@@ -48,7 +48,7 @@ Kwiry core
 
 The desktop profile is the local `kwiry` daemon and CLI, not necessarily a separate graphical application. It uses a loopback HTTP listener and a local bearer-token file. It currently supports lexical search and optional local semantic/hybrid search.
 
-The [Kwiry Search Obsidian plugin](../clients/obsidian/README.md) is a desktop client. In Daemon mode it reads the local token only when making a request and delegates indexing and ranking to the native daemon. In In-plugin · Lexical mode, portable Rust and an application-owned FTS5-WASM Worker maintain a disposable active-vault index; the presentation UI still does not invent parsing or ranking policy.
+The [Kwiry Search Obsidian plugin](../clients/obsidian/README.md) is a desktop client. In the Obsidian mobile app it is only a client of host search, which no mobile provider offers yet. In Daemon mode it reads the local token only when making a request and delegates indexing and ranking to the native daemon. In In-plugin · Lexical mode, portable Rust and an application-owned FTS5-WASM Worker maintain a disposable active-vault index; the presentation UI still does not invent parsing or ranking policy.
 
 ### OpenClast profile
 
