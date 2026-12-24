@@ -4,11 +4,15 @@
 import { Modal, type App } from "obsidian";
 
 import type { HostSearchAccess } from "./backends/host-search-backend";
+import { markTypedWords } from "./excerpt";
 import {
   HOST_SEARCH_IDLE,
-  HOST_SEARCH_LABEL,
+  HOST_SEARCH_NO_ACCESS,
+  HOST_SEARCH_TITLE,
+  hasFolderName,
   hostInvalidationMessage,
   hostSearchFailure,
+  hostSearchPageStatus,
   hostSearchSituationMessage,
   type HostSearchFailure,
   type HostSearchPage,
@@ -24,7 +28,11 @@ export class HostSearchModal extends Modal {
   private operation: AbortController | null = null;
   private activeQuery: string | null = null;
   private displayed: HostSearchPage | null = null;
+  /** Whether this dialog has shown any result, which decides how a refusal is worded. */
+  private resultsShown = false;
   private renderRevision = 0;
+  /** The title buttons on screen, in order, for the arrow keys. */
+  private rowButtons: HTMLElement[] = [];
   private view: ReturnType<HostSearchModal["createView"]> | null = null;
   private session: HostSearchSession | null = null;
   private stopInvalidation: (() => void) | null = null;
@@ -33,15 +41,16 @@ export class HostSearchModal extends Modal {
     app: App,
     private readonly host: HostSearchAccess,
     private readonly onClosed: () => void,
-    /** The Obsidian mobile app, not a narrow screen: a browser tab keeps the desktop dialog. */
+    /** The Obsidian mobile app, not a phone's browser: only the app reports its keyboard and safe areas. */
     private readonly mobileApp = false,
   ) {
     super(app);
   }
 
   onOpen(): void {
-    this.setTitle(HOST_SEARCH_LABEL);
+    this.setTitle(HOST_SEARCH_TITLE);
     this.contentEl.addClass("kwiry-host-search");
+    this.modalEl.addClass("kwiry-host-search-modal");
     if (this.mobileApp) this.modalEl.addClass("kwiry-mobile-app");
     const view = this.view = this.createView();
     const { form, input, status, next } = view;
@@ -65,13 +74,17 @@ export class HostSearchModal extends Modal {
       // A provider may have arrived, or a withdrawn one returned: look again.
       const missing = this.attach();
       if (missing !== null) {
-        this.setStatus(missing, true);
+        this.setStatus(missing);
         return;
       }
       status.textContent = HOST_SEARCH_IDLE;
-      this.activeQuery = input.value;
-      // Put the on-screen keyboard away so the results have the screen.
-      if (this.mobileApp) input.blur();
+      // Phone keyboards add a space after a suggested word, and the host refuses
+      // a query that ends with one. An empty field is not worth a call.
+      const query = input.value.trim();
+      if (query === "") return;
+      this.activeQuery = query;
+      // Put an on-screen keyboard away so the results have the screen.
+      if (this.mobileApp || window.matchMedia("(pointer: coarse)").matches) input.blur();
       void this.requestPage(this.activeQuery);
     });
     next.addEventListener("click", () => {
@@ -81,6 +94,7 @@ export class HostSearchModal extends Modal {
         void this.requestPage(this.activeQuery, continuation);
       }
     });
+    this.contentEl.addEventListener("keydown", (event) => this.moveFocus(event));
     input.focus();
   }
 
@@ -136,19 +150,18 @@ export class HostSearchModal extends Modal {
 
   private createView() {
     const form = this.contentEl.createEl("form", { cls: "kwiry-host-search-form" });
-    const label = form.createEl("label", { text: "Search terms" });
-    const input = label.createEl("input", { type: "text", attr: { autocomplete: "off", spellcheck: "false" } });
-    if (this.mobileApp) {
-      input.setAttribute("enterkeyhint", "search");
-      input.setAttribute("autocapitalize", "off");
-    }
-    const submit = form.createEl("button", { text: "Search", attr: { type: "submit" } });
-    const status = this.contentEl.createEl("p", { attr: { role: "status", tabindex: "-1" } });
-    const notice = this.contentEl.createEl("p", { attr: { role: "status" } });
+    const input = form.createEl("input", { type: "text", placeholder: "Words to look for", attr: {
+      "aria-label": "Words to look for", autocomplete: "off", autocapitalize: "off", spellcheck: "false",
+      enterkeyhint: "search",
+    } });
+    const submit = form.createEl("button", { cls: "mod-cta", text: "Search", attr: { type: "submit" } });
+    const summary = this.contentEl.createDiv({ cls: "kwiry-host-search-summary" });
+    const status = summary.createEl("p", { attr: { role: "status", tabindex: "-1" } });
+    const notice = summary.createEl("p", { attr: { role: "status" } });
     const pageControls = this.contentEl.createEl("fieldset", { cls: "kwiry-host-search-page" });
     // Every element holding service-supplied text isolates its direction, so
     // embedded bidirectional controls cannot reorder the text around it.
-    const room = pageControls.createEl("h3", { attr: { dir: "auto" } });
+    const room = pageControls.createEl("h3");
     const results = pageControls.createEl("ul", { cls: "kwiry-host-search-results" });
     const next = pageControls.createEl("button", { text: "Next page", attr: { type: "button" } });
     next.hidden = true;
@@ -161,33 +174,66 @@ export class HostSearchModal extends Modal {
     if (!this.view) return;
     const { notice, room, results, next } = this.view;
     notice.textContent = page?.notice ?? "";
-    room.textContent = page?.roomLabel ?? "";
-    room.hidden = !page || page.roomLabel === null;
+    // The folder is named on an empty page too: that is where nothing was found.
+    const folder = page?.roomLabel ?? null;
+    room.empty();
+    room.hidden = !hasFolderName(folder);
+    if (hasFolderName(folder)) {
+      room.appendText("Folder: ");
+      room.createEl("bdi", { text: folder, attr: { dir: "auto" } });
+    }
     results.empty();
+    this.rowButtons = [];
     next.hidden = page === null || page.continuation === null;
     if (!page) return;
+    if (page.rows.length > 0) this.resultsShown = true;
     for (const [index, row] of page.rows.entries()) {
       const item = results.createEl("li");
       const button = item.createEl("button", { text: row.title, attr: { type: "button", dir: "auto" } });
       item.createDiv({ cls: "kwiry-host-search-path", text: row.path, attr: { dir: "auto" } });
-      if (row.excerpt) item.createDiv({ text: row.excerpt, attr: { dir: "auto" } });
+      if (row.excerpt) {
+        const excerpt = item.createDiv({ cls: "kwiry-result-excerpt", attr: { dir: "auto" } });
+        for (const { text, highlighted } of markTypedWords(row.excerpt, this.activeQuery ?? "")) {
+          if (highlighted) excerpt.createEl("mark", { text });
+          else excerpt.appendText(text);
+        }
+      }
+      this.rowButtons.push(button);
       button.addEventListener("click", () => {
         if (!this.operation && this.renderRevision === revision) void this.openRow(index);
       });
     }
   }
 
+  /// Up and Down move between the field, the results and Next page. Enter then
+  /// acts on whichever has the focus, and Tab still visits everything.
+  private moveFocus(event: KeyboardEvent): void {
+    const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    if (!this.view || step === 0 || event.isComposing
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const { input, next, pageControls } = this.view;
+    if (pageControls.disabled) return;
+    const stops = [input, ...this.rowButtons, ...(next.hidden ? [] : [next])];
+    const at = stops.indexOf(event.target as HTMLElement);
+    // From anywhere else, such as the message line, Down enters the results and Up returns to the field.
+    const target = stops[at < 0 ? Math.max(step, 0) : at + step];
+    if (!target) return;
+    event.preventDefault();
+    target.focus();
+  }
+
   private async requestPage(query: string, continuation?: string): Promise<void> {
     const session = this.session;
     if (!session) return;
-    const { signal, epoch } = this.start("Searching the host…");
+    const { signal, epoch } = this.start("Searching…");
     try {
       const page = await session.page(query, signal, continuation);
       if (!this.interaction.isCurrent(epoch)) return;
       this.draw(page);
       this.setStatus(page.status, continuation !== undefined);
     } catch (error) {
-      if (this.interaction.isCurrent(epoch)) this.showFailure(hostSearchFailure(error));
+      // A refused first search leaves the focus alone, so the words can be corrected at once.
+      if (this.interaction.isCurrent(epoch)) this.showFailure(hostSearchFailure(error), undefined, continuation !== undefined);
     } finally {
       this.finish(epoch);
     }
@@ -198,7 +244,7 @@ export class HostSearchModal extends Modal {
     const ref = this.displayed?.rows[index]?.noteRef;
     if (!session || ref === undefined) return;
     const action = ++this.userActions;
-    const { signal, epoch } = this.start("Opening the selected note…");
+    const { signal, epoch } = this.start("Opening the note…");
     try {
       await session.open(ref, signal);
       // The note is open. Close unless the user has moved on since the click: an
@@ -211,7 +257,7 @@ export class HostSearchModal extends Modal {
     }
   }
 
-  private showFailure(failure: HostSearchFailure, index?: number): void {
+  private showFailure(failure: HostSearchFailure, index?: number, focus = true): void {
     // An ordinary denial clears this view only; whole-view loss arrives as an invalidation.
     if (failure.action === "clear" || failure.action === "access_lost") {
       this.activeQuery = null;
@@ -221,9 +267,11 @@ export class HostSearchModal extends Modal {
       this.draw({ ...this.displayed, continuation: null });
     }
     if (failure.action === "discard_result" && index !== undefined && this.displayed) {
-      this.draw({ ...this.displayed, rows: this.displayed.rows.filter((_, i) => i !== index) });
+      const page = { ...this.displayed, rows: this.displayed.rows.filter((_, i) => i !== index) };
+      this.draw({ ...page, status: hostSearchPageStatus(page, true) });
     }
-    this.setStatus(failure.message ?? this.displayed?.status ?? HOST_SEARCH_IDLE, failure.message !== undefined);
+    const message = failure.action === "access_lost" && !this.resultsShown ? HOST_SEARCH_NO_ACCESS : failure.message;
+    this.setStatus(message ?? this.displayed?.status ?? HOST_SEARCH_IDLE, focus && message !== undefined);
   }
 
   private setStatus(text: string, focus = false): void {

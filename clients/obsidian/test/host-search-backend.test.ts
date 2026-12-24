@@ -81,7 +81,7 @@ describe("search v1 lookup", () => {
     });
     const host = session(implementation);
     await expect(host.page("mauve lynx", signal)).resolves.toEqual({
-      roomLabel: null, rows: [], continuation: null, status: "Host search is being prepared.", notice: NOTICE,
+      roomLabel: null, rows: [], continuation: null, status: "Search is still getting ready. Try again soon.", notice: NOTICE,
     });
     await expect(host.open("opaque-lynx", signal)).resolves.toBeUndefined();
   });
@@ -122,7 +122,7 @@ describe("search v1 lookup", () => {
     const snapshot = await session().page("lime sparrow", new AbortController().signal);
     expect({ snapshot, repeatedReads: secondRead.mock.calls.length }).toEqual({
       snapshot: { roomLabel: "Lime", rows: [{ noteRef: "opaque-sparrow", path: "Lime/Sparrow.md", title: "Sparrow",
-        excerpt: "a **literal** leaf" }], continuation: "opaque-next", status: "Results from the host", notice: NOTICE },
+        excerpt: "a **literal** leaf" }], continuation: "opaque-next", status: "Showing 1 result from one folder.", notice: NOTICE },
       repeatedReads: 0,
     });
     for (const get of [...Object.values(fields), ...Object.values(room), ...Object.values(boundary)]) {
@@ -152,19 +152,28 @@ describe("search v1 lookup", () => {
     const code = changing("limited");
     const error = Object.defineProperties({}, { code: { get: code }, limit: { get: limit }, retryAfterMs: { get: retryAfterMs } });
     expect({ snapshot: hostSearchFailure(error), repeatedReads: secondRead.mock.calls.length }).toEqual({
-      snapshot: { action: "keep", message: "Host search reached a limit. Maximum: 19 query bytes, set by your organization. Try again in 2 seconds." },
+      snapshot: { action: "keep", message: "Your search is too long. This limit is set by your organization. Try again in 2 seconds." },
       repeatedReads: 0,
     });
     for (const get of [code, limit, retryAfterMs, dimension, origin, maximum]) expect(get).toHaveBeenCalledTimes(1);
   });
 
   it.each([
-    ["requestBytes", 65_536, "protocol", "Host search reached a limit. Maximum: 65536 request bytes, set by default."],
-    ["queryBytes", 11, "workspace", "Host search reached a limit. Maximum: 11 query bytes, set by this workspace."],
-    ["a-future-dimension", 3, "protocol", "Host search reached a limit. The limit is set by default."],
+    ["requestBytes", 65_536, "protocol", "Your search is too long. This limit is set by default."],
+    ["queryBytes", 11, "workspace", "Your search is too long. This limit is set by this workspace."],
+    ["queryTerms", 128, "protocol", "Your search has too many words. Use at most 128. This limit is set by default."],
+    ["concurrentSearches", 2, "deployment", "Too many searches are running at once. This limit is set by your server."],
+    ["a-future-dimension", 3, "protocol", "Search has reached a limit. This limit is set by default."],
+    ["toString", 3, "protocol", "Search has reached a limit. This limit is set by default."],
   ])("names the %s limit dimension in fixed wording", (dimension, maximum, origin, message) => {
     expect(hostSearchFailure({ code: "limited", family: "limited", limit: { dimension, maximum, origin } }))
       .toEqual({ action: "keep", message });
+  });
+
+  it.each([
+    [0, "1 second"], [1_000, "1 second"], [119_000, "119 seconds"], [120_000, "2 minutes"], [7_200_000, "2 hours"],
+  ])("says how long to wait in a unit people use (%s ms)", (retryAfterMs, wait) => {
+    expect(hostSearchFailure({ code: "limited", retryAfterMs }).message).toBe(`Search has reached a limit. Try again in ${wait}.`);
   });
 
   it.each([
@@ -186,7 +195,7 @@ describe("search v1 lookup", () => {
     expect(await manager.current()).toBe(backend);
     expect(await backend.status()).toEqual({ kind: "host", identity: backend.identity,
       situation: supported ? "available" : "without_service" });
-    expect(backend.identity).toEqual({ profile: "host", label: "Host search · Lexical", instanceId: "host-1" });
+    expect(backend.identity).toEqual({ profile: "host", label: "Workspace search", instanceId: "host-1" });
     const { api } = createPublicSearchApi({ currentBackend: () => manager.current(), defaultMode: () => "lexical" });
     await expect(api.ready()).rejects.toMatchObject({ code: "backend_unavailable" });
     await expect(api.search("mauve lynx")).rejects.toMatchObject({ code: "backend_unavailable" });

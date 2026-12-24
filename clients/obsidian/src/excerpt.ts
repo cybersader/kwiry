@@ -80,6 +80,32 @@ function decodeEntities(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
+/**
+ * Splits a plain excerpt so the words a person typed can be marked where they
+ * appear, ignoring case and accents. This is a reading aid for sources that do
+ * not say which words they matched, so it is no evidence of a match. Only whole
+ * words are marked, and the text itself is never changed.
+ */
+export function markTypedWords(excerpt: string, query: string): ExcerptSegment[] {
+  const typed = new Set(Array.from(query.matchAll(WORDS), ([word]) => foldWord(word)));
+  const segments: ExcerptSegment[] = [];
+  let from = 0;
+  for (const match of excerpt.matchAll(WORDS)) {
+    if (!typed.has(foldWord(match[0]))) continue;
+    if (match.index > from) segments.push({ text: excerpt.slice(from, match.index), highlighted: false });
+    from = match.index + match[0].length;
+    segments.push({ text: match[0], highlighted: true });
+  }
+  if (from < excerpt.length) segments.push({ text: excerpt.slice(from), highlighted: false });
+  return segments;
+}
+
+const WORDS = /[\p{L}\p{Nd}][\p{L}\p{Nd}\p{M}]*/gu;
+
+function foldWord(word: string): string {
+  return word.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+}
+
 /** Collapses whitespace for single-line row display. */
 export function flattenExcerpt(segments: ExcerptSegment[]): ExcerptSegment[] {
   return segments.map((segment) => ({
