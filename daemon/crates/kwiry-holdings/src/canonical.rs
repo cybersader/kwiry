@@ -95,6 +95,27 @@ mod tests {
             tagged,
             "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(
+            super::sha256_tagged(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_tagged(b"286"),
+            "sha256:00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+        );
         assert!(!super::is_sha256_tagged("sha256:ABC"));
+    }
+
+    #[test]
+    fn labelled_digest_is_pinned() {
+        let value = serde_json::json!({"b": "x", "a": 1});
+        assert_eq!(
+            super::labelled_digest("test-label", &value),
+            [
+                0x8e, 0x87, 0xe0, 0xe2, 0x29, 0x8c, 0x2b, 0x0e, 0xa7, 0x4d, 0x71, 0xc0, 0x8e, 0xba,
+                0xb6, 0x6d, 0xe0, 0xc7, 0xa0, 0x46, 0x6b, 0xa6, 0x95, 0x90, 0x72, 0x21, 0x3c, 0xb0,
+                0x92, 0x87, 0xa9, 0x72,
+            ]
+        );
     }
 }

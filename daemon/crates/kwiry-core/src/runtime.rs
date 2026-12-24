@@ -7266,4 +7266,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn resource_revision_and_scoped_generation_digests_are_pinned() {
+        let resource = ResourceKey::new("tenant", "vault", "room");
+        let revision = resource_revision(&Manifest::default(), &resource).unwrap();
+        assert_eq!(
+            revision,
+            [
+                0x7b, 0x2b, 0x53, 0x8e, 0x83, 0x63, 0xc2, 0xb1, 0x7d, 0x65, 0x4b, 0xe7, 0x71, 0x41,
+                0xc7, 0x0c, 0x8d, 0xc5, 0x76, 0x6d, 0xa2, 0x34, 0x35, 0x95, 0x20, 0xd9, 0x28, 0xc4,
+                0x6f, 0x05, 0xc3, 0x01,
+            ]
+        );
+
+        let mut partitions = BTreeMap::new();
+        partitions.insert(
+            resource.clone(),
+            ReaderPartition {
+                index_dir: PathBuf::from("/unused"),
+                revision,
+                snapshot_id: None,
+            },
+        );
+        let index = PartitionedSearchIndex {
+            format: crate::manifest::INDEX_FORMAT_VERSION,
+            generation: "gen-0".to_owned(),
+            partitions,
+            readers: std::sync::Mutex::new(BTreeMap::new()),
+        };
+        let generation = index
+            .scoped_generation(&SearchFilters::default(), std::slice::from_ref(&resource))
+            .unwrap();
+        assert_eq!(
+            generation,
+            "v1-10d6c96c9161e89b06812e57161f9612774aa8b0afa8aa5e791d04a4fb96325c"
+        );
+    }
 }

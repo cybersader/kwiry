@@ -748,4 +748,19 @@ mod tests {
         assert_eq!(fused[0].0, "a");
         assert_eq!(fused[1].0, "b");
     }
+
+    #[test]
+    fn embedding_profile_and_source_identities_are_pinned() {
+        assert_eq!(
+            EmbeddingProfile::bge_small_en_v15().fingerprint(),
+            "de6dbd104ea4918d5fae37af19c103170e9301bf0e8ca913b8edbd27e54d40e3"
+        );
+        assert_eq!(
+            embedding_source_identity(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                SourceFormat::Markdown,
+            ),
+            "849c6b25bb92da8cd0c24c05e1b43c2c4c666128ee2abe0d76c6e8c80d88484c"
+        );
+    }
 }

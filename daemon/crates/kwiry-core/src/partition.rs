@@ -340,6 +340,15 @@ mod tests {
     }
 
     #[test]
+    fn partition_id_is_pinned() {
+        let resource = ResourceKey::new("tenant", "vault", "room");
+        assert_eq!(
+            partition_id(&resource),
+            "51ebc49a389f49eae55cbf39b7ed307d107d13e757090e5c2efa028dc01efc24"
+        );
+    }
+
+    #[test]
     fn maximum_size_snapshot_label_bindings_round_trip_at_room_bound() {
         let dir = tempfile::tempdir().unwrap();
         let candidate = crate::DataRoot::new(dir.path()).create_candidate().unwrap();

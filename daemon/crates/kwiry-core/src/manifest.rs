@@ -573,6 +573,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn registration_fingerprints_are_pinned() {
+        let without_room = VaultRegistration {
+            snapshot_id: None,
+            id: "vault".to_owned(),
+            path: std::path::PathBuf::from("/vault"),
+            room: None,
+        };
+        assert_eq!(
+            registration_fingerprint(&without_room),
+            "5f4de830647efddac32b495d9bee67f4db94fea141f2a8dcb6791c0b6d04668e"
+        );
+        let with_room = VaultRegistration {
+            room: Some("room-1".to_owned()),
+            ..without_room
+        };
+        assert_eq!(
+            registration_fingerprint(&with_room),
+            "02b1c6b08bb7e950df1d387a61e84ad62e3e8a66159be120cadb8e573f434fe9"
+        );
+    }
+
     // ---------------------------------------------------------------- core
 
     /// A core change invalidates everything, and it is refused whole rather
