@@ -2,6 +2,27 @@
 
 Status: implemented on `perf/large-collection-edits`, awaiting independent review. No change to `CONTRACT.md`, to the index format or to any configuration.
 
+## Which searches this affects
+
+Edits show up faster in the standalone `kwiry serve` daemon, in both its desktop and its governed profile, and so in Obsidian on a computer that is connected to that daemon.
+
+Nothing else gets faster:
+
+- OpenClast workspaces that are searched by OpenClast's own index do not run this code.
+- The experimental provider helper (`provider.rs`), which could later connect to OpenClast, does not run it either.
+- Obsidian's in-plugin lexical mode uses SQLite in a worker and does not run it.
+
+The provider helper was read for the same four causes described below. It has none of them as a cost of each edit:
+
+| Cause in the daemon | Provider helper |
+|---|---|
+| Parses every unchanged note again | No. The host sends only the notes that changed, and only those are prepared. |
+| Parses whole manifests again | No. A commit replaces one small record that lists the index files. It does recount the note outcomes held in memory, which grows with the collection but reads no files. |
+| Clones the index for every change | No. A `delta` feed changes the committed index in place. Only a `full` feed builds a new one. |
+| Rewrites the segment that held the old chunks before publishing | No. It uses Tantivy's default merge policy and leaves deleted chunks in place until a background merge. Its ranking after many edits can therefore differ slightly from a rebuild, as `docs/provider-helper-trial.md` already says. |
+
+This comes from reading the code. The helper's own edit delay at 62,000 notes was not measured here.
+
 ## What was slow
 
 One edited note in a synthetic 62,000-note collection (233 MB) took a median of 8.3 seconds to become searchable in the desktop profile and 11.4 seconds in the governed profile. The table shows the median time each step took over ten edits, in milliseconds, on btrfs with a warm page cache.
@@ -32,7 +53,7 @@ Both profiles share all four causes.
 
 ## Decision
 
-- **Read and hash every note, but prepare only the ones that changed.** A recorded row stands when the bytes read in this pass hash to its recorded hash and its path, size, modification time, registration, room, format identity and semantic state are also unchanged. Everything else is prepared as before. When a governed room is being certified for a snapshot label, the partition is still scanned. If it does not hold exactly the recorded chunks, the walk is repeated with every note prepared.
+- **Read and hash every note, but prepare only the ones that changed.** A recorded row stands when the bytes read in this pass hash to its recorded hash and its path, size, modification time, registration, room, format identity and semantic state are also unchanged. The record must also be one that this running process prepared itself, so a record inherited from disk is never trusted and each start prepares every note once, as before. Everything else is prepared as before. When a governed room is being certified for a snapshot label, the partition is still scanned. If it does not hold exactly the recorded chunks, the walk is repeated with every note prepared.
 - **Check each published manifest once per process.** A generation is immutable, so its manifest is parsed again only if its length or modification time changed. Its index metadata is still opened every time. The new candidate is always parsed in full before it is published, and a restart checks everything from scratch.
 - **Hard-link segment files into the next generation.** Tantivy creates each segment file exclusively and never writes to it again. Metadata and lock files are replaced or locked in place, so they are always copied. If a link fails for any reason, that file is copied, which is the previous behaviour. Windows always copies.
 - **Stop merging segments that already hold more than 1,000 chunks.** Merges take about eight segments at a time, so merged segments stay close to the size that one build thread writes (about 7,000 chunks here). One edit then rewrites one bounded segment.

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
+#[cfg(test)]
 use tantivy::IndexWriter;
 use tantivy::index::SegmentId;
 use tantivy::schema::Field;
@@ -1159,9 +1160,12 @@ struct VaultObservationContext<'a> {
     /// for matching sources; never restricts enumeration or deletion.
     read_scope: Option<&'a BTreeSet<String>>,
     room_roots: Option<&'a crate::room_walk::RoomRoots>,
-    /// Prepare every source that is read, even when its bytes are unchanged.
-    prepare_unchanged: bool,
+    /// Rows this process prepared itself. A row it only inherited from disk is
+    /// never trusted to describe its bytes, so it is prepared again once.
+    prepared: Option<&'a PreparedRows>,
 }
+
+type PreparedRows = BTreeMap<String, ManifestFile>;
 
 impl VaultObservationContext<'_> {
     /// Manifest history can outlive a withheld partition. Only compare against
@@ -1239,7 +1243,7 @@ fn observe_vault(
             audit_candidates.push((key.clone(), file.byte_length));
         }
         let recorded = previous_file.filter(|row| {
-            !context.prepare_unchanged
+            context.prepared.and_then(|rows| rows.get(&key)) == Some(row)
                 && !semantic_backfill
                 && previous_scope.as_ref() == Some(context.scope)
                 && row.reproducible_from(file, context.registration_fingerprint)
@@ -1381,6 +1385,7 @@ struct DesktopIndexManager {
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
 }
 
@@ -1456,6 +1461,7 @@ impl DesktopIndexManager {
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
         })
     }
@@ -1470,6 +1476,7 @@ impl DesktopIndexManager {
 
     pub fn reconcile(&mut self, config: Config, scope: &ReconcileScope) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
+        let mut newly_prepared = Vec::new();
         // Semantic state reconciles by its own stored hashes, so every
         // discovered source is offered; unchanged ones short-circuit.
         let mut semantic_sources =
@@ -1553,7 +1560,7 @@ impl DesktopIndexManager {
                     semantic: semantic_runtime.as_deref(),
                     read_scope: vault_read_scope.as_ref(),
                     room_roots: None,
-                    prepare_unchanged: false,
+                    prepared: Some(&self.prepared),
                 },
                 &mut audit,
                 |_, _, _| false,
@@ -1592,6 +1599,7 @@ impl DesktopIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
+                newly_prepared.push((key.clone(), next_file.clone()));
                 if !outcome.chunks.is_empty() {
                     semantic_sources.insert(
                         key.clone(),
@@ -1716,6 +1724,11 @@ impl DesktopIndexManager {
         if publish_generation {
             self.manifest = plan.next_manifest;
         }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
+        }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
         }
@@ -1753,6 +1766,7 @@ struct OpenClastIndexManager {
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
     room_retries: BTreeSet<(ResourceKey, String)>,
     pending_storage_warnings: Vec<IngestWarning>,
@@ -1875,6 +1889,7 @@ impl OpenClastIndexManager {
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
             room_retries: BTreeSet::new(),
             pending_storage_warnings,
@@ -1912,6 +1927,7 @@ impl OpenClastIndexManager {
         walks: &mut BTreeMap<ResourceKey, RoomWalkOutcome>,
     ) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
+        let mut newly_prepared = Vec::new();
         let mut next_room_retries = BTreeSet::new();
         let installed = self
             .runtime
@@ -2076,7 +2092,7 @@ impl OpenClastIndexManager {
                 semantic: None,
                 read_scope: vault_read_scope.as_ref(),
                 room_roots: Some(&room_roots),
-                prepare_unchanged: false,
+                prepared: Some(&self.prepared),
             };
             let mut certify = vault.snapshot_id.is_some() && (label_changed || fresh);
             if certify {
@@ -2131,7 +2147,7 @@ impl OpenClastIndexManager {
                         .all(|key| source_matches(rows.remove(key), &self.manifest.files[key])),
                 };
                 if !intact && !observed.verified_keys.is_empty() {
-                    context.prepare_unchanged = true;
+                    context.prepared = None;
                     context.policy.basis = IndexFreshnessBasis::StrictHash;
                     continue;
                 }
@@ -2208,6 +2224,7 @@ impl OpenClastIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
+                newly_prepared.push((key.clone(), next_file.clone()));
                 // A successful delete-by-key plus insertion of these freshly prepared
                 // chunks establishes the post-commit state for every mismatching key.
                 let exact = physical
@@ -2431,6 +2448,11 @@ impl OpenClastIndexManager {
             self.runtime.install_openclast(search);
             self.active = active;
             self.manifest = plan.next_manifest;
+        }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
         }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
@@ -2765,6 +2787,7 @@ mod tests {
     use crate::index::build_index;
     use crate::model::VaultRegistration;
 
+    mod churn;
     #[cfg(target_os = "linux")]
     mod snapshots;
 

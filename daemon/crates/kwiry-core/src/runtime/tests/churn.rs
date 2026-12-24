@@ -1,0 +1,250 @@
+//! Long runs of edits, renames and deletions must leave exactly what a rebuild
+//! would, without growing the index or altering generations already published.
+use super::*;
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % bound
+    }
+}
+
+fn note(rng: &mut Rng, id: usize) -> String {
+    let length = 5 + rng.below(300);
+    let seed = rng.below(1 << 30) as u64;
+    format!("# Note {id}\nunique{id}\n\n{}", drift_note(seed, length))
+}
+
+fn rounds() -> usize {
+    std::env::var("KWIRY_CHURN_ROUNDS")
+        .ok()
+        .map_or(30, |value| value.parse().unwrap())
+}
+
+fn index_dirs(config: &Config, active: &crate::GenerationPaths) -> Vec<PathBuf> {
+    match config.server.profile {
+        HostProfile::Desktop => vec![active.index_dir.clone()],
+        HostProfile::OpenClast => config
+            .vaults
+            .iter()
+            .map(|vault| {
+                partition_index_dir(&active.partitions_dir, &config.resource_key(vault).unwrap())
+            })
+            .collect(),
+    }
+}
+
+fn hits(config: &Config, runtime: &SearchRuntime, query: &str) -> Vec<(String, f32)> {
+    let mut probe = request(query);
+    probe.limit = 100;
+    let found = match config.server.profile {
+        HostProfile::Desktop => runtime.search(&probe).unwrap(),
+        HostProfile::OpenClast => {
+            let resources: Vec<_> = config
+                .vaults
+                .iter()
+                .map(|vault| config.resource_key(vault).unwrap())
+                .collect();
+            runtime
+                .search_authorized(query, 100, &SearchFilters::default(), &resources)
+                .unwrap()
+        }
+    };
+    found
+        .into_iter()
+        .map(|hit| (hit.chunk_id, hit.score))
+        .collect()
+}
+
+/// The rows a rebuild must reproduce. Everything a row records is a function of
+/// the source, so complete equality is the claim.
+fn assert_matches_rebuild(config: &Config, runtime: &SearchRuntime, manager: &IndexManager) {
+    let rebuilt = tempdir().unwrap();
+    build_index(config, rebuilt.path()).unwrap();
+    let fresh_runtime = SearchRuntime::new();
+    let fresh = IndexManager::open(config.clone(), rebuilt.path(), fresh_runtime.clone()).unwrap();
+    assert_eq!(manager.manifest().files, fresh.manifest().files);
+    for query in [
+        "alpha",
+        "beta gamma",
+        "sigma tau upsilon",
+        "note",
+        "unique7",
+        "omeg",
+    ] {
+        let live = hits(config, runtime, query);
+        let clean = hits(config, &fresh_runtime, query);
+        assert_eq!(
+            live.iter().map(|hit| &hit.0).collect::<Vec<_>>(),
+            clean.iter().map(|hit| &hit.0).collect::<Vec<_>>(),
+            "{query} diverged from a rebuild"
+        );
+        for (live, clean) in live.iter().zip(&clean) {
+            assert!(
+                (live.1 - clean.1).abs() <= 1e-5,
+                "{query}: {live:?} {clean:?}"
+            );
+        }
+    }
+    fresh.shutdown().unwrap();
+}
+
+fn churn(mut config: Config, vault: &Path, data: &Path) {
+    let mut rng = Rng(41);
+    let mut notes = BTreeMap::new();
+    for id in 0..150 {
+        let path = vault.join(format!("n{id}.md"));
+        fs::write(&path, note(&mut rng, id)).unwrap();
+        notes.insert(id, path);
+    }
+    build_index(&config, data).unwrap();
+    let runtime = SearchRuntime::new();
+    let mut manager = IndexManager::open(config.clone(), data, runtime.clone()).unwrap();
+    manager.reconcile(config.clone()).unwrap();
+    let mut next = 150;
+    for round in 1..=rounds() {
+        for _ in 0..5 {
+            let ids: Vec<_> = notes.keys().copied().collect();
+            let id = ids[rng.below(ids.len())];
+            match rng.below(10) {
+                0 | 1 => {
+                    let moved = vault.join(format!("moved{round}-{next}.md"));
+                    fs::rename(&notes[&id], &moved).unwrap();
+                    notes.insert(id, moved);
+                }
+                2 => {
+                    fs::remove_file(notes.remove(&id).unwrap()).unwrap();
+                }
+                3 => {
+                    let path = vault.join(format!("n{next}.md"));
+                    fs::write(&path, note(&mut rng, next)).unwrap();
+                    notes.insert(next, path);
+                }
+                _ => fs::write(&notes[&id], note(&mut rng, id)).unwrap(),
+            }
+            next += 1;
+        }
+        if config.vaults[0].snapshot_id.is_some() && round % 7 == 0 {
+            config.vaults[0].snapshot_id = Some(format!("snapshot:{round}").parse().unwrap());
+        }
+        let report = manager.reconcile(config.clone()).unwrap();
+        // Every other registered room holds exactly one note.
+        assert_eq!(report.documents, notes.len() + config.vaults.len() - 1);
+
+        let active = DataRoot::new(data).active().unwrap().unwrap();
+        for dir in index_dirs(&config, &active) {
+            assert_eq!(resident_deleted_docs(&dir), 0);
+            let (index, _) = open_index_dir(&dir).unwrap();
+            let segments = index.searchable_segment_metas().unwrap();
+            assert!(
+                segments.len() < 60,
+                "round {round}: {} segments",
+                segments.len()
+            );
+            // Nothing but live segments, metadata and locks may accumulate.
+            let live: BTreeSet<_> = segments.iter().map(|s| s.id().uuid_string()).collect();
+            for entry in fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                let stem = name.split('.').next().unwrap();
+                assert!(stem.len() != 32 || live.contains(stem), "stray {name}");
+            }
+        }
+        let generations = fs::read_dir(data.join("generations")).unwrap().count();
+        assert!(generations <= 3, "round {round}: {generations} generations");
+        if round % 15 == 0 || round == rounds() {
+            assert_matches_rebuild(&config, &runtime, &manager);
+        }
+    }
+    manager.shutdown().unwrap();
+    // A restart trusts nothing it inherited and must still agree.
+    let runtime = SearchRuntime::new();
+    let mut manager = IndexManager::open(config.clone(), data, runtime.clone()).unwrap();
+    assert_eq!(
+        manager.reconcile(config.clone()).unwrap().changed_sources,
+        0
+    );
+    assert_matches_rebuild(&config, &runtime, &manager);
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn random_desktop_changes_end_exactly_where_a_rebuild_does() {
+    let temporary = tempdir().unwrap();
+    let vault = temporary.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    let config = Config {
+        vaults: vec![VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: vault.clone(),
+            room: None,
+        }],
+        ..Config::default()
+    };
+    churn(config, &vault, &temporary.path().join("data"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn random_governed_changes_end_exactly_where_a_rebuild_does() {
+    let temporary = tempdir().unwrap();
+    let vault = temporary.path().join("first");
+    let other = temporary.path().join("second");
+    fs::create_dir(&vault).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("still.md"), "alpha beta gamma unique7").unwrap();
+    let room = |path: &Path, room: &str, label: Option<&str>| VaultRegistration {
+        snapshot_id: label.map(|label| label.parse().unwrap()),
+        id: "fixture".into(),
+        path: path.to_path_buf(),
+        room: Some(room.into()),
+    };
+    let config = openclast_config(vec![
+        room(&vault, "garden", Some("snapshot:0")),
+        room(&other, "orchard", None),
+    ]);
+    churn(config, &vault, &temporary.path().join("data"));
+}
+
+/// The rows a pass may skip preparing are only those this process prepared.
+/// A strict pass still reads and hashes every byte and repeats every warning.
+#[test]
+fn unchanged_sources_are_read_and_reported_but_prepared_once_per_process() {
+    let temporary = tempdir().unwrap();
+    let vault = temporary.path().join("vault");
+    let data = temporary.path().join("data");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("good.md"), "apricot").unwrap();
+    fs::write(vault.join("bad.txt"), b"nul\0byte").unwrap();
+    let config = Config {
+        vaults: vec![VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: vault.clone(),
+            room: None,
+        }],
+        ..Config::default()
+    };
+    build_index(&config, &data).unwrap();
+    let mut manager = IndexManager::open(config.clone(), &data, SearchRuntime::new()).unwrap();
+    // An inherited row that misdescribes its own bytes is corrected, not trusted.
+    let IndexManagerInner::Desktop(desktop) = &mut manager.inner else {
+        unreachable!()
+    };
+    for file in desktop.manifest.files.values_mut() {
+        file.chunk_count += 1;
+    }
+    let first = manager.reconcile(config.clone()).unwrap();
+    assert_eq!(first.chunks, 1);
+    let second = manager.reconcile(config.clone()).unwrap();
+    assert_eq!(second.source_files_read, 2);
+    assert_eq!(second.source_bytes_read, first.source_bytes_read);
+    assert_eq!(second.warnings, first.warnings);
+    assert_eq!(second.warnings.len(), 1);
+    assert_eq!(second.generation, first.generation);
+    manager.shutdown().unwrap();
+}
