@@ -740,6 +740,8 @@ pub(crate) fn chunk_document(
     }
     // Links are the note's, not the passage's, and no query or result reads
     // them back, so only the passage that owns the note's properties stores them.
+    // A route that later returns a stored passage must take its links from that
+    // passage, the note's first, which has `source_property_owner` set to 1.
     document.add_text(
         fields.links_out,
         if owns_source_properties {

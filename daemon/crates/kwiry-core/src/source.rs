@@ -1658,6 +1658,37 @@ views:
     }
 
     #[test]
+    fn a_very_long_title_over_the_metadata_limit_is_left_out_as_partial() {
+        let title = "legacy-title-marker-".repeat(7_000);
+        let first_tag = "legacy-tag-marker-".repeat(5_000);
+        let body = "bodyword ".repeat(120_000);
+        let source = format!("---\ntitle: {title}\ntags: [{first_tag}, second]\n---\n{body}");
+        let prepared = prepare_source_buffer(
+            &descriptor(
+                "legacy-amplification.md",
+                SourceFormat::Markdown,
+                source.as_bytes(),
+            ),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedPartial);
+        assert!(prepared.warning.is_some());
+        assert!(prepared.chunks.len() > 250);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.content.contains("bodyword")
+                && chunk.source_frontmatter.title().is_none()
+                && chunk.source_frontmatter.tags() == [first_tag.trim_end(), "second"]
+        }));
+        assert_eq!(prepared.normalized_exact.title, None);
+        assert_eq!(prepared.frontmatter.get("title"), None);
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert_eq!(encoded.matches(&title).count(), 0);
+        assert_eq!(encoded.matches(&first_tag).count(), 1);
+    }
+
+    #[test]
     fn carries_a_megabyte_scale_property_value_without_truncation() {
         let payload = "x".repeat(2 * 1024 * 1024);
         let source = format!("---\npayload: {payload}\n---\nBody\n");

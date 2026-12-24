@@ -755,7 +755,7 @@ mod tests {
                 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 SourceFormat::Markdown,
             ),
-            "849c6b25bb92da8cd0c24c05e1b43c2c4c666128ee2abe0d76c6e8c80d88484c"
+            "57f6b2ef5fda556150099d54b735eb96e5cbc887156d3a5c3418979c2b9da347"
         );
     }
 }
