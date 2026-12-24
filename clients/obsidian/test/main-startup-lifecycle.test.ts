@@ -28,6 +28,8 @@ class HostElement {
   value = "";
   disabled = false;
   hidden = false;
+  focused = 0;
+  blurred = 0;
   private readonly handlers = new Map<string, (event: { preventDefault(): void }) => void>();
 
   constructor(readonly tag: string, options: { attr?: Record<string, string>; text?: string; cls?: string } = {}) {
@@ -58,16 +60,18 @@ class HostElement {
     return this.createEl("div", options);
   }
 
+  appendText(text: string): void { this.createEl("#text", { text }); }
+
   addClass(cls: string): void { this.cls = [this.cls, cls].filter(Boolean).join(" "); }
 
   addEventListener(type: string, callback: (event: { preventDefault(): void }) => void): void {
     this.handlers.set(type, callback);
   }
 
-  fire(type: string): void { this.handlers.get(type)?.({ preventDefault() {} }); }
+  fire(type: string, event: object = {}): void { this.handlers.get(type)?.({ preventDefault() {}, ...event }); }
   empty(): void { this.children.length = 0; this.textContent = ""; }
-  focus(): void { /* Focus is not simulated. */ }
-  blur(): void { /* Focus is not simulated. */ }
+  focus(): void { this.focused += 1; }
+  blur(): void { this.blurred += 1; }
   setAttribute(name: string, value: string): void { this.attrs[name] = value; }
 }
 
@@ -598,14 +602,15 @@ function stubSource(path: string): string {
 }
 
 const NOTICE = "Results may be incomplete.";
-const HOST_LABEL = "Host search · Lexical";
-const NO_HOST = "Host search is unavailable: no host is providing it here.";
-const NOT_OFFERED = "Host search is unavailable: this host does not offer search version 1.";
-const QUERY = "  cobalt marmot  ";
+const HOST_LABEL = "Workspace search";
+const NO_HOST = "Workspace search is not available here. You can choose another kind of search in Kwiry's settings.";
+const NOT_OFFERED = "This workspace does not offer a search that Kwiry can use. You can choose another kind of search in Kwiry's settings.";
+const QUERY = "cobalt marmot";
 const CURSOR = "opaque-continuation-marmot";
 const REF = "opaque-note-marmot";
 const PATH = "Saffron/Field Log.md";
 const EXCERPT = "<img src=x> **cobalt marmot**";
+const IDLE = "Type one or more words, then choose Search. Your workspace looks for notes that contain those words.";
 const RAW = "private-stub-error-marmot";
 const HIT = { ref: REF, path: PATH, title: "Field Log", excerpt: EXCERPT };
 const firstRoom = { ref: "room-saffron", label: "<Saffron>" };
@@ -632,13 +637,18 @@ const clock = { now: 0, nextId: 1, pending: [] as PendingTimer[], set: [] as num
 /** Window event listeners, so tests can count them and dispatch the provider-arrived event. */
 const windowEvents = new Map<string, Set<(event: unknown) => void>>();
 
+/** True models a touch screen, such as a phone's browser. */
+let coarsePointer = false;
+
 function fakeWindow() {
+  coarsePointer = false;
   clock.now = 0;
   clock.nextId = 1;
   clock.pending.length = 0;
   clock.set.length = 0;
   windowEvents.clear();
   return {
+    matchMedia: () => ({ matches: coarsePointer }),
     setInterval: () => 1,
     setTimeout(callback: () => void, ms: number) {
       const id = clock.nextId++;
@@ -985,7 +995,11 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     expect(contentEl.find("h3").text).toBe(firstRoom.label);
     // Reference equality is not meaningful, so nothing is deduplicated.
     expect(contentEl.all("li").map((li) => li.find("button").text)).toEqual(["Field Log", "Alder", "Field Log"]);
-    expect(contentEl.find("div", EXCERPT).children).toHaveLength(0);
+    const excerpt = contentEl.all("li")[0]?.children.at(-1);
+    expect(excerpt?.text).toBe(EXCERPT);
+    expect(excerpt?.children.map(({ tag, textContent }) => [tag, textContent])).toEqual([
+      ["#text", "<img src=x> **"], ["mark", "cobalt"], ["#text", " "], ["mark", "marmot"], ["#text", "**"],
+    ]);
     expect(contentEl.all("img")).toHaveLength(0);
     contentEl.find("button", "Next page").fire("click");
     await settled();
@@ -1001,6 +1015,104 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       [{ query: QUERY, cursor: "advance" }, { signal: expect.any(AbortSignal) }],
     ]);
     expect(host.open).not.toHaveBeenCalled();
+    plugin.onunload();
+  });
+
+  it("sends the typed words without outer spaces, and sends nothing for an empty field", async () => {
+    const host = scriptedHost();
+    const plugin = await startedHost();
+    const modal = await openHost();
+    submit(modal, "   ");
+    await settled();
+    expect(host.search).not.toHaveBeenCalled();
+    expect(modal.contentEl.find("p", IDLE)).toBeDefined();
+    submit(modal, " cobalt  marmot ");
+    await settled();
+    expect(host.search.mock.calls.map(([request]) => request)).toEqual([{ query: "cobalt  marmot" }]);
+    plugin.onunload();
+  });
+
+  it.each([
+    [[page({ items: [] })], "No notes matched your search. Check the spelling, or try fewer or different words."],
+    [[page({ items: [], next: CURSOR }), page({ items: [] })], "There are no more results."],
+    [[page(), page({ items: [HIT, hitTwin] })], "Showing 2 results."],
+  ])("says what the last page amounts to and shows no heading over nothing (%#)", async (pages, message) => {
+    const host = scriptedHost();
+    for (const each of pages) host.search.mockResolvedValueOnce({ ...each, next: each === pages.at(-1) ? null : CURSOR });
+    const plugin = await startedHost();
+    const modal = await openHost();
+    submit(modal, QUERY);
+    await settled();
+    if (pages.length > 1) modal.contentEl.find("button", "Next page").fire("click");
+    await settled();
+    expect(modal.contentEl.find("p", message)).toBeDefined();
+    expect(modal.contentEl.find("p", NOTICE)).toBeDefined();
+    expect(modal.contentEl.find("h3").hidden).toBe(modal.contentEl.all("li").length === 0);
+    plugin.onunload();
+  });
+
+  it("moves between the field, the results and Next page with the arrow keys", async () => {
+    const host = scriptedHost();
+    host.search.mockResolvedValueOnce(page({ items: [HIT, hitTwin], next: CURSOR }));
+    const plugin = await startedHost();
+    const { contentEl } = await openHost();
+    const input = contentEl.find("input");
+    expect(input.focused).toBe(1);
+    let prevented = 0;
+    const press = (key: string, target: HostElement, more = {}) =>
+      contentEl.fire("keydown", { key, target, preventDefault: () => { prevented += 1; }, ...more });
+    press("ArrowDown", input);
+    expect(prevented).toBe(0);
+    submit({ contentEl } as HostModalDouble, QUERY);
+    await settled();
+    const [first, second] = contentEl.all("li").map((row) => row.find("button"));
+    const next = contentEl.find("button", "Next page");
+    const status = contentEl.find("p");
+    press("ArrowDown", input, { isComposing: true });
+    press("ArrowDown", input, { shiftKey: true });
+    press("ArrowUp", input);
+    press("ArrowDown", next);
+    expect(prevented).toBe(0);
+    press("ArrowDown", input);
+    press("ArrowDown", first!);
+    press("ArrowDown", second!);
+    press("ArrowUp", next);
+    press("ArrowUp", first!);
+    // From the message line, Down enters the results and Up returns to the field.
+    press("ArrowDown", status);
+    press("ArrowUp", status);
+    expect([input, first, second, next].map((element) => element?.focused)).toEqual([3, 2, 2, 1]);
+    expect({ prevented, opened: host.open.mock.calls.length }).toEqual({ prevented: 7, opened: 0 });
+    plugin.onunload();
+  });
+
+  it("keeps the focus in the field when a first search is refused, and moves it when a later page is", async () => {
+    const host = scriptedHost();
+    host.search.mockRejectedValueOnce({ code: "invalid_query" }).mockResolvedValueOnce(page({ next: CURSOR }))
+      .mockRejectedValueOnce({ code: "invalid_cursor" });
+    const plugin = await startedHost();
+    const modal = await openHost();
+    const status = modal.contentEl.find("p");
+    submit(modal, "marmot's");
+    await settled();
+    expect(status.focused).toBe(0);
+    submit(modal, QUERY);
+    await settled();
+    expect(status.focused).toBe(0);
+    modal.contentEl.find("button", "Next page").fire("click");
+    await settled();
+    expect(status.focused).toBe(1);
+    plugin.onunload();
+  });
+
+  it.each([true, false])("puts the on-screen keyboard away after a search on a touch screen (touch=%s)", async (touch) => {
+    scriptedHost();
+    const plugin = await startedHost();
+    const modal = await openHost();
+    coarsePointer = touch;
+    submit(modal, QUERY);
+    expect(modal.contentEl.find("input").blurred).toBe(touch ? 1 : 0);
+    await settled();
     plugin.onunload();
   });
 
@@ -1020,7 +1132,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     const { contentEl } = modal;
     expect(contentEl.find("h3").textContent).toBe("</h3><b>Blue</b>");
     expect(contentEl.find("button", hostile.title).children).toHaveLength(0);
-    expect(contentEl.find("div", hostile.excerpt).children).toHaveLength(0);
+    expect(contentEl.find("#text", hostile.excerpt).children).toHaveLength(0);
     for (const tag of ["img", "script", "b", "a"]) expect(contentEl.all(tag)).toHaveLength(0);
     plugin.onunload();
   });
@@ -1045,11 +1157,11 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       [contentEl.find("h3"), room.label],
       [contentEl.find("button", item.title), item.title],
       [contentEl.find("div", item.path), item.path],
-      [contentEl.find("div", item.excerpt), item.excerpt],
+      [contentEl.all("li")[0]!.children.at(-1)!, item.excerpt],
     ];
     for (const [element, raw] of fields) {
       expect(element.attrs.dir).toBe("auto");
-      expect(element.textContent).toBe(raw);
+      expect(element.text).toBe(raw);
     }
     // No service string is placed in an attribute, a notice, the status line or the status bar.
     const elsewhere = [
@@ -1065,13 +1177,13 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   it.each([
-    [page({ state: "ready", items: [], next: CURSOR }), "Results from the host"],
-    [page({ state: "building", items: [], next: CURSOR }), "Host search is being prepared."],
-    [page({ state: "unavailable", items: [], next: CURSOR }), "Host search is unavailable right now."],
-    [page({ state: "not_enabled", items: [], next: CURSOR }), "Host search is turned off by policy."],
-    [page({ state: "not_enabled", items: [], next: CURSOR, decidedBy: "organization" }), "Host search is turned off by your organization."],
-    [page({ state: "not_enabled", items: [], next: CURSOR, decidedBy: "galaxy" }), "Host search is turned off by policy."],
-    [page({ state: "paused-by-future-minor", items: [HIT], next: CURSOR }), "Host search is unavailable right now."],
+    [page({ state: "ready", items: [], next: CURSOR }), "This page has no results. Choose Next page to keep looking."],
+    [page({ state: "building", items: [], next: CURSOR }), "Search is still getting ready. Try again soon."],
+    [page({ state: "unavailable", items: [], next: CURSOR }), "Search is not available right now. Try again in a moment."],
+    [page({ state: "not_enabled", items: [], next: CURSOR }), "Search is turned off by policy."],
+    [page({ state: "not_enabled", items: [], next: CURSOR, decidedBy: "organization" }), "Search is turned off by your organization."],
+    [page({ state: "not_enabled", items: [], next: CURSOR, decidedBy: "galaxy" }), "Search is turned off by policy."],
+    [page({ state: "paused-by-future-minor", items: [HIT], next: CURSOR }), "Search is not available right now. Try again in a moment."],
   ])("shows a host state, the notice, and only a supplied continuation: %j", async (first, label) => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(first)
@@ -1094,26 +1206,26 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   it.each([
-    ["invalid_query", undefined, "Use words separated by spaces, without spaces at the ends."],
-    ["unsupported_mode", undefined, "This search request is not supported by the host."],
-    ["invalid_request", undefined, "This search request is not supported by the host."],
+    ["invalid_query", undefined, "Use only letters, numbers and spaces, and leave out the words AND, OR and NOT."],
+    ["unsupported_mode", undefined, "This workspace does not support that search."],
+    ["invalid_request", undefined, "This workspace does not support that search."],
     ["access_denied", undefined, "You no longer have access to these results."],
-    ["invalid_cursor", undefined, "This page can no longer be continued. Submit a new search."],
+    ["invalid_cursor", undefined, "The next page is no longer available. Search again to see more."],
     ["result_unavailable", undefined, "That note is no longer available."],
-    ["limited", undefined, "Host search reached a limit. Maximum: 11 query bytes, set by this workspace. Try again in 3 seconds."],
-    ["unavailable", undefined, "Host search is unavailable right now."],
+    ["limited", undefined, "Your search is too long. This limit is set by this workspace. Try again in 3 seconds."],
+    ["unavailable", undefined, "Search is not available right now. Try again in a moment."],
     ["invalidated", undefined, "These results expired. Search again."],
-    ["not_enabled", undefined, "Host search is turned off by your organization."],
-    ["conflict", undefined, "Changed elsewhere. Search again."],
-    ["read_only", undefined, "Read-only right now."],
-    ["declined", undefined, "Results from the host"],
-    ["cancelled", undefined, "Results from the host"],
+    ["not_enabled", undefined, "Search is turned off by your organization."],
+    ["conflict", undefined, "Something changed during the search. Search again."],
+    ["read_only", undefined, "This workspace is read-only right now."],
+    ["declined", undefined, "Showing 1 result."],
+    ["cancelled", undefined, "Showing 1 result."],
     // Unknown codes are handled by their family, then as unavailable.
-    ["search_unavailable", undefined, "Host search is unavailable right now."],
+    ["search_unavailable", undefined, "Search is not available right now. Try again in a moment."],
     ["future_cursor_code", "invalidated", "These results expired. Search again."],
-    ["future_shape_code", "invalid_request", "This search request is not supported by the host."],
+    ["future_shape_code", "invalid_request", "This workspace does not support that search."],
     ["future_denial", "access_denied", "You no longer have access to these results."],
-    ["future_code", "made_up_family", "Host search is unavailable right now."],
+    ["future_code", "made_up_family", "Search is not available right now. Try again in a moment."],
   ])("handles %s (family %s) safely without a replacement request", async (code, family, label) => {
     const host = scriptedHost();
     const failure = Object.assign(new Error(RAW), {
@@ -1162,11 +1274,11 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     const modal = await openHost();
     submit(modal, QUERY);
     await settled();
-    expect(modal.contentEl.find("p", "Host search reached a limit. The limit is set by policy.")).toBeDefined();
+    expect(modal.contentEl.find("p", "Search has reached a limit. This limit is set by policy.")).toBeDefined();
     expect(modal.contentEl.text).not.toContain(RAW);
     submit(modal, QUERY);
     await settled();
-    expect(modal.contentEl.find("p", "Host search is unavailable right now.")).toBeDefined();
+    expect(modal.contentEl.find("p", "Search is not available right now. Try again in a moment.")).toBeDefined();
     expect(modal.contentEl.all("li")).toHaveLength(0);
     expect(modal.contentEl.text).not.toContain(PATH);
     plugin.onunload();
@@ -1338,7 +1450,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
 
   it.each([
     [{ code: "result_unavailable", family: "invalidated" }, "That note is no longer available.", 1],
-    [{ code: "unavailable", family: "unavailable" }, "Host search is unavailable right now.", 0],
+    [{ code: "unavailable", family: "unavailable" }, "Search is not available right now. Try again in a moment.", 0],
   ])("reports a refused open %j without opening anything locally", async (failure, message, rowsLeft) => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(page({ items: [HIT, hitTwin], next: CURSOR }));
@@ -1389,7 +1501,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     ["access", "You no longer have access to these results.", 3],
     ["workspace", "The workspace changed. Search again.", 3],
     ["lifecycle", "These results expired. Search again.", 3],
-    ["withdrawn", "Host search is no longer offered here.", 0],
+    ["withdrawn", "Search is no longer available here.", 0],
     ["a-future-reason", "These results expired. Search again.", 0],
   ])("an invalidation (%s) clears every open modal and aborts calls in flight", async (reason, message, listenersAfter) => {
     const host = scriptedHost();
@@ -1624,7 +1736,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     await plugin.onload();
     harness.commands.get("open-search")?.();
     await settled();
-    expect(harness.notices.at(-1)).toBe("Kwiry: Host search is starting…");
+    expect(harness.notices.at(-1)).toBe("Kwiry: Search is starting…");
     expect(host.search).not.toHaveBeenCalled();
     plugin.onunload();
   });
@@ -1828,7 +1940,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       removeSlot();
       host.invalidate("withdrawn");
       await settled();
-      expect(modal.contentEl.find("p", "Host search is no longer offered here.")).toBeDefined();
+      expect(modal.contentEl.find("p", "Search is no longer available here.")).toBeDefined();
       expect(host.listeners.size).toBe(0);
       submit(modal, QUERY);
       await settled();
@@ -2299,7 +2411,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   describe("the Obsidian mobile app", () => {
-    const NO_MOBILE_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering host search.";
+    const NO_MOBILE_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering search.";
 
     beforeEach(() => {
       harness.desktopApp = false;
@@ -2343,12 +2455,12 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       harness.layoutReady?.();
       await settled();
       const modal = await openHost();
-      expect(modal.modalEl.cls).toBe("kwiry-mobile-app");
+      expect(modal.modalEl.cls).toBe("kwiry-host-search-modal kwiry-mobile-app");
       expect(modal.contentEl.find("p", NO_MOBILE_HOST)).toBeDefined();
       host.install();
       announceProvider();
       await settled();
-      expect(modal.contentEl.find("p", "Enter words separated by spaces to search.")).toBeDefined();
+      expect(modal.contentEl.find("p", IDLE)).toBeDefined();
       submit(modal, QUERY);
       await settled();
       expect(modal.contentEl.all("li")).toHaveLength(1);
@@ -2359,7 +2471,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       removeSlot();
       host.invalidate("withdrawn");
       await settled();
-      expect(modal.contentEl.find("p", "Host search is no longer offered here.")).toBeDefined();
+      expect(modal.contentEl.find("p", "Search is no longer available here.")).toBeDefined();
       host.install();
       announceProvider();
       await settled();
@@ -2393,7 +2505,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     harness.exactSettings = true;
     scriptedHost();
     const plugin = await startedHost();
-    expect((await openHost()).modalEl.cls).toBe("");
+    expect((await openHost()).modalEl.cls).toBe("kwiry-host-search-modal");
     harness.displaySettings?.();
     expect(harness.settingRows.map(({ name }) => name)).toContain("Search backend");
     expect([...harness.commands.keys()]).toContain("rebuild-in-plugin-index");

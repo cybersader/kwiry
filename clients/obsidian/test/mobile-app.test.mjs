@@ -14,9 +14,9 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { buildPlugin } from "../esbuild.config.mjs";
 import { HOST_AVAILABLE_EVENT, HOST_SLOT_KEY } from "../src/host-services";
 
-const NO_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering host search.";
-const IDLE = "Enter words separated by spaces to search.";
-const WITHDRAWN = "Host search is no longer offered here.";
+const NO_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering search.";
+const IDLE = "Type one or more words, then choose Search. Your workspace looks for notes that contain those words.";
+const WITHDRAWN = "Search is no longer available here.";
 const HIT = { ref: "opaque-note-marmot", path: "Saffron/Field Log.md", title: "Field Log", excerpt: "cobalt marmot" };
 
 let mainText;
@@ -40,7 +40,7 @@ class FakeElement {
     this.classes = new Set((options.cls ?? "").split(" ").filter(Boolean));
   }
 
-  get text() { return [this.textContent, ...this.children.map((child) => child.text)].join(" "); }
+  get text() { return [this.textContent, ...this.children.map((child) => child.text)].join(""); }
   all(tag) { return [...(this.tag === tag ? [this] : []), ...this.children.flatMap((child) => child.all(tag))]; }
   createEl(tag, options) {
     const child = new FakeElement(tag, options);
@@ -49,6 +49,7 @@ class FakeElement {
   }
   createDiv(options) { return this.createEl("div", options); }
   createSpan(options) { return this.createEl("span", options); }
+  appendText(text) { this.createEl("#text", { text }); }
   addClass(name) { this.classes.add(name); }
   setText(text) { this.textContent = text; }
   setAttribute(name, value) { this.attrs[name] = value; }
