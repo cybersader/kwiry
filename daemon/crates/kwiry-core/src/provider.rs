@@ -919,6 +919,13 @@ struct Writes {
     /// commit or the one that was refused. Nothing is deleted, and no feed
     /// opened, until the last commit has been saved again.
     unsettled: bool,
+    /// Segment lists (ranking, body words) of a failed `full` commit whose
+    /// record may already have been renamed on disk. Kept alive until the
+    /// record is settled, the partition is retired, or the process exits so a
+    /// finishing Tantivy merge cannot garbage-collect those segments. At most
+    /// one failed generation is held because no new feed can open until
+    /// settled.
+    unsettled_recorded: Option<(IndexMeta, IndexMeta)>,
     live: Option<Generation>,
     feed: Option<Feed>,
 }
@@ -930,6 +937,7 @@ impl Writes {
             committed: None,
             needs_full: false,
             unsettled: false,
+            unsettled_recorded: None,
             live: None,
             feed: None,
         }
@@ -939,6 +947,7 @@ impl Writes {
     fn settle(&mut self, dir: &Path) -> ProviderResult<()> {
         if self.unsettled {
             self.record.save(dir)?;
+            self.unsettled_recorded = None;
             remove_leftovers(dir, &self.record, false)?;
             self.unsettled = false;
         }
@@ -1669,6 +1678,7 @@ impl ProviderStore {
             live,
             needs_full,
             unsettled,
+            unsettled_recorded,
             ..
         } = &mut *writes;
         // Durable first, visible second: the record is on stable storage
@@ -1695,9 +1705,12 @@ impl ProviderStore {
             let result = match publish(&mut staging) {
                 Ok(result) => result,
                 Err(error) => {
+                    if *unsettled {
+                        *unsettled_recorded = staging.recorded.pop();
+                    }
                     let dir = staging.dir.clone();
                     drop(staging);
-                    if !writes.unsettled {
+                    if !*unsettled {
                         let _ = fs::remove_dir_all(dir);
                     }
                     return Err(error);
@@ -1790,6 +1803,7 @@ impl ProviderStore {
         writes.feed = None;
         writes.live = None;
         writes.committed = None;
+        writes.unsettled_recorded = None;
         durable::forget(&dir)
     }
 
@@ -2231,8 +2245,10 @@ fn open_data_dir(data_dir: &Path) -> ProviderResult<(PathBuf, BTreeMap<String, A
                 error.detail
             ),
         }
-        // It is not served either way. Until this works, a full feed of the
-        // same name is refused, because that starts by trying again.
+        // It is not served in this run. Until deleting works, a full feed of
+        // the same name is refused because that starts by trying again; if an
+        // unreadable directory becomes readable before the next start, that
+        // start verifies it in full and serves it only if intact.
         if let Err(error) = durable::forget(&dir) {
             eprintln!(
                 "provider helper: could not delete partition directory {}: {}",
