@@ -451,9 +451,10 @@ fn spawn_server(
     listener: TcpListener,
     router: Router,
 ) -> tokio::task::JoinHandle<std::result::Result<(), std::io::Error>> {
+    let shutdown = ShutdownSignal::install();
     tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown.wait())
             .await
     })
 }
@@ -953,28 +954,58 @@ async fn shutdown_manager(manager: ManagerHandle, task: tokio::task::JoinHandle<
     Ok(())
 }
 
-pub(crate) async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Process shutdown signal handlers installed synchronously before the server
+/// task is spawned or readiness is printed to stdout.
+///
+/// Installing `SIGTERM` lazily inside the spawned `axum::serve` future leaves
+/// a window after the readiness line is printed where an immediate `SIGTERM`
+/// still hits the OS default disposition (`SIG_DFL`) and kills the daemon before
+/// `axum::serve` polls its shutdown future.
+struct ShutdownSignal {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                interrupt: signal(SignalKind::interrupt())
+                    .expect("failed to install SIGINT handler"),
+                terminate: signal(SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait(mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn wait(self) {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl-C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
     }
+}
+
+/// For the provider helper, which exists only on Unix.
+#[cfg(unix)]
+pub(crate) async fn shutdown_signal() {
+    ShutdownSignal::install().wait().await;
 }
 
 struct HttpError {
@@ -2405,5 +2436,30 @@ mod tests {
             r#"{"error":{"code":"resource_unavailable","message":"an authorized resource is not available for search","resource_indexes":[1]}}"#
         );
         manager.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_server_installs_sigterm_handler_before_returning() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = spawn_server(listener, Router::new());
+            // On a current-thread runtime the spawned server task has not been
+            // polled yet. Raising SIGTERM now reproduces a caller signaling the
+            // daemon right after reading its startup line: without eager
+            // handler installation, SIGTERM either kills the process or is lost
+            // before the shutdown future registers its listener.
+            let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "failed to deliver SIGTERM to self");
+            let served = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+                .await
+                .expect("server did not observe SIGTERM sent before first poll")
+                .expect("server task panicked");
+            served.expect("server returned an I/O error during graceful shutdown");
+        });
     }
 }

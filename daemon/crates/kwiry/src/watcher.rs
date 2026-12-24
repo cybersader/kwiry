@@ -252,15 +252,21 @@ fn is_projected_config_swap(path: &Path, config_path: &Path) -> bool {
 
 /// Access notifications that cannot have changed file contents.
 ///
-/// Opening never changes bytes: inotify reports every `IN_OPEN` as
-/// `Open(Any)`, and truncation or writes after an open arrive as their own
-/// modify or close-after-write events. Read and close-without-write are
-/// likewise inert. A close-after-write still counts as a change (some
-/// backends report the completed write only that way), as does a close of
-/// unknown mode or any unclassified access.
+/// inotify reports every `IN_OPEN` as `Open(Any)`, and truncation or writes
+/// after an open arrive as their own modify or close-after-write events. Read,
+/// execute, and close-without-write are likewise inert. An explicit
+/// `Open(Write)` or `Open(Other)` from another backend, a close-after-write
+/// (some backends report the completed write only that way), a close of
+/// unknown mode, or any unclassified access still counts as a possible change.
 fn is_read_only_access(kind: &EventKind) -> bool {
     match kind {
-        EventKind::Access(AccessKind::Read | AccessKind::Open(_)) => true,
+        EventKind::Access(AccessKind::Read) => true,
+        EventKind::Access(AccessKind::Open(mode)) => {
+            matches!(
+                mode,
+                AccessMode::Any | AccessMode::Read | AccessMode::Execute
+            )
+        }
         EventKind::Access(AccessKind::Close(mode)) => {
             matches!(mode, AccessMode::Read | AccessMode::Execute)
         }
@@ -919,6 +925,8 @@ mod tests {
         };
         let inert = [
             EventKind::Access(AccessKind::Open(AccessMode::Any)),
+            EventKind::Access(AccessKind::Open(AccessMode::Read)),
+            EventKind::Access(AccessKind::Open(AccessMode::Execute)),
             EventKind::Access(AccessKind::Read),
             EventKind::Access(AccessKind::Close(AccessMode::Read)),
             EventKind::Access(AccessKind::Close(AccessMode::Execute)),
@@ -938,11 +946,20 @@ mod tests {
         // Everything that could indicate a change still occupies the queue,
         // and a dropped one still closes the gate and is recorded.
         let changes: Vec<notify::Result<Event>> = vec![
+            Ok(Event::new(EventKind::Access(AccessKind::Open(
+                AccessMode::Write,
+            )))),
+            Ok(Event::new(EventKind::Access(AccessKind::Open(
+                AccessMode::Other,
+            )))),
             Ok(Event::new(EventKind::Access(AccessKind::Close(
                 AccessMode::Write,
             )))),
             Ok(Event::new(EventKind::Access(AccessKind::Close(
                 AccessMode::Any,
+            )))),
+            Ok(Event::new(EventKind::Access(AccessKind::Close(
+                AccessMode::Other,
             )))),
             Ok(
                 Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
@@ -1037,7 +1054,6 @@ mod tests {
             // daemon's own reconciliation reads.
             AccessKind::Open(AccessMode::Any),
             AccessKind::Open(AccessMode::Read),
-            AccessKind::Open(AccessMode::Write),
             AccessKind::Open(AccessMode::Execute),
             AccessKind::Close(AccessMode::Read),
             AccessKind::Close(AccessMode::Execute),
@@ -1062,6 +1078,8 @@ mod tests {
     #[test]
     fn classify_event_keeps_write_and_unknown_access_as_changes() {
         let changing = [
+            AccessKind::Open(AccessMode::Write),
+            AccessKind::Open(AccessMode::Other),
             AccessKind::Close(AccessMode::Write),
             AccessKind::Close(AccessMode::Any),
             AccessKind::Close(AccessMode::Other),
