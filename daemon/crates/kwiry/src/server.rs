@@ -1002,6 +1002,8 @@ impl ShutdownSignal {
     }
 }
 
+/// For the provider helper, which exists only on Unix.
+#[cfg(unix)]
 pub(crate) async fn shutdown_signal() {
     ShutdownSignal::install().wait().await;
 }
