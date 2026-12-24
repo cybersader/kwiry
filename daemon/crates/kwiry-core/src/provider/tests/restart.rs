@@ -211,7 +211,7 @@ fn a_retired_partition_stays_retired() {
         commit_p(&store);
         feed(&store, "q", &[("a", "a.md", "quokka")]);
         feed(&store, "half", &[("a", "a.md", "quokka")]);
-        store.retire("q").unwrap();
+        retire(&store, "q");
         store.retire("q").unwrap();
     }
     // A retire cut short after its first durable step.
@@ -685,7 +685,7 @@ fn a_begin_overtaken_by_a_retire_leaves_the_successor_alone() {
     let overtaken = std::thread::scope(|scope| {
         let begin = scope.spawn(|| store.begin("p", 7, ProviderFeedMode::Full));
         waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-        store.retire("p").unwrap();
+        retire(&store, "p");
         commit_p(&store);
         resume.send(()).unwrap();
         begin.join().unwrap()
