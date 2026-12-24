@@ -25,7 +25,7 @@ This comes from reading the code. The helper's own edit delay at 62,000 notes wa
 
 ## What was slow
 
-One edited note in a synthetic 62,000-note collection (233 MB) took a median of 8.3 seconds to become searchable in the desktop profile and 11.4 seconds in the governed profile. The table shows the median time each step took over ten edits, in milliseconds, on btrfs with a warm page cache.
+In a first run on a fairly quiet machine, one edited note in a synthetic 62,000-note collection (233 MB) took a median of 8.3 seconds to become searchable in the desktop profile and 11.4 seconds in the governed profile. The table shows the median time each step took over ten edits, in milliseconds, on btrfs with a warm page cache.
 
 | Step | Desktop 2,000 | Desktop 10,000 | Desktop 62,000 | Governed 62,000 |
 |---|---|---|---|---|
@@ -59,6 +59,31 @@ Both profiles share all four causes.
 - **Stop merging segments that already hold more than 1,000 chunks.** Merges take about eight segments at a time, so merged segments stay close to the size that one build thread writes (about 7,000 chunks here). One edit then rewrites one bounded segment.
 
 An index written by an older version opens unchanged and gets the first three gains immediately. Its large segments remain until `kwiry index` is run, so it gets the fourth only then. An older version can open an index written by this one.
+
+## Result
+
+Each row ran the old and new daemon at the same time on separate copies of one collection and edited them in turn, twelve edits each, so other work on the shared machine slowed both alike. Times are seconds from saving the note until a search over HTTP returns the new text.
+
+| Notes | Profile | Median before | Median after | Worst before | Worst after |
+|---|---|---|---|---|---|
+| 2,000 | Desktop | 1.13 | 0.94 | 2.14 | 1.39 |
+| 2,000 | Governed | 1.25 | 1.12 | 1.54 | 1.87 |
+| 10,000 | Desktop | 2.60 | 1.33 | 3.20 | 2.94 |
+| 10,000 | Governed | 2.49 | 1.71 | 3.21 | 2.91 |
+| 62,000 | Desktop | 11.55 | 3.42 | 39.91 | 6.60 |
+| 62,000 | Governed | 8.26 | 2.32 | 12.81 | 3.17 |
+| 62,000, block sharing disabled | Desktop | 7.44 | 1.99 | 8.55 | 2.57 |
+| 62,000, block sharing and hard links disabled | Desktop | 7.44 | 2.64 | 8.55 | 3.01 |
+
+The last two rows imitate a file system such as ext4, and one without hard links. The first 62,000-note row was measured while other jobs kept the disk busy.
+
+At 62,000 notes the retained index uses about half the disk space it did (about 500 MiB, down from about 1,100 MiB).
+
+Costs:
+
+- The slowest searches at 62,000 notes (95th percentile) take 5 to 16 percent longer, for example 283 ms instead of 262 ms, because the index has 28 segments instead of 9. The median search is within about 6 percent either way.
+- Flushing takes longer than before on btrfs when segments are linked, because every linked file is still flushed although its contents are already on disk. Skipping those flushes would save time, but its effect on a power cut was not tested, so it was not done.
+- The first pass after each start still prepares every note, so starting is no faster and peak memory is unchanged. If the index was built in the same process, the first later pass pays this cost.
 
 ## What this does to the rules
 
