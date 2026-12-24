@@ -14,27 +14,52 @@ import {
 
 const NOTICE = "Results may be incomplete.";
 
-export const HOST_SEARCH_LABEL = "Host search · Lexical";
-export const HOST_SEARCH_NO_HOST = "Host search is unavailable: no host is providing it here.";
+/** Names this kind of search in the settings tab and the status bar. */
+export const HOST_SEARCH_LABEL = "Workspace search";
+export const HOST_SEARCH_TITLE = "Search notes";
+export const HOST_SEARCH_NO_HOST =
+  "Workspace search is not available here. You can choose another kind of search in Kwiry's settings.";
 export const HOST_SEARCH_NO_MOBILE_HOST =
-  "Kwiry cannot search in the mobile app yet because no sync plugin is offering host search.";
-export const HOST_SEARCH_NOT_OFFERED = "Host search is unavailable: this host does not offer search version 1.";
-export const HOST_SEARCH_STARTING = "Host search is starting…";
+  "Kwiry cannot search in the mobile app yet because no sync plugin is offering search.";
+export const HOST_SEARCH_NOT_OFFERED =
+  "This workspace does not offer a search that Kwiry can use. You can choose another kind of search in Kwiry's settings.";
+export const HOST_SEARCH_STARTING = "Search is starting…";
 export const HOST_SEARCH_ACCESS_LOST = "You no longer have access to these results.";
-export const HOST_SEARCH_IDLE = "Enter words separated by spaces to search.";
-export const HOST_SEARCH_UNAVAILABLE = "Host search is unavailable right now.";
+/** A refusal before any result was shown: nothing is known to have been lost. */
+export const HOST_SEARCH_NO_ACCESS = "You do not have access to search here.";
+/** Also says which kind of search this is: words, looked up by the workspace, perhaps in one folder only. */
+export const HOST_SEARCH_IDLE =
+  "Type one or more words, then choose Search. Your workspace looks for those words in the text of your notes, but may not search every folder.";
+export const HOST_SEARCH_UNAVAILABLE = "Search is not available right now. Try again in a moment.";
 export const HOST_SEARCH_EXPIRED = "These results expired. Search again.";
-export const HOST_SEARCH_WITHDRAWN = "Host search is no longer offered here.";
+export const HOST_SEARCH_WITHDRAWN = "Search is no longer available here.";
 export const HOST_RESULT_UNAVAILABLE = "That note is no longer available.";
 
 const KNOWN_STATES = ["ready", "building", "unavailable", "not_enabled"] as const;
 type KnownState = typeof KNOWN_STATES[number];
 
-const stateLabels: Readonly<Record<Exclude<KnownState, "not_enabled">, string>> = {
-  ready: "Results from the host",
-  building: "Host search is being prepared.",
-  unavailable: HOST_SEARCH_UNAVAILABLE,
-};
+/// What a page of results amounts to. Each page covers one folder, and the host
+/// does not say which others it searched or how it sorted, so this never claims
+/// that everything was searched or that the best match is first. `later` marks a
+/// page after the first.
+export function hostSearchPageStatus(
+  { rows, roomLabel, continuation }: Pick<HostSearchPage, "rows" | "roomLabel" | "continuation">,
+  later: boolean,
+): string {
+  const folder = hasFolderName(roomLabel);
+  if (rows.length > 0) {
+    return `Showing ${rows.length} ${rows.length === 1 ? "result" : "results"}${folder ? " from one folder" : ""}.`;
+  }
+  const nothing = folder ? "No notes in this folder matched your search." : "This search found no notes.";
+  if (continuation !== null) return `${nothing} Choose Next page to keep looking.`;
+  if (later) return `${nothing} There are no more pages.`;
+  return `${nothing} Other folders may not have been searched. Check the spelling, or try fewer or different words.`;
+}
+
+/// A host may name no folder, or name it with nothing readable.
+export function hasFolderName(roomLabel: string | null): roomLabel is string {
+  return roomLabel !== null && roomLabel.trim() !== "";
+}
 
 /** Search codes beyond the shared base, each with its family. */
 export const SEARCH_CODE_FAMILIES: Readonly<Record<string, SharedCode>> = Object.freeze({
@@ -98,7 +123,7 @@ export function lookupHostSearch(realm: object = window): HostSearchLookup {
           return decodePage(await Reflect.apply(page, service, [{
             query,
             ...(continuation === undefined ? {} : { cursor: continuation }),
-          }, { signal }]));
+          }, { signal }]), continuation !== undefined);
         },
         async open(ref, signal) {
           await Reflect.apply(open, service, [ref, { signal }]);
@@ -133,7 +158,7 @@ function malformedPage(): never {
 
 /// Reads every field of the page once. Unknown states are shown as unavailable
 /// with no rows; result references are kept as given (equality is not meaningful).
-function decodePage(value: unknown): HostSearchPage {
+function decodePage(value: unknown, later: boolean): HostSearchPage {
   const page = record(value);
   if (!page) return malformedPage();
   const { room, state, items, next, notice, decidedBy } = page;
@@ -157,11 +182,12 @@ function decodePage(value: unknown): HostSearchPage {
       rows.push({ noteRef: ref, path, title, excerpt });
     }
   }
-  const status = known === "not_enabled"
-    ? `Host search is turned off by ${decidingLevelLabel(decidedBy)}.`
-    : stateLabels[known ?? "unavailable"];
-  return { roomLabel: typeof roomLabel === "string" ? roomLabel : null,
-    rows, continuation: next, status, notice: NOTICE };
+  const label = typeof roomLabel === "string" ? roomLabel : null;
+  const status = known === "not_enabled" ? `Search is turned off by ${decidingLevelLabel(decidedBy)}.`
+    : known === "building" ? "Search is still getting ready. Try again soon."
+      : known === "ready" ? hostSearchPageStatus({ rows, roomLabel: label, continuation: next }, later)
+        : HOST_SEARCH_UNAVAILABLE;
+  return { roomLabel: label, rows, continuation: next, status, notice: NOTICE };
 }
 
 export interface HostSearchFailure {
@@ -174,15 +200,16 @@ export function hostSearchFailure(error: unknown): HostSearchFailure {
   const failure = readHostError(error, SEARCH_CODE_FAMILIES);
   switch (failure.code) {
     case "invalid_query":
-      return { action: "clear", message: "Use words separated by spaces, without spaces at the ends." };
+      return { action: "clear",
+        message: "Use only letters, numbers and spaces, and leave out the words AND, OR and NOT." };
     case "invalid_cursor":
-      return { action: "discard_continuation", message: "This page can no longer be continued. Submit a new search." };
+      return { action: "discard_continuation", message: "The next page is no longer available. Search again to see more." };
     case "result_unavailable":
       return { action: "discard_result", message: HOST_RESULT_UNAVAILABLE };
   }
   switch (failure.family) {
     case "invalid_request":
-      return { action: "clear", message: "This search request is not supported by the host." };
+      return { action: "clear", message: "This workspace does not support that search." };
     case "access_denied":
       return { action: "access_lost", message: HOST_SEARCH_ACCESS_LOST };
     case "limited":
@@ -193,11 +220,11 @@ export function hostSearchFailure(error: unknown): HostSearchFailure {
     case "invalidated":
       return { action: "clear", message: HOST_SEARCH_EXPIRED };
     case "not_enabled":
-      return { action: "clear", message: `Host search is turned off by ${decidingLevelLabel(failure.decidedBy)}.` };
+      return { action: "clear", message: `Search is turned off by ${decidingLevelLabel(failure.decidedBy)}.` };
     case "conflict":
-      return { action: "clear", message: "Changed elsewhere. Search again." };
+      return { action: "clear", message: "Something changed during the search. Search again." };
     case "read_only":
-      return { action: "clear", message: "Read-only right now." };
+      return { action: "clear", message: "This workspace is read-only right now." };
     case "unavailable":
       return { action: "clear", message: HOST_SEARCH_UNAVAILABLE };
   }
@@ -219,27 +246,36 @@ export function hostInvalidationMessage(reason: string | null): { message: strin
   }
 }
 
-const limitDimensions: Readonly<Record<string, string>> = {
-  requestBytes: "request bytes", queryBytes: "query bytes", queryTerms: "query terms", pageItems: "items per page",
-  replyBytes: "reply bytes", requests: "requests", concurrency: "concurrent requests",
-  deadlineMs: "milliseconds per request",
+const LIMIT_SENTENCES: Readonly<Record<string, string>> = {
+  requestBytes: "Your search is too long.",
+  queryBytes: "Your search is too long.",
+  queryTerms: "Your search has too many words.",
+  requests: "There have been too many searches in a short time.",
+  concurrency: "Too many searches are running at once.",
+  concurrentSearches: "Too many searches are running at once.",
+  globalConcurrentSearches: "Too many people are searching at once.",
+  dailyOperations: "Today's search limit has been reached.",
+  dailyBytes: "Today's search limit has been reached.",
+  deadlineMs: "The search took too long.",
 };
 
 function limitMessage(
   limit: { dimension: string | null; maximum: number | null; origin: unknown } | null,
   retryAfterMs: number | null,
 ): string {
-  let message = "Host search reached a limit.";
-  if (limit) {
-    const by = decidingLevelLabel(limit.origin);
-    const label = limit.dimension !== null && Object.hasOwn(limitDimensions, limit.dimension)
-      ? limitDimensions[limit.dimension] : undefined;
-    message += label !== undefined && limit.maximum !== null
-      ? ` Maximum: ${limit.maximum} ${label}, set by ${by}.`
-      : ` The limit is set by ${by}.`;
-  }
-  if (retryAfterMs !== null) {
-    message += ` Try again in ${Math.ceil(retryAfterMs / 1_000)} seconds.`;
-  }
+  const dimension = limit?.dimension ?? "";
+  let message = Object.hasOwn(LIMIT_SENTENCES, dimension) ? LIMIT_SENTENCES[dimension] ?? "" : "Search has reached a limit.";
+  // The number of words is the only maximum a person can act on.
+  if (dimension === "queryTerms" && limit?.maximum != null) message += ` Use at most ${limit.maximum}.`;
+  if (limit) message += ` This limit is set by ${decidingLevelLabel(limit.origin)}.`;
+  if (retryAfterMs !== null) message += ` Try again in ${waitText(retryAfterMs)}.`;
   return message;
+}
+
+function waitText(ms: number): string {
+  const seconds = Math.max(1, Math.ceil(ms / 1_000));
+  const [count, unit] = seconds < 120 ? [seconds, "second"]
+    : seconds < 7_200 ? [Math.ceil(seconds / 60), "minute"]
+      : [Math.ceil(seconds / 3_600), "hour"];
+  return `${count} ${unit}${count === 1 ? "" : "s"}`;
 }
