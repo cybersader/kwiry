@@ -158,7 +158,7 @@ pub use model::{
 pub use model::{
     CHUNKING_VERSION, Chunk, ContentSha256, ExtractionCoverageCounts, Frontmatter,
     IndexFreshnessBasis, MAX_FILE_BYTES, PreparedChunk, PropertyBag, PropertyValue,
-    RetrievalMetadata, SearchHit, SourceFormatCounts,
+    RetrievalMetadata, SearchHit, SharedList, SourceFormatCounts,
 };
 #[cfg(feature = "portable")]
 pub use policy::{
@@ -243,10 +243,10 @@ pub use semantic::{
 };
 #[cfg(feature = "portable")]
 pub use source::{
-    MAX_PREPARED_CHUNKS_PER_SOURCE, ROOM_INCLUSIVE_IDS, SOURCE_PREPARATION_SCHEMA_VERSION,
-    SourceDescriptor, SourceExactMetadata, SourcePreparation, SourcePreparationError,
-    SourcePreparationKind, prepare_oversized_source, prepare_source_buffer, room_source_key,
-    source_key,
+    MAX_PASSAGE_METADATA_BYTES_PER_SOURCE, MAX_PREPARED_CHUNKS_PER_SOURCE, ROOM_INCLUSIVE_IDS,
+    SOURCE_PREPARATION_SCHEMA_VERSION, SourceDescriptor, SourceExactMetadata, SourcePreparation,
+    SourcePreparationError, SourcePreparationKind, prepare_oversized_source, prepare_source_buffer,
+    room_source_key, source_key,
 };
 #[cfg(feature = "portable")]
 pub use status::{

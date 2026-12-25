@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::extract::{
@@ -12,10 +13,11 @@ use crate::extract::{
 };
 use crate::format::SourceFormat;
 use crate::formats::extract_source;
+use crate::frontmatter::fit_passage_metadata;
 use crate::lexical::{normalize_raw, technical_identifiers};
 use crate::model::{
     CHUNK_OVERLAP_CHARS, CHUNKING_VERSION, Chunk, Frontmatter, MAX_CHUNK_CHARS, MAX_FILE_BYTES,
-    PreparedChunk, PropertyBag, RetrievalMetadata,
+    PreparedChunk, PropertyBag, RetrievalMetadata, SharedList,
 };
 use crate::policy::{ExtractionProfile, extraction_profile_for};
 
@@ -33,6 +35,9 @@ pub(crate) const NATIVE_INDEX_FORMAT: u32 = if ROOM_INCLUSIVE_IDS {
 pub const SOURCE_PREPARATION_SCHEMA_VERSION: u32 = if ROOM_INCLUSIVE_IDS { 11 } else { 10 };
 pub const MAX_PREPARED_CHUNKS_PER_SOURCE: usize = MAX_EXTRACTED_SECTIONS_PER_SOURCE;
 pub const MAX_PREPARED_HEADING_BYTES_PER_SOURCE: usize = MAX_EXTRACTED_HEADING_BYTES_PER_SOURCE;
+/// Titles, aliases and tags rank every passage, so each passage carries them
+/// all. This bounds one note's total: that text times its passages.
+pub const MAX_PASSAGE_METADATA_BYTES_PER_SOURCE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +101,9 @@ pub struct SourcePreparation {
     /// bytes remain unchanged; HTML uses it only for its canonical title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_frontmatter: Option<Frontmatter>,
+    /// The note's links are written with its first passage only. Reading a
+    /// preparation back gives every passage the same shared list again.
+    #[serde(serialize_with = "serialize_chunks")]
     pub chunks: Vec<PreparedChunk>,
     pub kind: SourcePreparationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,12 +149,19 @@ impl<'de> Deserialize<'de> for SourcePreparation {
                 .clone()
                 .unwrap_or_else(|| Frontmatter::from_properties(&wire.frontmatter)),
         );
-        for chunk in &mut wire.chunks {
-            chunk.source_format = Some(wire.format);
-            chunk.extraction_coverage = Some(wire.coverage);
-            chunk.source_properties = wire.frontmatter.clone();
-            chunk.source_frontmatter = Arc::clone(&source_frontmatter);
-        }
+        let links_out = wire
+            .chunks
+            .first()
+            .map(|chunk| chunk.chunk.links_out.clone())
+            .unwrap_or_default();
+        share_source_metadata(
+            &mut wire.chunks,
+            wire.format,
+            wire.coverage,
+            &wire.frontmatter,
+            &source_frontmatter,
+            &links_out,
+        );
         Ok(Self {
             schema_version: wire.schema_version,
             source_key: wire.source_key,
@@ -169,6 +184,41 @@ impl<'de> Deserialize<'de> for SourcePreparation {
             warning: wire.warning,
         })
     }
+}
+
+/// Points every passage at the note's own metadata without copying it.
+fn share_source_metadata(
+    chunks: &mut [PreparedChunk],
+    format: SourceFormat,
+    coverage: ExtractionCoverage,
+    properties: &PropertyBag,
+    frontmatter: &Arc<Frontmatter>,
+    links_out: &SharedList,
+) {
+    for chunk in chunks {
+        chunk.source_format = Some(format);
+        chunk.extraction_coverage = Some(coverage);
+        chunk.source_properties = properties.clone();
+        chunk.source_frontmatter = Arc::clone(frontmatter);
+        chunk.chunk.links_out = links_out.clone();
+    }
+}
+
+fn serialize_chunks<S>(chunks: &[PreparedChunk], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut sequence = serializer.serialize_seq(Some(chunks.len()))?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index == 0 || chunk.links_out.is_empty() {
+            sequence.serialize_element(chunk)?;
+        } else {
+            let mut chunk = chunk.clone();
+            chunk.chunk.links_out = SharedList::default();
+            sequence.serialize_element(&chunk)?;
+        }
+    }
+    sequence.end()
 }
 
 impl SourcePreparation {
@@ -308,7 +358,7 @@ pub fn prepare_source_buffer(
             ));
         }
     };
-    let warning = extracted.warning();
+    let mut warning = extracted.warning();
     if !extracted.coverage.is_indexed() {
         return Ok(skipped_preparation(
             descriptor,
@@ -320,19 +370,14 @@ pub fn prepare_source_buffer(
         ));
     }
 
-    let retrieval = retrieval_metadata(&descriptor.path, extracted.aliases);
-    let normalized_exact = source_exact_metadata(&retrieval, &extracted.frontmatter);
-    let canonical_frontmatter = (descriptor.format == SourceFormat::Html
-        && extracted.frontmatter != Frontmatter::from_properties(&extracted.properties))
-    .then(|| extracted.frontmatter.clone());
-    let source_frontmatter = Arc::new(extracted.frontmatter);
-    let properties = extracted.properties;
-    let links_out = extracted.links_out;
-    let coverage = extracted.coverage;
+    let mut aliases = extracted.aliases;
+    let mut frontmatter = extracted.frontmatter;
+    let mut properties = extracted.properties;
+    let mut coverage = extracted.coverage;
 
     let format_policy = descriptor.format.spec().policy;
     let metadata_only_carrier =
-        format_policy.metadata_only_carrier && source_frontmatter.title().is_some();
+        format_policy.metadata_only_carrier && frontmatter.title().is_some();
     let chunks_result = (|| -> Result<Vec<PreparedChunk>, SourcePreparationError> {
         let mut chunks = Vec::new();
         let mut chunk_ix = 0_u64;
@@ -370,7 +415,7 @@ pub fn prepare_source_buffer(
                     heading_path: section.heading_path.clone(),
                     content,
                     frontmatter: Frontmatter::default(),
-                    links_out: links_out.clone(),
+                    links_out: SharedList::default(),
                     mtime: descriptor.mtime,
                     content_hash: content_hash.clone(),
                     chunking_version: CHUNKING_VERSION,
@@ -391,10 +436,10 @@ pub fn prepare_source_buffer(
                     },
                     content_role: section.role,
                     source_locator: section.locator.clone(),
-                    source_format: Some(descriptor.format),
-                    extraction_coverage: Some(coverage),
-                    source_properties: properties.clone(),
-                    source_frontmatter: Arc::clone(&source_frontmatter),
+                    source_format: None,
+                    extraction_coverage: None,
+                    source_properties: PropertyBag::default(),
+                    source_frontmatter: Arc::default(),
                     chunk,
                 });
                 chunk_ix += 1;
@@ -423,7 +468,7 @@ pub fn prepare_source_buffer(
                 heading_path: Vec::new(),
                 content: String::new(),
                 frontmatter: Frontmatter::default(),
-                links_out: links_out.clone(),
+                links_out: SharedList::default(),
                 mtime: descriptor.mtime,
                 content_hash: content_hash.clone(),
                 chunking_version: CHUNKING_VERSION,
@@ -434,16 +479,16 @@ pub fn prepare_source_buffer(
                 technical_identifiers: Vec::new(),
                 content_role: ContentRole::Primary,
                 source_locator: None,
-                source_format: Some(descriptor.format),
-                extraction_coverage: Some(coverage),
-                source_properties: properties.clone(),
-                source_frontmatter: Arc::clone(&source_frontmatter),
+                source_format: None,
+                extraction_coverage: None,
+                source_properties: PropertyBag::default(),
+                source_frontmatter: Arc::default(),
                 chunk,
             });
         }
         Ok(chunks)
     })();
-    let chunks = match chunks_result {
+    let mut chunks = match chunks_result {
         Ok(chunks) => chunks,
         Err(error) => {
             return Ok(skipped_preparation(
@@ -456,6 +501,34 @@ pub fn prepare_source_buffer(
             ));
         }
     };
+
+    if fit_passage_metadata(
+        &mut properties,
+        &mut frontmatter,
+        &mut aliases,
+        MAX_PASSAGE_METADATA_BYTES_PER_SOURCE / chunks.len().max(1),
+    ) {
+        coverage = ExtractionCoverage::IndexedPartial;
+        let notice = "some aliases, tags or other note details were left out because they are \
+                      too long to repeat for every section; all of the text is searchable";
+        warning = Some(warning.map_or_else(
+            || notice.to_owned(),
+            |warning| format!("{warning}; {notice}"),
+        ));
+    }
+    let retrieval = retrieval_metadata(&descriptor.path, aliases);
+    let normalized_exact = source_exact_metadata(&retrieval, &frontmatter);
+    let canonical_frontmatter = (descriptor.format == SourceFormat::Html
+        && frontmatter != Frontmatter::from_properties(&properties))
+    .then(|| frontmatter.clone());
+    share_source_metadata(
+        &mut chunks,
+        descriptor.format,
+        coverage,
+        &properties,
+        &Arc::new(frontmatter),
+        &SharedList::from(extracted.links_out),
+    );
 
     Ok(SourcePreparation {
         schema_version: SOURCE_PREPARATION_SCHEMA_VERSION,
@@ -602,7 +675,7 @@ pub(crate) fn retrieval_metadata(path: &str, aliases: Vec<String>) -> RetrievalM
     RetrievalMetadata {
         filename,
         stem,
-        aliases,
+        aliases: aliases.into(),
     }
 }
 
@@ -1459,8 +1532,8 @@ views:
 
     #[test]
     fn serializes_legacy_fields_once_without_chunk_count_amplification() {
-        let title = "legacy-title-marker-".repeat(7_000);
-        let first_tag = "legacy-tag-marker-".repeat(5_000);
+        let title = "legacy-title-marker-".repeat(1_000);
+        let first_tag = "legacy-tag-marker-".repeat(1_000);
         let body = "bodyword ".repeat(120_000);
         let source = format!("---\ntitle: {title}\ntags: [{first_tag}, second]\n---\n{body}");
         let prepared = prepare_source_buffer(
@@ -1489,6 +1562,130 @@ views:
             source.len(),
             encoded.len()
         );
+    }
+
+    #[test]
+    fn a_long_index_note_keeps_one_copy_of_its_links() {
+        let mut source = String::new();
+        for topic in 0..500 {
+            source.push_str(&format!("## Topic {topic}\n\n"));
+            for note in 0..20 {
+                source.push_str(&format!(
+                    "- [[Projects/Area/Meeting notes {topic}-{note}]]\n"
+                ));
+            }
+        }
+        let prepared = prepare_source_buffer(
+            &descriptor("index.md", SourceFormat::Markdown, source.as_bytes()),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedComplete);
+        assert_eq!(prepared.chunks.len(), 500);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.links_out.len() == 10_000
+                && chunk
+                    .links_out
+                    .shares_storage_with(&prepared.chunks[0].links_out)
+        }));
+
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert!(
+            encoded.len() < source.len() * 4,
+            "serialized links unexpectedly amplified from {} to {} bytes",
+            source.len(),
+            encoded.len()
+        );
+        let restored: SourcePreparation = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, prepared);
+        assert!(
+            restored.chunks[499]
+                .links_out
+                .shares_storage_with(&restored.chunks[0].links_out)
+        );
+    }
+
+    #[test]
+    fn a_note_over_the_metadata_limit_keeps_its_text_and_reports_partial_coverage() {
+        let aliases = (0..6_000)
+            .map(|index| format!("  - Name {index:04}\n"))
+            .collect::<String>();
+        let body = (0..5_000)
+            .map(|index| format!("# H{index}\n\nword{index}\n"))
+            .collect::<String>();
+        let source =
+            format!("---\ntitle: Everyone\naliases:\n{aliases}tags: [people]\n---\n{body}");
+        let prepared = prepare_source_buffer(
+            &descriptor("people.md", SourceFormat::Markdown, source.as_bytes()),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.kind, SourcePreparationKind::Indexed);
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedPartial);
+        assert!(
+            prepared
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("all of the text is searchable")
+        );
+        assert_eq!(prepared.chunks.len(), 5_000);
+        assert!(prepared.chunks[4_999].content.contains("word4999"));
+        assert_eq!(
+            prepared.chunks[0].extraction_coverage,
+            Some(ExtractionCoverage::IndexedPartial)
+        );
+
+        let kept = &prepared.retrieval.aliases;
+        assert!(
+            kept.len() > 100 && kept.len() < 6_000,
+            "kept {}",
+            kept.len()
+        );
+        assert_eq!(kept[0], "Name 0000");
+        assert_eq!(prepared.normalized_exact.aliases.len(), kept.len());
+        assert_eq!(prepared.normalized_exact.title.as_deref(), Some("everyone"));
+        let carried = kept.iter().map(String::len).sum::<usize>();
+        assert!(carried * prepared.chunks.len() <= MAX_PASSAGE_METADATA_BYTES_PER_SOURCE);
+
+        // The plugin derives tags and aliases from the property bag, so the bag
+        // has to agree with what the native index stores.
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        let restored: SourcePreparation = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, prepared);
+    }
+
+    #[test]
+    fn a_very_long_title_over_the_metadata_limit_is_left_out_as_partial() {
+        let title = "legacy-title-marker-".repeat(7_000);
+        let first_tag = "legacy-tag-marker-".repeat(5_000);
+        let body = "bodyword ".repeat(120_000);
+        let source = format!("---\ntitle: {title}\ntags: [{first_tag}, second]\n---\n{body}");
+        let prepared = prepare_source_buffer(
+            &descriptor(
+                "legacy-amplification.md",
+                SourceFormat::Markdown,
+                source.as_bytes(),
+            ),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedPartial);
+        assert!(prepared.warning.is_some());
+        assert!(prepared.chunks.len() > 250);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.content.contains("bodyword")
+                && chunk.source_frontmatter.title().is_none()
+                && chunk.source_frontmatter.tags() == [first_tag.trim_end(), "second"]
+        }));
+        assert_eq!(prepared.normalized_exact.title, None);
+        assert_eq!(prepared.frontmatter.get("title"), None);
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert_eq!(encoded.matches(&title).count(), 0);
+        assert_eq!(encoded.matches(&first_tag).count(), 1);
     }
 
     #[test]

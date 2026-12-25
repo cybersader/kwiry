@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(feature = "native")]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 
@@ -338,6 +339,10 @@ impl<'de> Deserialize<'de> for SnapshotId {
 // legitimate large properties cannot repeat the links_out incident by tripping an invented cap.
 pub(crate) const MAX_PROPERTY_NESTING_DEPTH: usize = 64;
 
+// Text written out in a source always fits: it cannot exceed the source-file bytes. Only YAML
+// references that repeat a long value many times can reach this.
+const MAX_PROPERTY_TEXT_BYTES: usize = 2 * MAX_FILE_BYTES as usize;
+
 #[derive(Debug, Clone)]
 pub enum PropertyValue {
     Null,
@@ -376,31 +381,54 @@ impl<'de> Deserialize<'de> for PropertyValue {
     where
         D: Deserializer<'de>,
     {
-        PropertyValueSeed { depth: 0 }.deserialize(deserializer)
+        let text_left = Cell::new(MAX_PROPERTY_TEXT_BYTES);
+        PropertyValueSeed {
+            depth: 0,
+            text_left: &text_left,
+        }
+        .deserialize(deserializer)
     }
 }
 
-struct PropertyValueSeed {
+struct PropertyValueSeed<'a> {
     depth: usize,
+    text_left: &'a Cell<usize>,
 }
 
-impl<'de> DeserializeSeed<'de> for PropertyValueSeed {
+impl<'de> DeserializeSeed<'de> for PropertyValueSeed<'_> {
     type Value = PropertyValue;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(PropertyValueVisitor { depth: self.depth })
+        deserializer.deserialize_any(PropertyValueVisitor {
+            depth: self.depth,
+            text_left: self.text_left,
+        })
     }
 }
 
-struct PropertyValueVisitor {
+struct PropertyValueVisitor<'a> {
     depth: usize,
+    text_left: &'a Cell<usize>,
 }
 
-impl PropertyValueVisitor {
-    fn child_seed<E>(&self) -> Result<PropertyValueSeed, E>
+impl<'a> PropertyValueVisitor<'a> {
+    fn charge_text<E>(&self, text: &str) -> Result<(), E>
+    where
+        E: de::Error,
+    {
+        let left = self
+            .text_left
+            .get()
+            .checked_sub(text.len())
+            .ok_or_else(|| E::custom("property text exceeds its expanded size limit"))?;
+        self.text_left.set(left);
+        Ok(())
+    }
+
+    fn child_seed<E>(&self) -> Result<PropertyValueSeed<'a>, E>
     where
         E: de::Error,
     {
@@ -411,11 +439,12 @@ impl PropertyValueVisitor {
         }
         Ok(PropertyValueSeed {
             depth: self.depth + 1,
+            text_left: self.text_left,
         })
     }
 }
 
-impl<'de> Visitor<'de> for PropertyValueVisitor {
+impl<'de> Visitor<'de> for PropertyValueVisitor<'_> {
     type Value = PropertyValue;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -468,6 +497,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     where
         E: de::Error,
     {
+        self.charge_text(value)?;
         Ok(PropertyValue::String(value.to_owned()))
     }
 
@@ -475,6 +505,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     where
         E: de::Error,
     {
+        self.charge_text(&value)?;
         Ok(PropertyValue::String(value))
     }
 
@@ -495,6 +526,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     {
         let mut values = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
+            self.charge_text(&key)?;
             values.insert(key, map.next_value_seed(self.child_seed()?)?);
         }
         Ok(PropertyValue::Map(values))
@@ -529,6 +561,10 @@ impl PropertyBag {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &PropertyValue)> {
         self.properties.iter()
+    }
+
+    pub(crate) fn make_mut(&mut self) -> &mut BTreeMap<String, PropertyValue> {
+        Arc::make_mut(&mut self.properties)
     }
 
     #[cfg(test)]
@@ -611,6 +647,51 @@ fn property_string(value: &PropertyValue) -> Option<String> {
     }
 }
 
+/// A list the whole note owns. Every passage of the note points at one copy, so
+/// its memory grows with the note and not with the note times its passages. It
+/// serializes as a plain list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedList(Arc<Vec<String>>);
+
+impl SharedList {
+    #[cfg(test)]
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<String>> for SharedList {
+    fn from(values: Vec<String>) -> Self {
+        Self(Arc::new(values))
+    }
+}
+
+impl std::ops::Deref for SharedList {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedList {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chunk {
     pub chunk_id: String,
@@ -620,7 +701,7 @@ pub struct Chunk {
     pub heading_path: Vec<String>,
     pub content: String,
     pub frontmatter: Frontmatter,
-    pub links_out: Vec<String>,
+    pub links_out: SharedList,
     pub mtime: u64,
     pub content_hash: String,
     pub chunking_version: u64,
@@ -630,7 +711,7 @@ pub struct Chunk {
 pub struct RetrievalMetadata {
     pub filename: String,
     pub stem: String,
-    pub aliases: Vec<String>,
+    pub aliases: SharedList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

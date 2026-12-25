@@ -714,7 +714,7 @@ pub(crate) fn chunk_document(
     document.add_text(fields.stem, &retrieval.stem);
     add_raw(&mut document, fields.filename_raw, &retrieval.filename);
     add_raw(&mut document, fields.stem_raw, &retrieval.stem);
-    for alias in &retrieval.aliases {
+    for alias in retrieval.aliases.iter() {
         document.add_text(fields.aliases, alias);
         add_raw(&mut document, fields.aliases_raw, alias);
     }
@@ -760,9 +760,18 @@ pub(crate) fn chunk_document(
         document.add_text(fields.tags, tag);
         document.add_text(fields.tags_text, tag);
     }
+    // Links are the note's, not the passage's, and no query or result reads
+    // them back, so only the passage that owns the note's properties stores them.
+    // A route that later returns a stored passage must take its links from that
+    // passage, the note's first, which has `source_property_owner` set to 1.
     document.add_text(
         fields.links_out,
-        serde_json::to_string(&chunk.links_out).map_err(|error| Error::Index(error.to_string()))?,
+        if owns_source_properties {
+            serde_json::to_string(&chunk.links_out)
+                .map_err(|error| Error::Index(error.to_string()))?
+        } else {
+            "[]".to_owned()
+        },
     );
     document.add_u64(fields.mtime, chunk.mtime);
     document.add_text(fields.content_hash, &chunk.content_hash);

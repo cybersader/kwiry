@@ -39,7 +39,7 @@ fn registry_identity_and_navigation_policy_are_closed_and_pinned() {
     assert!(!SourceFormat::Html.supports_section_links());
     assert_eq!(
         format_identity_fingerprint(SourceFormat::Html),
-        "218acfdef07624a39eb071ba8221a7761b6f2ebf26e3ef180928dd7a6a65a9d7"
+        "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06"
     );
     let policy = SourceFormat::Html.spec().policy;
     assert!(policy.role_tagged_chunk_ids);

@@ -208,15 +208,15 @@ if (byName["abi-identity"].abi_version !== 3
 // identity — including one produced by a half-applied extractor version bump — passed
 // the check on the shipped artifact.
 const PINNED_FORMAT_IDENTITIES = {
-  markdown: "b678d0ea2d77d7a79ccc79f4f8a3a1d96aed9bb98757afb1381e5661a1fb96f7",
+  markdown: "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
   text: "c89bb1c6cb87c1e6371d7d03956f1c6bf8bff605c847441c2c72d7599bbd464b",
-  base: "d3eeb5a8e3246a07f0c1e41782a7f61628921f43f7afdd722f3a060104e7e079",
+  base: "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
   canvas: "01eae3d6859de3287237e366b7fcd9f346dbab395453ef9422bcd67dc527858c",
   docx: "b4f9cff615a917e09d800c2784e17c836ef79cc767c49091818a7b1f8598a38e",
   pdf: "980924c70d64fc5de65ddc2141d043e9188f8856ec6196d30c0d5c11d363c3bc",
   excalidraw: "e1f6868bd320172f6b8d9afc3ac716e309499b065c62fa1b17ae4c2c09d98348",
   excel: "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
-  html: "218acfdef07624a39eb071ba8221a7761b6f2ebf26e3ef180928dd7a6a65a9d7",
+  html: "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
 };
 const reportedIdentities = byName["abi-identity"].format_identities;
 if (JSON.stringify(Object.keys(reportedIdentities).sort())

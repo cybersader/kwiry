@@ -5667,6 +5667,141 @@ mod tests {
         second.shutdown().unwrap();
     }
 
+    /// An upgraded index must hold exactly what deleting and rebuilding it
+    /// would, down to each stored field, including a note over the metadata
+    /// limit whose old rows carried every alias and link.
+    #[test]
+    fn an_upgraded_index_equals_a_rebuild() {
+        let (_temporary, vault_path, data_root, config) = two_format_vault();
+        let aliases = (0..6_000)
+            .map(|index| format!("  - Name {index:04}\n"))
+            .collect::<String>();
+        let body = (0..1_500)
+            .map(|index| format!("# H{index}\n\nword{index} [[Link {index}]]\n"))
+            .collect::<String>();
+        fs::write(
+            vault_path.join("people.md"),
+            format!("---\naliases:\n{aliases}---\n{body}"),
+        )
+        .unwrap();
+        build_index(&config, &data_root).unwrap();
+
+        // Put the rows an earlier build wrote for that note back in the index.
+        let active = DataRoot::new(&data_root).active().unwrap().unwrap();
+        let (index, fields) = open_index_dir(&active.index_dir).unwrap();
+        let mut outcome = crate::chunk::ingest_vault_files(&config.vaults[0])
+            .0
+            .into_iter()
+            .find(|outcome| outcome.path == "people.md")
+            .unwrap();
+        assert_eq!(
+            outcome.coverage,
+            crate::extract::ExtractionCoverage::IndexedPartial
+        );
+        outcome.retrieval.aliases = (0..6_000)
+            .map(|index| format!("Name {index:04}"))
+            .collect::<Vec<_>>()
+            .into();
+        let key = crate::source::source_key("fixture", "people.md");
+        let old = outcome
+            .chunks
+            .into_iter()
+            .map(|mut chunk| {
+                chunk.extraction_coverage =
+                    Some(crate::extract::ExtractionCoverage::IndexedComplete);
+                (chunk, outcome.retrieval.clone())
+            })
+            .collect::<Vec<_>>();
+        apply_index_updates(
+            &index,
+            &fields,
+            Some(&BTreeSet::from([key])),
+            Some(&old),
+            None,
+        )
+        .unwrap();
+        let previous = crate::policy::identity_at_extractor_version(
+            SourceFormat::Markdown,
+            crate::policy::extractor_version_for(SourceFormat::Markdown) - 1,
+        );
+        assert_eq!(
+            stamp_identity(&data_root, SourceFormat::Markdown, &previous),
+            2
+        );
+
+        let fresh_root = data_root.with_file_name("fresh");
+        build_index(&config, &fresh_root).unwrap();
+        let fresh = DataRoot::new(&fresh_root).active().unwrap().unwrap();
+        assert_ne!(
+            index_contents(&active.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
+        // The old rows are gone from the first search, before any pass has run.
+        assert_eq!(
+            manager.open_evictions().by_format,
+            BTreeMap::from([(SourceFormat::Markdown, 2)])
+        );
+        for term in ["in:alias 5999", "word1499", "markdownterm"] {
+            assert!(runtime.search(&request(term)).unwrap().is_empty(), "{term}");
+        }
+        assert_eq!(runtime.search(&request("plainterm")).unwrap().len(), 1);
+
+        let report = manager.reconcile(config).unwrap();
+        assert_eq!(report.source_files_read, 2, "Markdown only");
+        assert!(
+            runtime
+                .search(&request("in:alias 5999"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(runtime.search(&request("word1499")).unwrap().len(), 1);
+
+        let upgraded = DataRoot::new(&data_root).active().unwrap().unwrap();
+        assert_eq!(
+            index_contents(&upgraded.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+        let (rebuilt, _) = Manifest::load(&fresh.manifest_path).unwrap().adopt();
+        assert_eq!(report.manifest.files, rebuilt.files);
+        manager.shutdown().unwrap();
+    }
+
+    /// Stored documents, then each field and term's document count.
+    type IndexContents = (Vec<String>, BTreeMap<(u32, Vec<u8>), u64>);
+
+    fn index_contents(index_dir: &Path) -> IndexContents {
+        let (index, _) = open_index_dir(index_dir).unwrap();
+        let schema = index.schema();
+        let searcher = index.reader().unwrap().searcher();
+        let mut documents = Vec::new();
+        let mut terms = BTreeMap::new();
+        for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
+            for doc in segment.doc_ids_alive() {
+                let document: tantivy::TantivyDocument = searcher
+                    .doc(tantivy::DocAddress::new(ordinal as u32, doc))
+                    .unwrap();
+                documents.push(tantivy::Document::to_json(&document, &schema));
+            }
+            for (field, entry) in schema.fields() {
+                if !entry.is_indexed() {
+                    continue;
+                }
+                let inverted = segment.inverted_index(field).unwrap();
+                let mut stream = inverted.terms().stream().unwrap();
+                while stream.advance() {
+                    *terms
+                        .entry((field.field_id(), stream.key().to_vec()))
+                        .or_default() += u64::from(stream.value().doc_freq);
+                }
+            }
+        }
+        documents.sort();
+        (documents, terms)
+    }
+
     /// After eviction only the evicted format's sources are read again; every
     /// other format's row is reused without touching its bytes. This is the
     /// saving the narrowing buys.
