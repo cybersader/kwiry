@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::CharIndices;
 
 use sha2::{Digest, Sha256};
-use tantivy::Index;
+use tantivy::indexer::LogMergePolicy;
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, JsonObjectOptions, OwnedValue, STORED, STRING, Schema,
     TEXT, TantivyDocument, TextFieldIndexing,
@@ -14,6 +14,7 @@ use tantivy::schema::{
 use tantivy::tokenizer::{
     RemoveLongFilter, SimpleTokenizer, TextAnalyzer, Token, TokenStream, Tokenizer,
 };
+use tantivy::{Index, IndexWriter};
 use unicode_normalization::char::is_combining_mark;
 
 use crate::chunk::ingest_vault_files;
@@ -28,7 +29,20 @@ use crate::model::{
 };
 use crate::partition::{GenerationLayout, PartitionEvidence, partition_index_dir};
 
-const WRITER_MEMORY_BYTES: usize = 50_000_000;
+pub(crate) const WRITER_MEMORY_BYTES: usize = 50_000_000;
+/// Segments holding more chunks than this are never merged again.
+///
+/// Publishing an edit rewrites the segment that held the old chunks, so segment
+/// size, not collection size, must bound that work. Merges take about eight
+/// segments at a time, so a merged segment stays near 40,000 chunks at most.
+///
+/// The limit has to exceed what one build thread writes before it flushes, or
+/// fresh segments never merge and every search visits all of them. Public
+/// Markdown flushes at up to about 5,000 chunks: a limit of 2,000 left 164
+/// segments where this one leaves 24. See `docs/design/large-collection-edits.md`.
+const MAX_MERGED_SEGMENT_DOCS: usize = 5_000;
+/// Segments up to this size count as one level, so single edits merge cheaply.
+const MIN_LAYER_DOCS: u32 = 200;
 const MAX_RAW_PROPERTY_TOKEN_BYTES: usize = 39;
 
 #[derive(Clone, Default)]
@@ -206,6 +220,18 @@ impl Fields {
     }
 }
 
+/// Opens the one writer every index is built and updated through.
+pub(crate) fn index_writer(index: &Index) -> Result<IndexWriter> {
+    let writer: IndexWriter = index
+        .writer(WRITER_MEMORY_BYTES)
+        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut policy = LogMergePolicy::default();
+    policy.set_max_docs_before_merge(MAX_MERGED_SEGMENT_DOCS);
+    policy.set_min_layer_size(MIN_LAYER_DOCS);
+    writer.set_merge_policy(Box::new(policy));
+    Ok(writer)
+}
+
 pub fn build_index(config: &Config, data_dir: &Path) -> Result<IndexStats> {
     if config.vaults.is_empty() {
         return Err(Error::NoVaults);
@@ -247,9 +273,7 @@ fn build_desktop_candidate(
     let index =
         Index::create_in_dir(index_dir, schema).map_err(|error| Error::Index(error.to_string()))?;
     register_lexical_analyzer(&index);
-    let mut writer = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(&index)?;
     let mut manifest = Manifest::default();
     let mut stats = IndexStats::default();
 
@@ -415,9 +439,7 @@ fn build_partition(
     let index =
         Index::create_in_dir(index_dir, schema).map_err(|error| Error::Index(error.to_string()))?;
     register_lexical_analyzer(&index);
-    let mut writer = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(&index)?;
     let fingerprint = registration_fingerprint(vault);
     // The same pass `checkroom` runs, so the preflight and the label agree.
     let mut outcomes = Vec::new();
@@ -692,7 +714,7 @@ pub(crate) fn chunk_document(
     document.add_text(fields.stem, &retrieval.stem);
     add_raw(&mut document, fields.filename_raw, &retrieval.filename);
     add_raw(&mut document, fields.stem_raw, &retrieval.stem);
-    for alias in &retrieval.aliases {
+    for alias in retrieval.aliases.iter() {
         document.add_text(fields.aliases, alias);
         add_raw(&mut document, fields.aliases_raw, alias);
     }
@@ -738,9 +760,18 @@ pub(crate) fn chunk_document(
         document.add_text(fields.tags, tag);
         document.add_text(fields.tags_text, tag);
     }
+    // Links are the note's, not the passage's, and no query or result reads
+    // them back, so only the passage that owns the note's properties stores them.
+    // A route that later returns a stored passage must take its links from that
+    // passage, the note's first, which has `source_property_owner` set to 1.
     document.add_text(
         fields.links_out,
-        serde_json::to_string(&chunk.links_out).map_err(|error| Error::Index(error.to_string()))?,
+        if owns_source_properties {
+            serde_json::to_string(&chunk.links_out)
+                .map_err(|error| Error::Index(error.to_string()))?
+        } else {
+            "[]".to_owned()
+        },
     );
     document.add_u64(fields.mtime, chunk.mtime);
     document.add_text(fields.content_hash, &chunk.content_hash);

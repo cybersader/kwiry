@@ -65,6 +65,15 @@ describe("Rust SourcePreparation golden fixtures", () => {
     expect(`${JSON.stringify(preparation, null, 2)}\n`).toBe(bytes);
   });
 
+  it("carries a note's links once, however many sections the note has", () => {
+    const wikilinks = fixtures.find(({ name }) => name === "01-thousands-of-wikilinks.json")
+      ?.preparation as { chunks: Array<{ chunk: { links_out: string[] } }> };
+
+    expect(wikilinks.chunks.length).toBeGreaterThan(1);
+    expect(wikilinks.chunks[0]!.chunk.links_out).toHaveLength(5_000);
+    expect(wikilinks.chunks.slice(1).every(({ chunk }) => chunk.links_out.length === 0)).toBe(true);
+  });
+
   it("preserves Canvas node-then-edge order, Markdown headings, and typed authored JSON", () => {
     const canvas = fixtures.find(({ name }) => name === "16-canvas-research-board.json")
       ?.preparation as {

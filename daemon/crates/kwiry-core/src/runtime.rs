@@ -10,22 +10,28 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
+#[cfg(test)]
 use tantivy::IndexWriter;
 use tantivy::index::SegmentId;
+use tantivy::indexer::NoMergePolicy;
 use tantivy::schema::Field;
 use tantivy::{Index, IndexReader, ReloadPolicy, Term};
 
 use crate::api::SearchFilters;
+use crate::chunk::{ingest_file_unless_recorded, ingest_file_with_room_handle};
 use crate::error::{Error, Result};
 use crate::generation::{DataRoot, DataRootLock};
+#[cfg(test)]
+use crate::index::WRITER_MEMORY_BYTES;
 use crate::index::{
-    Fields, build_schema, chunk_document, open_index_dir, partition_sources,
+    Fields, build_schema, chunk_document, index_writer, open_index_dir, partition_sources,
     register_lexical_analyzer, source_matches,
 };
 use crate::manifest::{EvictionReport, Manifest, ManifestFile, registration_fingerprint};
 use crate::model::{
-    Config, FileIngestOutcome, FileOutcomeKind, HostProfile, IndexFreshnessBasis, IngestWarning,
-    LexicalSearchRequest, PreparedChunk, ResourceKey, RetrievalMetadata, SearchHit, SnapshotId,
+    Config, DiscoveredFile, FileIngestOutcome, FileOutcomeKind, HostProfile, IndexFreshnessBasis,
+    IngestWarning, LexicalSearchRequest, PreparedChunk, ResourceKey, RetrievalMetadata, SearchHit,
+    SnapshotId,
 };
 use crate::partition::{GenerationLayout, PartitionEvidence, partition_index_dir};
 use crate::ranking::LexicalMatchQuality;
@@ -55,8 +61,6 @@ use crate::walk::{EnumerationResult, discover_vault};
 const HYBRID_CANDIDATES: usize = 100;
 /// The contract's permitted fusion formula, standard constant.
 const RRF_K: f64 = 60.0;
-
-const WRITER_MEMORY_BYTES: usize = 50_000_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationSearchResult {
@@ -812,18 +816,25 @@ fn search_opened_with_quality(
 }
 
 impl PartitionedSearchIndex {
+    #[cfg(test)]
     fn open(active: &crate::generation::GenerationPaths) -> Result<Self> {
-        Self::from_layout(active, GenerationLayout::load_generation(active)?)
+        let (manifest, _) = Manifest::load(&active.manifest_path)?.adopt();
+        Self::from_layout(
+            active,
+            GenerationLayout::load_generation(active)?,
+            &manifest,
+        )
     }
 
+    /// `manifest` is the one this generation was published with.
     fn from_layout(
         active: &crate::generation::GenerationPaths,
         layout: GenerationLayout,
+        manifest: &Manifest,
     ) -> Result<Self> {
-        let (manifest, _) = Manifest::load(&active.manifest_path)?.adopt();
         let mut partitions = BTreeMap::new();
         for partition in layout.partitions {
-            let revision = resource_revision(&manifest, &partition.resource)?;
+            let revision = resource_revision(manifest, &partition.resource)?;
             let index_dir = partition_index_dir(&active.partitions_dir, &partition.resource);
             if !index_dir.join("meta.json").is_file() {
                 return Err(Error::State(format!(
@@ -1128,6 +1139,9 @@ impl SearchIndex {
 
 struct VaultObservations {
     outcomes: Vec<FileIngestOutcome>,
+    /// Sources this pass read and hashed whose bytes are exactly the ones their
+    /// recorded row was prepared from, so they were not prepared again.
+    verified_keys: Vec<String>,
     whole_walk_failed: bool,
     reused_keys: BTreeSet<String>,
     enumeration: EnumerationResult,
@@ -1147,7 +1161,12 @@ struct VaultObservationContext<'a> {
     /// for matching sources; never restricts enumeration or deletion.
     read_scope: Option<&'a BTreeSet<String>>,
     room_roots: Option<&'a crate::room_walk::RoomRoots>,
+    /// Rows this process prepared itself. A row it only inherited from disk is
+    /// never trusted to describe its bytes, so it is prepared again once.
+    prepared: Option<&'a PreparedRows>,
 }
+
+type PreparedRows = BTreeMap<String, ManifestFile>;
 
 impl VaultObservationContext<'_> {
     /// Manifest history can outlive a withheld partition. Only compare against
@@ -1164,7 +1183,7 @@ fn observe_vault(
     previous: &Manifest,
     context: &VaultObservationContext<'_>,
     audit: &mut AuditBudget,
-    needs_full_read: impl FnOnce(usize, &[FileIngestOutcome]) -> bool,
+    needs_full_read: impl FnOnce(usize, &[FileIngestOutcome], &[String]) -> bool,
 ) -> VaultObservations {
     let (mut enumeration, secure_read) = match context.room_roots {
         Some(roots) => roots.walk(vault),
@@ -1189,24 +1208,23 @@ fn observe_vault(
         // A source whose chunks are missing from the semantic store (boot
         // backfill, semantic newly enabled) needs its bytes even when the
         // lexical metadata is reusable.
-        let semantic_backfill = context.policy.basis != IndexFreshnessBasis::StrictHash
-            && match (context.semantic, previous_file) {
-                (Some(runtime), Some(previous_file)) if previous_file.chunk_count > 0 => {
-                    // Compared against the same value the store records, which
-                    // binds the format identity as well as the bytes — so a
-                    // format whose extractor moved is backfilled rather than
-                    // left with vectors of text that is no longer produced.
-                    runtime.source_hash(&key).ok().flatten().as_deref()
-                        != Some(
-                            embedding_source_identity(
-                                &previous_file.content_hash,
-                                previous_file.format,
-                            )
-                            .as_str(),
+        let semantic_backfill = match (context.semantic, previous_file) {
+            (Some(runtime), Some(previous_file)) if previous_file.chunk_count > 0 => {
+                // Compared against the same value the store records, which
+                // binds the format identity as well as the bytes — so a
+                // format whose extractor moved is backfilled rather than
+                // left with vectors of text that is no longer produced.
+                runtime.source_hash(&key).ok().flatten().as_deref()
+                    != Some(
+                        embedding_source_identity(
+                            &previous_file.content_hash,
+                            previous_file.format,
                         )
-                }
-                _ => false,
-            };
+                        .as_str(),
+                    )
+            }
+            _ => false,
+        };
         let forced_read = context
             .read_scope
             .is_some_and(|paths| paths.contains(&file.relative_path));
@@ -1225,11 +1243,18 @@ fn observe_vault(
         if decision == ObservationDecision::ReuseMetadata {
             audit_candidates.push((key.clone(), file.byte_length));
         }
-        decisions.push((file, key, decision));
+        let recorded = previous_file.filter(|row| {
+            context.prepared.and_then(|rows| rows.get(&key)) == Some(row)
+                && !semantic_backfill
+                && previous_scope.as_ref() == Some(context.scope)
+                && row.reproducible_from(file, context.registration_fingerprint)
+        });
+        decisions.push((file, key, decision, recorded));
     }
 
     let audited = audit.select(&audit_candidates);
     let mut outcomes = Vec::new();
+    let mut verified_keys = Vec::new();
     let mut deferred = Vec::new();
     let mut source_files_read = 0;
     let mut source_bytes_read = 0;
@@ -1238,39 +1263,54 @@ fn observe_vault(
             .as_ref()
             .is_some_and(crate::room_walk::RoomRead::nesting_detected)
     };
-    let mut read = |file| {
-        let outcome = crate::chunk::ingest_file_with_room_handle(vault, file, secure_read.as_ref());
+    let mut read = |file: &DiscoveredFile,
+                    key,
+                    recorded: Option<&ManifestFile>,
+                    outcomes: &mut Vec<_>,
+                    verified_keys: &mut Vec<_>| {
         source_files_read += 1;
+        let secure = secure_read.as_ref();
+        let outcome = match recorded {
+            Some(row) => match ingest_file_unless_recorded(vault, file, secure, row) {
+                Some(outcome) => outcome,
+                None => {
+                    source_bytes_read += file.byte_length;
+                    verified_keys.push(key);
+                    return;
+                }
+            },
+            None => ingest_file_with_room_handle(vault, file, secure),
+        };
         if outcome.content_hash.is_some() {
             source_bytes_read += outcome.byte_length;
         }
-        outcome
+        outcomes.push(outcome);
     };
-    for (file, key, decision) in decisions {
+    for (file, key, decision, recorded) in decisions {
         let read_reason = match decision {
             ObservationDecision::ReadHash(reason) => Some(reason),
             ObservationDecision::ReuseMetadata if audited.contains(&key) => Some(ReadReason::Audit),
             ObservationDecision::ReuseMetadata => None,
         };
         if read_reason.is_some() {
-            outcomes.push(read(file));
+            read(file, key, recorded, &mut outcomes, &mut verified_keys);
             if nesting() {
                 break;
             }
         } else {
-            deferred.push((file, key));
+            deferred.push((file, key, recorded));
         }
     }
     // Finish this same pinned walk if the normal observation found a row change.
     // Already-read sources (including watcher hints and audits) are not read twice.
-    let full = needs_full_read(enumeration.files.len(), &outcomes);
+    let full = needs_full_read(enumeration.files.len(), &outcomes, &verified_keys);
     let mut reused_keys = BTreeSet::new();
-    for (file, key) in deferred {
+    for (file, key, recorded) in deferred {
         if full {
             if nesting() {
                 break;
             }
-            outcomes.push(read(file));
+            read(file, key, recorded, &mut outcomes, &mut verified_keys);
         } else {
             reused_keys.insert(key);
         }
@@ -1279,10 +1319,12 @@ fn observe_vault(
     if nesting_detected {
         enumeration = crate::room_walk::nesting_failure(vault);
         outcomes.clear();
+        verified_keys.clear();
         reused_keys.clear();
     }
     VaultObservations {
         outcomes,
+        verified_keys,
         whole_walk_failed: nesting_detected
             || (context.room_roots.is_some() && secure_read.is_none()),
         reused_keys,
@@ -1292,6 +1334,17 @@ fn observe_vault(
         audited_sources: audited.len(),
         audit_pending: !full && audit_candidates.len() > audited.len(),
     }
+}
+
+/// The warning a fresh preparation of an unchanged source would repeat.
+fn recorded_warning(
+    vault: &crate::model::VaultRegistration,
+    row: &ManifestFile,
+) -> Option<IngestWarning> {
+    row.warning.clone().map(|message| IngestWarning {
+        path: vault.path.join(&row.path),
+        message,
+    })
 }
 
 fn system_time_nanos() -> u128 {
@@ -1333,6 +1386,7 @@ struct DesktopIndexManager {
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
 }
 
@@ -1408,6 +1462,7 @@ impl DesktopIndexManager {
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
         })
     }
@@ -1422,6 +1477,7 @@ impl DesktopIndexManager {
 
     pub fn reconcile(&mut self, config: Config, scope: &ReconcileScope) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
+        let mut newly_prepared = Vec::new();
         // Semantic state reconciles by its own stored hashes, so every
         // discovered source is offered; unchanged ones short-circuit.
         let mut semantic_sources =
@@ -1505,9 +1561,10 @@ impl DesktopIndexManager {
                     semantic: semantic_runtime.as_deref(),
                     read_scope: vault_read_scope.as_ref(),
                     room_roots: None,
+                    prepared: Some(&self.prepared),
                 },
                 &mut audit,
-                |_, _| false,
+                |_, _, _| false,
             );
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
             warnings.extend(observed.enumeration.warnings);
@@ -1516,6 +1573,12 @@ impl DesktopIndexManager {
             audited_sources += observed.audited_sources;
             audit_pending |= observed.audit_pending;
             let mut seen_keys = observed.reused_keys;
+            // The candidate manifest already carries these rows, and semantic
+            // state was checked against them before the read was cut short.
+            for key in observed.verified_keys {
+                warnings.extend(recorded_warning(vault, &self.manifest.files[&key]));
+                seen_keys.insert(key);
+            }
             for outcome in observed.outcomes {
                 let key = crate::source::room_source_key(
                     &outcome.vault_id,
@@ -1537,6 +1600,7 @@ impl DesktopIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
+                newly_prepared.push((key.clone(), next_file.clone()));
                 if !outcome.chunks.is_empty() {
                     semantic_sources.insert(
                         key.clone(),
@@ -1661,6 +1725,11 @@ impl DesktopIndexManager {
         if publish_generation {
             self.manifest = plan.next_manifest;
         }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
+        }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
         }
@@ -1698,6 +1767,7 @@ struct OpenClastIndexManager {
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
     room_retries: BTreeSet<(ResourceKey, String)>,
     pending_storage_warnings: Vec<IngestWarning>,
@@ -1807,7 +1877,9 @@ impl OpenClastIndexManager {
             }
         }
         let audit_cursor = manifest.state_revision as usize;
-        let search = Arc::new(PartitionedSearchIndex::from_layout(&active, layout)?);
+        let search = Arc::new(PartitionedSearchIndex::from_layout(
+            &active, layout, &manifest,
+        )?);
         runtime.set_freshness_basis(config.indexing.basis);
         runtime.install_reopened_openclast(search)?;
         Ok(Self {
@@ -1818,6 +1890,7 @@ impl OpenClastIndexManager {
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
             room_retries: BTreeSet::new(),
             pending_storage_warnings,
@@ -1855,6 +1928,7 @@ impl OpenClastIndexManager {
         walks: &mut BTreeMap<ResourceKey, RoomWalkOutcome>,
     ) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
+        let mut newly_prepared = Vec::new();
         let mut next_room_retries = BTreeSet::new();
         let installed = self
             .runtime
@@ -2019,35 +2093,73 @@ impl OpenClastIndexManager {
                 semantic: None,
                 read_scope: vault_read_scope.as_ref(),
                 room_roots: Some(&room_roots),
+                prepared: Some(&self.prepared),
             };
             let mut certify = vault.snapshot_id.is_some() && (label_changed || fresh);
             if certify {
                 context.policy.basis = IndexFreshnessBasis::StrictHash;
             }
-            let observed = observe_vault(
-                vault,
-                &self.manifest,
-                &context,
-                &mut audit,
-                |files, outcomes| {
-                    if !certify && vault.snapshot_id.is_some() {
-                        certify = outcomes.iter().any(|o| !o.clean_snapshot_input())
-                            || files != previous_keys.len()
-                            || outcomes.iter().any(|o| {
-                                ManifestFile::from_outcome(o, fingerprint, Some(&resource))
-                                    .is_none_or(|(k, f)| self.manifest.files.get(&k) != Some(&f))
-                            });
-                    }
-                    certify
-                },
-            );
-            let opened_root = !observed.whole_walk_failed;
-            let clean_inputs = observed.reused_keys.is_empty()
-                && observed
-                    .outcomes
-                    .iter()
-                    .all(FileIngestOutcome::clean_snapshot_input);
-            let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
+            let (observed, opened_root, clean_inputs, discovery_incomplete, physical) = loop {
+                let observed = observe_vault(
+                    vault,
+                    &self.manifest,
+                    &context,
+                    &mut audit,
+                    |files, outcomes, verified| {
+                        if !certify && vault.snapshot_id.is_some() {
+                            certify = outcomes.iter().any(|o| !o.clean_snapshot_input())
+                                || files != previous_keys.len()
+                                || outcomes.iter().any(|o| {
+                                    ManifestFile::from_outcome(o, fingerprint, Some(&resource))
+                                        .is_none_or(|(k, f)| {
+                                            self.manifest.files.get(&k) != Some(&f)
+                                        })
+                                })
+                                || verified
+                                    .iter()
+                                    .any(|key| !self.manifest.files[key].clean_snapshot_input());
+                        }
+                        certify
+                    },
+                );
+                let opened_root = !observed.whole_walk_failed;
+                let clean_inputs = observed.reused_keys.is_empty()
+                    && observed
+                        .outcomes
+                        .iter()
+                        .all(FileIngestOutcome::clean_snapshot_input)
+                    && observed
+                        .verified_keys
+                        .iter()
+                        .all(|key| self.manifest.files[key].clean_snapshot_input());
+                let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
+                let mut physical =
+                    (certify && clean_inputs && !discovery_incomplete && opened_root && !fresh)
+                        .then(|| partition_sources(&index_dir));
+                // A verified source was not prepared, so it can only stand if the
+                // partition really holds its recorded chunks. Otherwise repeat the
+                // walk and prepare everything the repair needs.
+                let intact = match &mut physical {
+                    None => true,
+                    Some(Err(_)) => false,
+                    Some(Ok(rows)) => observed
+                        .verified_keys
+                        .iter()
+                        .all(|key| source_matches(rows.remove(key), &self.manifest.files[key])),
+                };
+                if !intact && !observed.verified_keys.is_empty() {
+                    context.prepared = None;
+                    context.policy.basis = IndexFreshnessBasis::StrictHash;
+                    continue;
+                }
+                break (
+                    observed,
+                    opened_root,
+                    clean_inputs,
+                    discovery_incomplete,
+                    physical,
+                );
+            };
             if discovery_incomplete {
                 incomplete.insert(resource.clone());
             }
@@ -2064,23 +2176,27 @@ impl OpenClastIndexManager {
             audit_pending |= observed.audit_pending;
             let mut seen_keys = observed.reused_keys;
 
-            let mut fresh = fresh;
-            let mut physical = None;
-            if certify && clean_inputs && !discovery_incomplete && opened_root && !fresh {
-                match partition_sources(&index_dir) {
-                    Ok(rows) => physical = Some(rows),
-                    Err(error) => {
-                        // An unaddressable chunk cannot be deleted by key. Replace only
-                        // this candidate partition from the complete walk; retry its proof.
-                        warnings.push(IngestWarning {
-                            path: index_dir.clone(),
-                            message: format!("incomplete partition: {error}"),
-                        });
-                        incomplete.insert(resource.clone());
-                        fresh = true;
-                    }
-                }
+            for key in observed.verified_keys {
+                warnings.extend(recorded_warning(vault, &self.manifest.files[&key]));
+                seen_keys.insert(key);
             }
+
+            let mut fresh = fresh;
+            let mut physical = match physical {
+                None => None,
+                Some(Ok(rows)) => Some(rows),
+                Some(Err(error)) => {
+                    // An unaddressable chunk cannot be deleted by key. Replace only
+                    // this candidate partition from the complete walk; retry its proof.
+                    warnings.push(IngestWarning {
+                        path: index_dir.clone(),
+                        message: format!("incomplete partition: {error}"),
+                    });
+                    incomplete.insert(resource.clone());
+                    fresh = true;
+                    None
+                }
+            };
             if fresh && opened_root {
                 fresh_indexes.insert(resource.clone());
             }
@@ -2109,6 +2225,7 @@ impl OpenClastIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
+                newly_prepared.push((key.clone(), next_file.clone()));
                 // A successful delete-by-key plus insertion of these freshly prepared
                 // chunks establishes the post-commit state for every mismatching key.
                 let exact = physical
@@ -2324,10 +2441,19 @@ impl OpenClastIndexManager {
                 return Err(error);
             }
             let active = self.data_root.publish(candidate)?;
-            let search = Arc::new(PartitionedSearchIndex::open(&active)?);
+            let search = Arc::new(PartitionedSearchIndex::from_layout(
+                &active,
+                GenerationLayout::load_generation(&active)?,
+                &plan.next_manifest,
+            )?);
             self.runtime.install_openclast(search);
             self.active = active;
             self.manifest = plan.next_manifest;
+        }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
         }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
@@ -2376,9 +2502,7 @@ fn apply_index_updates(
     let source_key_field = fields
         .source_key
         .ok_or_else(|| Error::Index("index is missing the source_key field".to_owned()))?;
-    let mut writer = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
     if let Some(keys) = deletes {
         for key in keys {
             writer.delete_term(Term::from_field_text(source_key_field, key));
@@ -2492,13 +2616,18 @@ fn expunge_resident_deletions(index: &Index) -> Result<()> {
     if resident.is_empty() {
         return Ok(());
     }
-    let mut writer: IndexWriter = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
-    writer
-        .merge(&resident)
-        .wait()
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
+    // Rewrite each segment on its own. Merging them together would leave one
+    // segment that every later edit has to rewrite, and nothing splits it again.
+    // A finished merge makes the writer look for more work, which could take a
+    // segment still waiting its turn, so this writer may not choose merges.
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for segment in resident {
+        writer
+            .merge(&[segment])
+            .wait()
+            .map_err(|error| Error::Index(error.to_string()))?;
+    }
     writer
         .wait_merging_threads()
         .map_err(|error| Error::Index(error.to_string()))?;
@@ -2666,6 +2795,7 @@ mod tests {
     use crate::index::build_index;
     use crate::model::VaultRegistration;
 
+    mod churn;
     #[cfg(target_os = "linux")]
     mod snapshots;
 
@@ -5535,6 +5665,141 @@ mod tests {
         assert!(runtime.search(&request("plainterm")).unwrap().is_empty());
         assert_eq!(runtime.search(&request("markdownterm")).unwrap().len(), 1);
         second.shutdown().unwrap();
+    }
+
+    /// An upgraded index must hold exactly what deleting and rebuilding it
+    /// would, down to each stored field, including a note over the metadata
+    /// limit whose old rows carried every alias and link.
+    #[test]
+    fn an_upgraded_index_equals_a_rebuild() {
+        let (_temporary, vault_path, data_root, config) = two_format_vault();
+        let aliases = (0..6_000)
+            .map(|index| format!("  - Name {index:04}\n"))
+            .collect::<String>();
+        let body = (0..1_500)
+            .map(|index| format!("# H{index}\n\nword{index} [[Link {index}]]\n"))
+            .collect::<String>();
+        fs::write(
+            vault_path.join("people.md"),
+            format!("---\naliases:\n{aliases}---\n{body}"),
+        )
+        .unwrap();
+        build_index(&config, &data_root).unwrap();
+
+        // Put the rows an earlier build wrote for that note back in the index.
+        let active = DataRoot::new(&data_root).active().unwrap().unwrap();
+        let (index, fields) = open_index_dir(&active.index_dir).unwrap();
+        let mut outcome = crate::chunk::ingest_vault_files(&config.vaults[0])
+            .0
+            .into_iter()
+            .find(|outcome| outcome.path == "people.md")
+            .unwrap();
+        assert_eq!(
+            outcome.coverage,
+            crate::extract::ExtractionCoverage::IndexedPartial
+        );
+        outcome.retrieval.aliases = (0..6_000)
+            .map(|index| format!("Name {index:04}"))
+            .collect::<Vec<_>>()
+            .into();
+        let key = crate::source::source_key("fixture", "people.md");
+        let old = outcome
+            .chunks
+            .into_iter()
+            .map(|mut chunk| {
+                chunk.extraction_coverage =
+                    Some(crate::extract::ExtractionCoverage::IndexedComplete);
+                (chunk, outcome.retrieval.clone())
+            })
+            .collect::<Vec<_>>();
+        apply_index_updates(
+            &index,
+            &fields,
+            Some(&BTreeSet::from([key])),
+            Some(&old),
+            None,
+        )
+        .unwrap();
+        let previous = crate::policy::identity_at_extractor_version(
+            SourceFormat::Markdown,
+            crate::policy::extractor_version_for(SourceFormat::Markdown) - 1,
+        );
+        assert_eq!(
+            stamp_identity(&data_root, SourceFormat::Markdown, &previous),
+            2
+        );
+
+        let fresh_root = data_root.with_file_name("fresh");
+        build_index(&config, &fresh_root).unwrap();
+        let fresh = DataRoot::new(&fresh_root).active().unwrap().unwrap();
+        assert_ne!(
+            index_contents(&active.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
+        // The old rows are gone from the first search, before any pass has run.
+        assert_eq!(
+            manager.open_evictions().by_format,
+            BTreeMap::from([(SourceFormat::Markdown, 2)])
+        );
+        for term in ["in:alias 5999", "word1499", "markdownterm"] {
+            assert!(runtime.search(&request(term)).unwrap().is_empty(), "{term}");
+        }
+        assert_eq!(runtime.search(&request("plainterm")).unwrap().len(), 1);
+
+        let report = manager.reconcile(config).unwrap();
+        assert_eq!(report.source_files_read, 2, "Markdown only");
+        assert!(
+            runtime
+                .search(&request("in:alias 5999"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(runtime.search(&request("word1499")).unwrap().len(), 1);
+
+        let upgraded = DataRoot::new(&data_root).active().unwrap().unwrap();
+        assert_eq!(
+            index_contents(&upgraded.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+        let (rebuilt, _) = Manifest::load(&fresh.manifest_path).unwrap().adopt();
+        assert_eq!(report.manifest.files, rebuilt.files);
+        manager.shutdown().unwrap();
+    }
+
+    /// Stored documents, then each field and term's document count.
+    type IndexContents = (Vec<String>, BTreeMap<(u32, Vec<u8>), u64>);
+
+    fn index_contents(index_dir: &Path) -> IndexContents {
+        let (index, _) = open_index_dir(index_dir).unwrap();
+        let schema = index.schema();
+        let searcher = index.reader().unwrap().searcher();
+        let mut documents = Vec::new();
+        let mut terms = BTreeMap::new();
+        for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
+            for doc in segment.doc_ids_alive() {
+                let document: tantivy::TantivyDocument = searcher
+                    .doc(tantivy::DocAddress::new(ordinal as u32, doc))
+                    .unwrap();
+                documents.push(tantivy::Document::to_json(&document, &schema));
+            }
+            for (field, entry) in schema.fields() {
+                if !entry.is_indexed() {
+                    continue;
+                }
+                let inverted = segment.inverted_index(field).unwrap();
+                let mut stream = inverted.terms().stream().unwrap();
+                while stream.advance() {
+                    *terms
+                        .entry((field.field_id(), stream.key().to_vec()))
+                        .or_default() += u64::from(stream.value().doc_freq);
+                }
+            }
+        }
+        documents.sort();
+        (documents, terms)
     }
 
     /// After eviction only the evicted format's sources are read again; every
