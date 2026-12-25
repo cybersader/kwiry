@@ -97,13 +97,24 @@ export function createDesktopDiagnosticsExportHost(
   };
 }
 
+/// Electron and Node are looked up at the first export and never at plugin load:
+/// a browser host can show a warning for every module a plugin asks for.
 export function createProductionDesktopDiagnosticsExportHost(
   loadRemote: () => DesktopElectronRemote | null = loadElectronRemote,
 ): DesktopDiagnosticsExportHost {
+  let host: DesktopDiagnosticsExportHost | null = null;
+  const loaded = () => host ??= loadProductionHost(loadRemote);
+  return {
+    isAvailable: () => loaded().isAvailable(),
+    save: (request) => loaded().save(request),
+  };
+}
+
+function loadProductionHost(loadRemote: () => DesktopElectronRemote | null): DesktopDiagnosticsExportHost {
   try {
     const remote = loadRemote();
     if (!remote?.dialog || !remote.app) return unavailableHost();
-    // Node is loaded only once Electron is known to be here, never at plugin load.
+    // Node is loaded only once Electron is known to be here.
     const path = require("path") as typeof import("path");
     const { randomBytes } = require("crypto") as typeof import("crypto");
     const defaultDirectories = (["downloads", "documents", "desktop"] as const).flatMap((name) => {

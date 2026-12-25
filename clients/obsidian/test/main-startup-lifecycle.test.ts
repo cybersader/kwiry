@@ -1094,6 +1094,42 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     plugin.onunload();
   });
 
+  it("words a refusal the same way when the host announces lost access just before it", async () => {
+    const host = scriptedHost();
+    const plugin = await startedHost();
+    for (const [answers, message] of [
+      [[], "You do not have access to search here."],
+      [[page({ items: [] })], "You do not have access to search here."],
+      [[page()], "You no longer have access to these results."],
+    ] as const) {
+      const modal = await openHost();
+      for (const answer of answers) {
+        host.search.mockResolvedValueOnce(answer);
+        submit(modal, QUERY);
+        await settled();
+      }
+      // OpenClast's tab rejects the search and queues the invalidation in one step,
+      // so the listener runs before the rejection has reached the dialog.
+      host.search.mockImplementationOnce(() => {
+        const refusal = Promise.reject({ code: "access_denied", family: "access_denied", message: RAW });
+        queueMicrotask(() => host.invalidate("access"));
+        return refusal;
+      });
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.find("p").textContent).toBe(message);
+      expect(modal.contentEl.find("p").focused).toBe(1);
+      expect(modal.contentEl.find("input").value).toBe("");
+      expect(modal.contentEl.all("li")).toHaveLength(0);
+      // Lost access does not detach: the same dialog can search again.
+      submit(modal, QUERY);
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(1);
+      modal.close();
+    }
+    plugin.onunload();
+  });
+
   it("moves between the field, the results and Next page with the arrow keys", async () => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(page({ items: [HIT, hitTwin], next: CURSOR }));
@@ -1570,7 +1606,9 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       expect(modal.contentEl.all("h3")[0]?.text).toBe("");
       expect(modal.contentEl.text).not.toContain(NOTICE);
       expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
-      expect(modal.contentEl.find("p", message)).toBeDefined();
+      // The second dialog has shown no result, so it had no access to lose.
+      expect(modal.contentEl.find("p").textContent).toBe(reason === "access" && modal === two
+        ? "You do not have access to search here." : message);
     }
     // A withdrawn or unknown invalidation releases the service object.
     expect(host.listeners.size).toBe(listenersAfter);
@@ -2367,6 +2405,53 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
       await vi.waitFor(() => expect(harness.cacheEvents).toContain("cache:deleted"), { interval: 5 });
       await vi.waitFor(() => expect(deletionRecords()).toHaveLength(1), { interval: 5 });
       expect((harness.savedData.at(-1) as { backendProfile: string }).backendProfile).toBe("daemon");
+      plugin.onunload();
+    });
+
+    async function startHostSearch(protocol: string | undefined, kind: "present" | "late" = "present") {
+      const host = scriptedHost(kind, { value: "memory_only" });
+      if (protocol !== undefined) Object.assign(window, { location: { protocol } });
+      harness.cacheOnDisk = true;
+      harness.storedData = null;
+      harness.nodeFilesystemAvailable = false;
+      const KwiryPlugin = await loadProductionPlugin();
+      const plugin = new KwiryPlugin();
+      await plugin.onload();
+      harness.layoutReady?.();
+      await settled();
+      return { host, plugin };
+    }
+
+    it.each(["app:", "file:", undefined])("host search in a desktop window (%s) still deletes at start", async (protocol) => {
+      const { plugin } = await startHostSearch(protocol);
+      expect(plugin.settings.backendProfile).toBe("host");
+      await vi.waitFor(() => expect(deletionRecords()).toHaveLength(1), { interval: 5 });
+      expect(harness.cacheOnDisk).toBe(false);
+      plugin.onunload();
+    });
+
+    it.each(["https:", "http:"])("host search in a web page (%s) deletes only once another backend is used", async (protocol) => {
+      const { host, plugin } = await startHostSearch(protocol);
+      expect(plugin.settings.backendProfile).toBe("host");
+      host.changePolicy({ value: "refuse" });
+      await settled();
+      expect({ events: harness.cacheEvents, saved: harness.savedData }).toEqual({ events: [], saved: [] });
+      await plugin.changeBackendProfile("in_plugin");
+      await vi.waitFor(() => expect(deletionRecords()).toEqual([
+        expect.objectContaining({ reason: "policy_refuse" }),
+      ]), { interval: 5 });
+      expect(harness.cacheOnDisk).toBe(false);
+      plugin.onunload();
+    });
+
+    it("a web page that offered the cache before the host arrived deletes at once", async () => {
+      const { host, plugin } = await startHostSearch("https:", "late");
+      await vi.waitFor(() => expect(harness.backendInitializations).toBe(1), { interval: 5 });
+      expect(harness.cachePolicyHashes).toHaveLength(1);
+      host.install();
+      announceProvider();
+      await vi.waitFor(() => expect(harness.cacheEvents).toContain("cache:deleted"), { interval: 5 });
+      expect(plugin.settings.backendProfile).toBe("host");
       plugin.onunload();
     });
 

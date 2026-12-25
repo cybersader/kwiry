@@ -4,15 +4,21 @@
 // Evaluates the production main.js the way the Obsidian mobile app does: in a
 // realm that has web APIs and no Node, Electron, `process` or `Buffer`. All
 // notes are made up. This is not a phone: it proves what the bundle asks for
-// and does, not how a mobile webview renders it.
+// and does, not how a mobile webview renders it. The same realm also plays a
+// browser tab and a desktop window, which both report a desktop app.
 
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createContext, runInContext } from "node:vm";
 
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { buildPlugin } from "../esbuild.config.mjs";
+import { deriveVaultCacheIdentity } from "../src/cache/vault-identity";
 import { HOST_AVAILABLE_EVENT, HOST_SLOT_KEY } from "../src/host-services";
+import { WORKER_PROTOCOL_VERSION } from "../src/worker/protocol";
 
 const NO_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering search.";
 const IDLE = "Type one or more words, then choose Search. Your workspace looks for those words in the text of your notes, but may not search every folder.";
@@ -68,9 +74,9 @@ const LOADERS = {
   throws: (id) => { throw new Error(`Cannot find module '${id}'`); },
 };
 
-function phone({ stored = null, loader = LOADERS["answers nothing"] } = {}) {
+function phone({ stored = null, loader = LOADERS["answers nothing"], desktop = null } = {}) {
   const seen = {
-    modules: [], indexing: [], notices: [], saved: [], commands: new Map(), modals: [], settings: [],
+    modules: [], requests: [], indexing: [], notices: [], saved: [], commands: new Map(), modals: [], settings: [],
     layoutReady: null, tab: null, intervals: 0,
   };
   const forbid = (name) => () => { seen.indexing.push(name); throw new Error(`unexpected ${name}`); };
@@ -87,6 +93,7 @@ function phone({ stored = null, loader = LOADERS["answers nothing"] } = {}) {
     dispatchEvent: events.dispatchEvent.bind(events),
     navigator: { userAgent: "synthetic phone", clipboard: { writeText: async () => undefined } },
     Worker: class { constructor() { forbid("Worker")(); } },
+    ...desktop?.globals,
   });
   const window = runInContext("globalThis.window = globalThis", context);
 
@@ -102,6 +109,7 @@ function phone({ stored = null, loader = LOADERS["answers nothing"] } = {}) {
         cachedRead: forbid("cachedRead"),
         readBinary: forbid("readBinary"),
         on: forbid("vault events"),
+        ...desktop?.vault,
       },
       workspace: { onLayoutReady(callback) { seen.layoutReady = callback; } },
     };
@@ -154,9 +162,10 @@ function phone({ stored = null, loader = LOADERS["answers nothing"] } = {}) {
     Platform: {
       isDesktop: false, isDesktopApp: false, isMobile: true, isMobileApp: true,
       isPhone: true, isAndroidApp: true, isIosApp: false,
+      ...desktop?.platform,
     },
     apiVersion: "1.12.7",
-    requestUrl: async () => forbid("requestUrl")(),
+    requestUrl: async (request) => { seen.requests.push(request); forbid("requestUrl")(); },
     setIcon() {},
   };
 
@@ -337,4 +346,161 @@ describe("production bundle in the Obsidian mobile app", () => {
       expect(seen).toMatchObject({ modules: [], indexing: [], notices: [], saved: [] });
     },
   );
+});
+
+describe("production bundle in a page that reports a desktop app", () => {
+  const CACHE_MODULES = ["crypto", "fs", "fs/promises", "os", "path"];
+  let scratch;
+  let storedCache;
+
+  beforeEach(() => {
+    scratch = realpathSync(mkdtempSync(join(tmpdir(), "kwiry-desktop-page-")));
+    const vault = join(scratch, "vault");
+    mkdirSync(vault);
+    storedCache = join(scratch, "cache/kwiry/obsidian-cache/vaults",
+      deriveVaultCacheIdentity({ platform: "linux", canonicalVaultPath: vault }));
+    mkdirSync(storedCache, { recursive: true });
+    writeFileSync(join(storedCache, "current.json"), "{}");
+  });
+
+  afterEach(() => { rmSync(scratch, { recursive: true, force: true }); });
+
+  const nodeRequire = createRequire(import.meta.url);
+  const remote = () => ({
+    app: { getPath: () => scratch },
+    dialog: { showSaveDialog: async () => ({ canceled: false, filePath: join(scratch, "report.txt") }) },
+  });
+  const realModules = (id) => id === "@electron/remote" ? remote() : nodeRequire(id);
+  /// Obsidian 1.12.7 with its phone layout switched on: a warning, and then null.
+  const phoneLayoutModules = () => null;
+
+  /// Answers only the start and the end of a Worker's life, so the backend gets as far as its stored index.
+  class StartingWorker extends EventTarget {
+    postMessage({ id, operation }) {
+      const result = { dispose: { closed: true }, initialize: { rustAbiVersion: 3, sourceSchemaVersion: 11,
+        querySchemaVersion: 12, matchPlanSchemaVersion: 11, rankSchemaVersion: 2, sqliteVersion: "3.53.0",
+        fts5Enabled: 1 } }[operation];
+      if (result) queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", {
+        data: { version: WORKER_PROTOCOL_VERSION, id, operation, ok: true, result } })));
+    }
+    terminate() {}
+  }
+
+  function page({ protocol, loader = realModules, stored = null, phoneLayout = false, vault = {}, globals = {} }) {
+    return phone({ stored, loader, desktop: {
+      globals: {
+        location: { protocol }, Buffer, Uint8Array, matchMedia: () => ({ matches: phoneLayout }),
+        process: { platform: "linux", pid: process.pid, env: { XDG_CACHE_HOME: join(scratch, "cache") },
+          versions: { electron: "30.0.0", node: "18.0.0" } },
+        ...globals,
+      },
+      platform: { isDesktop: !phoneLayout, isDesktopApp: true, isMobile: phoneLayout, isMobileApp: false,
+        isPhone: phoneLayout, isAndroidApp: false },
+      vault: { adapter: { getBasePath: () => join(scratch, "vault") }, ...vault },
+    } });
+  }
+
+  const requested = ({ seen }) => [...new Set(seen.modules)].sort();
+
+  async function until(check) {
+    const deadline = Date.now() + 5_000;
+    while (!check() && Date.now() < deadline) await settled();
+    expect(check()).toBe(true);
+  }
+
+  const tabs = [true, false].flatMap((phoneLayout) => [undefined, "memory_only", "refuse"].flatMap((policy) =>
+    [null, { backendProfile: "host" }, { backendProfile: "host", resultLimit: 42 }]
+      .map((stored) => ({ phoneLayout, policy, stored }))));
+
+  it.each(tabs)("a browser tab with host search requests no module: %j", async ({ phoneLayout, policy, stored }) => {
+    const device = page({ protocol: "https:", phoneLayout, stored,
+      loader: phoneLayout ? phoneLayoutModules : realModules });
+    const { plugin, seen, window } = device;
+    const host = removableHost(window, policy);
+    host.install();
+    await start(device);
+    await search(await openDialog(device), "marmot");
+    expect(host.calls.pages).toEqual(["marmot"]);
+    await host.withdraw();
+    plugin.onunload();
+    await settled();
+    expect(seen).toMatchObject({ modules: [], indexing: [], notices: [], saved: [] });
+  });
+
+  it("a desktop window with host search requests only what deletes its stored index", async () => {
+    const device = page({ protocol: "app:" });
+    removableHost(device.window, "memory_only").install();
+    await start(device);
+    await until(() => device.seen.saved.length === 1);
+    expect(existsSync(storedCache)).toBe(false);
+    expect(device.seen.saved[0].derivedDataDeleted.reason).toBe("policy_memory_only");
+    expect(requested(device)).toEqual(CACHE_MODULES);
+    device.plugin.onunload();
+  });
+
+  it("a browser tab that leaves host search loads the modules and deletes a stored index", async () => {
+    const device = page({ protocol: "https:" });
+    removableHost(device.window, "memory_only").install();
+    await start(device);
+    expect(device.seen.modules).toEqual([]);
+    await device.plugin.changeBackendProfile("in_plugin");
+    await until(() => !existsSync(storedCache));
+    expect(requested(device)).toEqual(CACHE_MODULES);
+    device.plugin.onunload();
+  });
+
+  it.each(["app:", "https:"])("without a host, %s picks the daemon and a host that arrives late replaces it", async (protocol) => {
+    const device = page({ protocol });
+    await start(device);
+    expect(device.plugin.settings.backendProfile).toBe("daemon");
+    expect(device.seen.modules).toEqual(expect.arrayContaining(["fs", "path"]));
+    const host = removableHost(device.window);
+    host.install();
+    await settled();
+    expect(device.plugin.settings.backendProfile).toBe("host");
+    await search(await openDialog(device), "marmot");
+    expect(host.calls.pages).toEqual(["marmot"]);
+    device.plugin.onunload();
+  });
+
+  it("without a host or Node, the choice stays in-plugin and settings mark the daemon unavailable", async () => {
+    const device = page({ protocol: "https:", loader: phoneLayoutModules, phoneLayout: true });
+    await start(device);
+    expect(device.plugin.settings.backendProfile).toBe("in_plugin");
+    expect(device.plugin.daemonBackendAvailable).toBe(false);
+    device.plugin.onunload();
+  });
+
+  it("the daemon backend still reads its token file", async () => {
+    const token = "synthetic-".padEnd(43, "x");
+    writeFileSync(join(scratch, "token"), token);
+    const device = page({ protocol: "app:", stored: { backendProfile: "daemon", tokenFilePath: join(scratch, "token") } });
+    await start(device);
+    expect(JSON.stringify(device.seen.requests)).toContain(token);
+    expect(device.plugin.daemonBackendAvailable).toBe(true);
+    device.plugin.onunload();
+  });
+
+  it("the in-plugin backend still opens its stored index", async () => {
+    const device = page({ protocol: "app:", stored: { backendProfile: "in_plugin" },
+      globals: { Blob, Worker: StartingWorker },
+      vault: { on: () => ({}), offref: () => undefined, getFiles: () => [], getMarkdownFiles: () => [] } });
+    await start(device);
+    await until(() => CACHE_MODULES.every((id) => device.seen.modules.includes(id)));
+    expect(existsSync(storedCache)).toBe(true);
+    device.plugin.onunload();
+    await settled();
+  });
+
+  it("an export from host search loads Electron and writes the report", async () => {
+    const device = page({ protocol: "https:" });
+    removableHost(device.window).install();
+    await start(device);
+    expect(device.seen.modules).toEqual([]);
+    await device.plugin.exportDiagnosticsFile();
+    expect(device.seen.notices).toEqual(["Kwiry: full diagnostics report exported."]);
+    expect(readFileSync(join(scratch, "report.txt"), "utf8").length).toBeGreaterThan(0);
+    expect(requested(device)).toEqual(["@electron/remote", "crypto", "fs/promises", "path"]);
+    device.plugin.onunload();
+  });
 });
