@@ -251,3 +251,64 @@ fn unchanged_sources_are_read_and_reported_but_prepared_once_per_process() {
     assert_eq!(second.generation, first.generation);
     manager.shutdown().unwrap();
 }
+
+/// One pass that changes notes in several segments must not join those segments.
+/// The joined segment would never be split again, so every later edit to any of
+/// its notes would rewrite most of the collection.
+#[test]
+fn a_change_across_large_segments_does_not_join_them() {
+    let temporary = tempdir().unwrap();
+    let vault = temporary.path().join("vault");
+    let data = temporary.path().join("data");
+    fs::create_dir(&vault).unwrap();
+    let config = Config {
+        vaults: vec![VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: vault.clone(),
+            room: None,
+        }],
+        ..Config::default()
+    };
+    // Each note holds 100 passages, so each half holds 6,000.
+    let write = |id: usize, word: &str| {
+        let text: String = (0..100)
+            .map(|section| format!("# Section {section}\n{word} note{id}\n"))
+            .collect();
+        fs::write(vault.join(format!("n{id}.md")), text).unwrap();
+    };
+    (0..60).for_each(|id| write(id, "first"));
+    build_index(&config, &data).unwrap();
+    let runtime = SearchRuntime::new();
+    let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+    (60..120).for_each(|id| write(id, "first"));
+    manager.reconcile(config.clone()).unwrap();
+
+    let segments = || -> BTreeMap<String, u32> {
+        let active = DataRoot::new(&data).active().unwrap().unwrap();
+        let (index, _) = open_index_dir(&active.index_dir).unwrap();
+        let metas = index.searchable_segment_metas().unwrap();
+        metas
+            .iter()
+            .map(|meta| (meta.id().uuid_string(), meta.max_doc()))
+            .collect()
+    };
+    let before = segments();
+    (0..120).step_by(10).for_each(|id| write(id, "second"));
+    let report = manager.reconcile(config).unwrap();
+    assert_eq!(report.changed_sources, 12);
+    let after = segments();
+
+    let rewritten = before.keys().filter(|id| !after.contains_key(*id)).count();
+    assert!(rewritten >= 2, "the change must reach several segments");
+    assert!(
+        after.values().max() <= before.values().max(),
+        "segments were joined: {before:?} became {after:?}"
+    );
+    assert_eq!(after.values().sum::<u32>(), 12_000);
+    assert_eq!(
+        runtime.search(&request("note10 second")).unwrap()[0].path,
+        "n10.md"
+    );
+    manager.shutdown().unwrap();
+}

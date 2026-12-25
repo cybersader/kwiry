@@ -13,6 +13,7 @@ use arc_swap::ArcSwapOption;
 #[cfg(test)]
 use tantivy::IndexWriter;
 use tantivy::index::SegmentId;
+use tantivy::indexer::NoMergePolicy;
 use tantivy::schema::Field;
 use tantivy::{Index, IndexReader, ReloadPolicy, Term};
 
@@ -2616,10 +2617,17 @@ fn expunge_resident_deletions(index: &Index) -> Result<()> {
         return Ok(());
     }
     let mut writer = index_writer(index)?;
-    writer
-        .merge(&resident)
-        .wait()
-        .map_err(|error| Error::Index(error.to_string()))?;
+    // Rewrite each segment on its own. Merging them together would leave one
+    // segment that every later edit has to rewrite, and nothing splits it again.
+    // A finished merge makes the writer look for more work, which could take a
+    // segment still waiting its turn, so this writer may not choose merges.
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for segment in resident {
+        writer
+            .merge(&[segment])
+            .wait()
+            .map_err(|error| Error::Index(error.to_string()))?;
+    }
     writer
         .wait_merging_threads()
         .map_err(|error| Error::Index(error.to_string()))?;

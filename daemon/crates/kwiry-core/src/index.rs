@@ -34,9 +34,13 @@ pub(crate) const WRITER_MEMORY_BYTES: usize = 50_000_000;
 ///
 /// Publishing an edit rewrites the segment that held the old chunks, so segment
 /// size, not collection size, must bound that work. Merges take about eight
-/// segments at a time, so merged segments stay near the size one build thread
-/// writes.
-const MAX_MERGED_SEGMENT_DOCS: usize = 1_000;
+/// segments at a time, so a merged segment stays near 40,000 chunks at most.
+///
+/// The limit has to exceed what one build thread writes before it flushes, or
+/// fresh segments never merge and every search visits all of them. Public
+/// Markdown flushes at up to about 5,000 chunks: a limit of 2,000 left 164
+/// segments where this one leaves 24. See `docs/design/large-collection-edits.md`.
+const MAX_MERGED_SEGMENT_DOCS: usize = 5_000;
 /// Segments up to this size count as one level, so single edits merge cheaply.
 const MIN_LAYER_DOCS: u32 = 200;
 const MAX_RAW_PROPERTY_TOKEN_BYTES: usize = 39;
