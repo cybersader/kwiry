@@ -118,7 +118,7 @@ kwiry search "query" --json
 
 Each generation contains a Tantivy index and a derived per-file manifest. `current.json` atomically selects the active generation. Index format 5 uses manifest version 2 and generation-layout version 2. Older disposable roots require an explicit `kwiry index` rebuild.
 
-`kwiry index` and live reconciliation build or copy aside, validate the complete candidate, flush its files and directories, rename it into place, then atomically replace and flush `current.json`. Startup removes abandoned staging directories and recovers the newest valid retained predecessor when the pointer is missing, corrupt, or incomplete. The active generation plus two validated predecessors are retained; cleanup that is temporarily blocked by a live reader is retried by later publication.
+`kwiry index` and live reconciliation build or copy aside, validate the complete candidate, flush its files and directories, rename it into place, then atomically replace and flush `current.json`. Live reconciliation shares unchanged segment files with the previous generation through hard links where the file system allows it, and copies them otherwise, so the directory sizes of retained generations can add up to more than they use on disk (see [the design note](design/large-collection-edits.md)). Startup removes abandoned staging directories and recovers the newest valid retained predecessor when the pointer is missing, corrupt, or incomplete. The active generation plus two validated predecessors are retained; cleanup that is temporarily blocked by a live reader is retried by later publication.
 
 The data root must be machine-local or local-block storage with reliable exclusive locking, atomic rename, and durable flush behavior. Known SMB/CIFS/NFS and other network-drive types are rejected for derived state; registered source roots may still be network-mounted.
 
@@ -145,7 +145,7 @@ audit_bytes_per_pass = 67108864  # bounded rolling-audit read budget
 racy_window_millis = 2000        # recently modified sources are always read
 ```
 
-- `strict_hash` (default) reads and hashes every discovered source on every pass. This is the unchanged Vertical 2 behavior.
+- `strict_hash` (default) reads and hashes every discovered source on every pass. A source whose bytes match the record this process already prepared from them is not parsed and chunked again.
 - `metadata_audit` reuses a source without reading its bytes only when its size, mtime, registration fingerprint, and resource classification all match the previous complete generation, and the mtime is older than the racy window. Every new, size-changed, mtime-changed, reclassified, or recently modified source is still read and hashed immediately, as is any source whose semantic vectors are missing. A bounded deterministic rolling audit additionally re-reads metadata-equal sources each pass (up to `audit_sources_per_pass` sources and `audit_bytes_per_pass` bytes, rotating a cursor across passes), so a content change that preserves size and mtime is still caught without a watcher hint.
 - `producer_manifest` is contract-approved but not yet available; configuring it is rejected.
 

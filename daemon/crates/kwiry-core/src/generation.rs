@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -44,6 +45,11 @@ fn inject_storage_probe_test_fault() -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct DataRoot {
     root: PathBuf,
+    /// Published generations whose manifest this process has already parsed and
+    /// checked, with that file's length and modification time. A generation is
+    /// immutable once published, so publishing the next one need not parse every
+    /// retained manifest again. Never persisted: each start checks from scratch.
+    checked: Arc<Mutex<BTreeMap<String, (u64, SystemTime)>>>,
 }
 
 /// An active generation [`DataRoot::prepare`] refused and dropped, so the
@@ -59,7 +65,10 @@ pub struct DiscardedGeneration {
 
 impl DataRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            checked: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -227,13 +236,34 @@ impl DataRoot {
     }
 
     pub fn create_candidate_from(&self, source: &GenerationPaths) -> Result<CandidateGeneration> {
-        source.validate()?;
+        self.validate_once(source)?;
         let candidate = self.create_candidate()?;
         if let Err(error) = copy_tree_contents(&source.root, &candidate.staging_dir, true) {
             let _ = fs::remove_dir_all(&candidate.staging_dir);
             return Err(error);
         }
         Ok(candidate)
+    }
+
+    /// [`GenerationPaths::validate`], except that a manifest this process has
+    /// already checked is not parsed again while the file is unchanged. The
+    /// index directories are opened every time.
+    fn validate_once(&self, paths: &GenerationPaths) -> Result<()> {
+        let stamp = fs::metadata(&paths.manifest_path)
+            .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)))
+            .map_err(|error| io_error(&paths.manifest_path, error))?;
+        let known = self
+            .checked
+            .lock()
+            .is_ok_and(|checked| checked.get(&paths.id) == Some(&stamp));
+        if known {
+            return paths.validate_indexes().map(drop);
+        }
+        paths.validate()?;
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.insert(paths.id.clone(), stamp);
+        }
+        Ok(())
     }
 
     pub fn publish(&self, candidate: CandidateGeneration) -> Result<GenerationPaths> {
@@ -308,7 +338,7 @@ impl DataRoot {
     ) -> Result<GenerationPaths> {
         let candidate_paths =
             GenerationPaths::new(candidate.id.clone(), candidate.staging_dir.clone());
-        candidate_paths.validate()?;
+        self.validate_once(&candidate_paths)?;
         sync_tree(&candidate.staging_dir)?;
         inject_publish_fault(fault, PublishFault::CandidateSynced)?;
 
@@ -407,9 +437,12 @@ impl DataRoot {
                 continue;
             }
             let paths = GenerationPaths::new(id, entry.path());
-            if paths.validate().is_ok() {
+            if self.validate_once(&paths).is_ok() {
                 valid.push(paths);
             }
+        }
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.retain(|id, _| valid.iter().any(|paths| paths.id == *id));
         }
         valid.sort_by(|left, right| generation_order(&right.id).cmp(&generation_order(&left.id)));
         Ok(valid)
@@ -592,28 +625,57 @@ impl GenerationPaths {
     }
 
     fn validated_layout(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
+        let manifest = Manifest::load(&self.manifest_path)?;
+        let layout = self.validate_indexes()?;
+        for file in manifest.recorded_files().values() {
+            match (&file.resource, &layout) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    return Err(Error::State(format!(
+                        "desktop generation contains resource-scoped manifest entries: {}",
+                        self.root.display()
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry is missing its resource: {}",
+                        file.path
+                    )));
+                }
+                // An entry whose resource is absent from the layout is retained
+                // source state whose content is deliberately withheld until the
+                // registration can be verified and reindexed.
+                (Some(resource), Some(_)) if resource.vault_id != file.vault_id => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry does not match its vault: {}",
+                        file.path
+                    )));
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+        Ok(layout)
+    }
+
+    fn require_present(&self) -> Result<()> {
         if !is_generation_id(&self.id) || !self.root.is_dir() {
             return Err(Error::State(format!(
                 "generation is missing or invalid: {}",
                 self.root.display()
             )));
         }
-        let manifest = Manifest::load(&self.manifest_path)?;
+        Ok(())
+    }
+
+    /// Everything about a generation except its manifest rows.
+    fn validate_indexes(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
         let has_desktop_index = self.index_dir.join("meta.json").is_file();
         let has_partition_layout = self.layout_path.is_file();
         match (has_desktop_index, has_partition_layout) {
             (true, false) => {
                 validate_index_dir(&self.index_dir)?;
-                if manifest
-                    .recorded_files()
-                    .values()
-                    .any(|file| file.resource.is_some())
-                {
-                    return Err(Error::State(format!(
-                        "desktop generation contains resource-scoped manifest entries: {}",
-                        self.root.display()
-                    )));
-                }
                 Ok(None)
             }
             (false, true) => {
@@ -631,23 +693,6 @@ impl GenerationPaths {
                         )));
                     }
                     validate_index_dir(&index_dir)?;
-                }
-                for file in manifest.recorded_files().values() {
-                    let Some(resource) = &file.resource else {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry is missing its resource: {}",
-                            file.path
-                        )));
-                    };
-                    if resource.vault_id != file.vault_id {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry does not match its vault: {}",
-                            file.path
-                        )));
-                    }
-                    // An entry whose resource is absent from the layout is retained
-                    // source state whose content is deliberately withheld until the
-                    // registration can be verified and reindexed.
                 }
                 Ok(Some(layout))
             }
@@ -757,6 +802,42 @@ fn validate_index_dir(index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tantivy names every file of a segment `<32 hex digits>.<component>`, creates
+/// it with `create_new`, and never opens it for writing again. Everything else
+/// in an index directory (`meta.json`, `.managed.json`, lock files) is mutable
+/// or locked by inode and must stay private to its generation.
+fn is_segment_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(id, component)| {
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !component.is_empty()
+        })
+}
+
+#[cfg(all(test, unix))]
+thread_local! { static REFUSE_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Shares one immutable segment file with the next generation instead of
+/// copying it. `false` means the caller must copy: the filesystem has no hard
+/// links or refused this one.
+#[cfg(unix)]
+fn link_segment(source: &Path, destination: &Path) -> bool {
+    #[cfg(test)]
+    if REFUSE_LINKS.get() {
+        return false;
+    }
+    fs::hard_link(source, destination).is_ok()
+}
+
+/// Windows refuses to delete a file that is mapped through any of its names, so
+/// a segment shared with the generation being served would keep every retired
+/// generation on disk. Copy there.
+#[cfg(not(unix))]
+fn link_segment(_: &Path, _: &Path) -> bool {
+    false
+}
+
 fn copy_tree_contents(source: &Path, destination: &Path, generation_root: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.file_type().is_symlink() {
@@ -766,7 +847,9 @@ fn copy_tree_contents(source: &Path, destination: &Path, generation_root: bool) 
         )));
     }
     if metadata.is_file() {
-        fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        if !(is_segment_file(source) && link_segment(source, destination)) {
+            fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        }
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -1379,6 +1462,81 @@ mod tests {
             fs::read_to_string(clone.index_dir.join("segment")).unwrap(),
             "changed"
         );
+    }
+
+    const SEGMENT: &str = "0123456789abcdef0123456789abcdef.store";
+
+    #[test]
+    fn only_segment_files_are_shared() {
+        for (name, shared) in [
+            (SEGMENT, true),
+            ("0123456789abcdef0123456789abcdef.12.del", true),
+            ("meta.json", false),
+            (".managed.json", false),
+            (".tantivy-writer.lock", false),
+            ("0123456789abcdef0123456789abcdef", false),
+            ("0123456789abcdef0123456789abcdeg.store", false),
+        ] {
+            assert_eq!(is_segment_file(Path::new(name)), shared, "{name}");
+        }
+    }
+
+    /// A shared file is one inode under two names. Removing or replacing either
+    /// name must leave the other generation's bytes alone, and a filesystem that
+    /// refuses links must end with the same contents by copying.
+    #[cfg(unix)]
+    #[test]
+    fn segments_are_linked_or_copied_with_identical_contents() {
+        use std::os::unix::fs::MetadataExt;
+        for refuse in [false, true] {
+            let temporary = tempdir().unwrap();
+            let root = DataRoot::new(temporary.path());
+            let _lock = root.acquire_writer_lock().unwrap();
+            let candidate = complete_desktop_candidate(&root);
+            fs::write(candidate.index_dir.join(SEGMENT), "immutable").unwrap();
+            let active = root.publish(candidate).unwrap();
+
+            REFUSE_LINKS.set(refuse);
+            let clone = root.create_candidate_from(&active);
+            REFUSE_LINKS.set(false);
+            let clone = clone.unwrap();
+            let inode = |dir: &Path, name: &str| fs::metadata(dir.join(name)).unwrap().ino();
+            assert_eq!(
+                inode(&active.index_dir, SEGMENT) == inode(&clone.index_dir, SEGMENT),
+                !refuse
+            );
+            assert_ne!(
+                inode(&active.index_dir, "meta.json"),
+                inode(&clone.index_dir, "meta.json")
+            );
+            assert_eq!(
+                fs::read(clone.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+            fs::remove_file(clone.index_dir.join(SEGMENT)).unwrap();
+            assert_eq!(
+                fs::read(active.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+        }
+    }
+
+    /// The per-process memo may not hide a manifest that changed on disk.
+    #[test]
+    fn a_checked_manifest_that_changes_is_checked_again() {
+        let temporary = tempdir().unwrap();
+        let root = DataRoot::new(temporary.path());
+        let _lock = root.acquire_writer_lock().unwrap();
+        let first = publish_complete_desktop(&root);
+        let second = publish_complete_desktop(&root);
+        assert_eq!(root.valid_generations().unwrap().len(), 2);
+        fs::write(&first.manifest_path, "not-json").unwrap();
+        assert_eq!(
+            root.valid_generations().unwrap(),
+            std::slice::from_ref(&second)
+        );
+        fs::write(&second.manifest_path, "not-json").unwrap();
+        assert!(root.create_candidate_from(&second).is_err());
     }
 
     #[test]

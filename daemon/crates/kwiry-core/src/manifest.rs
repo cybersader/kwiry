@@ -410,6 +410,31 @@ impl ManifestFile {
         previous.clone()
     }
 
+    /// Whether re-reading `file` can only reproduce this row if its bytes still
+    /// hash to `content_hash`: every other input to preparation is unchanged.
+    pub(crate) fn reproducible_from(
+        &self,
+        file: &crate::model::DiscoveredFile,
+        registration_fingerprint: &str,
+    ) -> bool {
+        self.byte_length == file.byte_length
+            && self.mtime_nanos == file.mtime_nanos
+            && self.registration_fingerprint == registration_fingerprint
+            && self.identity_matches()
+    }
+
+    /// `FileIngestOutcome::clean_snapshot_input` for the outcome this row records.
+    pub(crate) fn clean_snapshot_input(&self) -> bool {
+        self.format == SourceFormat::Markdown
+            && self
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+            && self.outcome == ManifestFileOutcome::Indexed
+            && self.warning.is_none()
+            && self.coverage == crate::extract::ExtractionCoverage::IndexedComplete
+    }
+
     pub(crate) fn from_outcome(
         outcome: &FileIngestOutcome,
         registration_fingerprint: &str,
@@ -813,6 +838,43 @@ mod tests {
 
     /// Two rows that both lack an identity must not match each other. This is
     /// the `None == None` trap the predicate is written to avoid.
+    /// A strict pass may skip preparing a source only while everything besides
+    /// its bytes is unchanged. The format identity matters most: a new extractor
+    /// version reads the same bytes differently.
+    #[test]
+    fn a_row_is_reproducible_only_under_the_identity_and_metadata_it_records() {
+        for format in [
+            SourceFormat::Markdown,
+            SourceFormat::Base,
+            SourceFormat::Html,
+        ] {
+            let row = file_of(format, "source");
+            let file = crate::model::DiscoveredFile {
+                absolute_path: "/fixture/source".into(),
+                relative_path: "source".into(),
+                extension: String::new(),
+                byte_length: row.byte_length,
+                mtime: 0,
+                mtime_nanos: row.mtime_nanos,
+            };
+            let registration = row.registration_fingerprint.clone();
+            assert!(row.reproducible_from(&file, &registration));
+            assert!(!row.reproducible_from(&file, "another registration"));
+
+            for identity in [None, Some("0".repeat(64))] {
+                let mut stale = row.clone();
+                stale.format_identity = identity;
+                assert!(!stale.reproducible_from(&file, &registration));
+            }
+            let mut resized = file.clone();
+            resized.byte_length += 1;
+            assert!(!row.reproducible_from(&resized, &registration));
+            let mut touched = file;
+            touched.mtime_nanos += 1;
+            assert!(!row.reproducible_from(&touched, &registration));
+        }
+    }
+
     #[test]
     fn two_absent_identities_do_not_match_each_other() {
         let mut left = file_of(SourceFormat::Markdown, "a.md");
