@@ -55,6 +55,33 @@ pub(crate) fn ingest_file_with_room_handle(
     file: &DiscoveredFile,
     secure: Option<&crate::room_walk::RoomRead<'_>>,
 ) -> FileIngestOutcome {
+    prepare_read(vault, file, || bounded_snapshot_read(file, secure))
+}
+
+/// Reads and hashes the source like every other ingest, but returns `None`
+/// instead of extracting and chunking it again when its bytes are exactly the
+/// ones `recorded` was produced from. The caller must already have established
+/// that everything else preparation depends on is unchanged.
+pub(crate) fn ingest_file_unless_recorded(
+    vault: &VaultRegistration,
+    file: &DiscoveredFile,
+    secure: Option<&crate::room_walk::RoomRead<'_>>,
+    recorded: &crate::manifest::ManifestFile,
+) -> Option<FileIngestOutcome> {
+    let read = bounded_snapshot_read(file, secure);
+    if let Ok(SnapshotRead::Bytes(bytes)) = &read
+        && recorded.content_hash == crate::source::hex_digest(bytes)
+    {
+        return None;
+    }
+    Some(prepare_read(vault, file, || read))
+}
+
+fn prepare_read(
+    vault: &VaultRegistration,
+    file: &DiscoveredFile,
+    read: impl FnOnce() -> Result<SnapshotRead, ReadFailure>,
+) -> FileIngestOutcome {
     let format = SourceFormat::from_extension(&file.extension)
         .expect("vault discovery only admits registered source formats");
     // Dormant since PDF admission — every registered format is extractable, and
@@ -76,7 +103,7 @@ pub(crate) fn ingest_file_with_room_handle(
             )),
         );
     }
-    let read = match bounded_snapshot_read(file, secure) {
+    let read = match read() {
         Ok(read) => read,
         Err(ReadFailure::Unavailable) => {
             return file_outcome(
