@@ -60,6 +60,34 @@ fn hits(config: &Config, runtime: &SearchRuntime, query: &str) -> Vec<(String, f
         .collect()
 }
 
+/// Scores are `f32` sums whose rounding depends on how passages are spread over
+/// segments, which differs between any two builds. Results may trade places, or
+/// replace each other at the cut-off, only when their scores agree this closely.
+/// Two rebuilds of the same notes already differ this way when scores tie.
+const TIE: f32 = 1e-5;
+
+fn assert_same_ranking(query: &str, live: &[(String, f32)], clean: &[(String, f32)]) {
+    assert_eq!(live.len(), clean.len(), "{query}: result count");
+    for (rank, (left, right)) in live.iter().zip(clean).enumerate() {
+        let context = format!("{query} at rank {rank}: {left:?} against {right:?}");
+        assert!((left.1 - right.1).abs() <= TIE, "{context}");
+        if left.0 != right.0 {
+            println!("near tie, {context}");
+        }
+    }
+    for (one, other) in [(live, clean), (clean, live)] {
+        let scores: BTreeMap<_, _> = other.iter().map(|(id, score)| (id, *score)).collect();
+        let cut_off = other.last().map_or(0.0, |hit| hit.1);
+        for (id, score) in one {
+            let expected = scores.get(id).copied().unwrap_or(cut_off);
+            assert!(
+                (score - expected).abs() <= TIE,
+                "{query}: {id} scored {score}, expected {expected}"
+            );
+        }
+    }
+}
+
 /// The rows a rebuild must reproduce. Everything a row records is a function of
 /// the source, so complete equality is the claim.
 fn assert_matches_rebuild(config: &Config, runtime: &SearchRuntime, manager: &IndexManager) {
@@ -81,17 +109,7 @@ fn assert_matches_rebuild(config: &Config, runtime: &SearchRuntime, manager: &In
     ] {
         let live = hits(config, runtime, query);
         let clean = hits(config, &fresh_runtime, query);
-        assert_eq!(
-            live.iter().map(|hit| &hit.0).collect::<Vec<_>>(),
-            clean.iter().map(|hit| &hit.0).collect::<Vec<_>>(),
-            "{query} diverged from a rebuild"
-        );
-        for (live, clean) in live.iter().zip(&clean) {
-            assert!(
-                (live.1 - clean.1).abs() <= 1e-5,
-                "{query}: {live:?} {clean:?}"
-            );
-        }
+        assert_same_ranking(query, &live, &clean);
     }
     fresh.shutdown().unwrap();
 }
