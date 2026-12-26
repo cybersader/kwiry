@@ -2,7 +2,7 @@
 
 This implementation closes a cross-room activity signal: the OpenClast profile no longer exposes a whole-instance generation or freshness state to a caller authorized for only some rooms. It also stops retaining or logging capability subject and actor identities in Kwiry.
 
-**Review gate:** this implements proposed contract amendments **A2/A4**, which require owner approval before merge. `CONTRACT.md` is unchanged. The connected **IG-1 witness re-run is pending**; the local regression tests do not replace it. S2 and later slices, custody confirmation, retirement, and semantic enablement are not implemented here. The authoritative slice and cutover requirements are [IG-2A §12–§13](https://github.com/cybersader/kwiry/blob/592800484ddcf020476bcfc240cf61b322dc2c99/docs/roadmap/ig2a-governed-semantic-design.md#12-slices).
+**Status:** merged in #132 on 2026-11-18, after the owner approved contract amendments **A2** and **A4** and the connected IG-1 witness passed again with this change. The question put to the owner on 2026-11-17 was: "search headers only describe rooms you can access, and Kwiry never keeps or logs user identities. Approve both?" The answer was "Approve both (Recommended)". `CONTRACT.md` sections 4 and 5 carry the amended text. S2 and later slices, custody confirmation, retirement, and semantic enablement are not implemented here. The authoritative slice and cutover requirements are [IG-2A §12–§13](https://github.com/cybersader/kwiry/blob/592800484ddcf020476bcfc240cf61b322dc2c99/docs/roadmap/ig2a-governed-semantic-design.md#12-slices).
 
 ## OpenClast behavior
 
