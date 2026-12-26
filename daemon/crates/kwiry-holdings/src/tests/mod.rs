@@ -15,6 +15,7 @@ mod golden;
 mod list_client;
 mod must_reject;
 mod purge_report;
+mod random_walk;
 mod review_round2;
 mod review_round3;
 mod review_round4;
