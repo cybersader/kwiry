@@ -1187,6 +1187,53 @@ fn h50_a_lower_state_waits_until_page_zero_iat_passes_d() {
     assert_eq!(accepted_states(rig), ["revoked", "incomplete"]);
 }
 
+/// R12 then R15: an attempt whose obligation left the list is settled by the
+/// same deadline, and until then still blocks a lower state on relisting.
+#[test]
+fn r15_an_uncertain_attempt_of_a_delisted_obligation_is_kept_until_d_then_removed() {
+    use crate::clock::Clock;
+    let mut w = world(false);
+    let rig = &mut w.rig;
+    rig.report().unwrap();
+    rig.purge().unwrap();
+    rig.authority.state().forced.push_back(Forced::Timeout);
+    assert_eq!(rig.report().unwrap().sent, 1);
+    let item = rig.authority.state().items[&w.b_holding].clone();
+    rig.authority.state().remove(&w.b_holding);
+    applied(rig.relist());
+    let uncertain = rig.holder().state().obligations.uncertain.clone();
+    assert_eq!(uncertain.len(), 1, "before D the attempt may still commit");
+    let sent = uncertain.values().next().unwrap().clone();
+    let file = rig
+        .dir
+        .join(crate::report::sent_file(&sent.attempts[0].digest));
+
+    // Listed again before D, now with unknown data: the claim is lower than
+    // the possibly sent `complete`, so nothing goes out.
+    rig.authority
+        .state()
+        .items
+        .insert(w.b_holding.clone(), item);
+    rig.authority.state().commit();
+    rig.store.hold(PLAIN, X, true, 1);
+    rig.purger.add(PLAIN, X, 1);
+    applied(rig.relist());
+    rig.purge().unwrap();
+    assert_eq!(rig.report().unwrap().sent, 0);
+
+    // Unlisted at exactly D: kept. Past D: record and sent bytes both go.
+    rig.authority.state().remove(&w.b_holding);
+    let to_d = (sent.latest_exp_s() + 120) * 1000 - rig.clock.wall_ms();
+    rig.advance(u64::try_from(to_d).unwrap());
+    applied(rig.holder().list_once());
+    assert_eq!(rig.holder().state().obligations.uncertain.len(), 1);
+    assert!(file.exists());
+    rig.advance(6_000);
+    applied(rig.holder().list_once());
+    assert!(rig.holder().state().obligations.uncertain.is_empty());
+    assert!(!file.exists());
+}
+
 // ------------------------------------------------- independent review, round 2
 
 /// Re-check item 1: the instant durable state becomes ambiguous, every gate

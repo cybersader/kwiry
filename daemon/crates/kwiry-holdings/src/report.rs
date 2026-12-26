@@ -349,12 +349,15 @@ impl<S: ResourceStore, T: Transport> Holder<S, T> {
         }
         // R15, H.50.2: an uncertain attempt is resolved by a list whose
         // `last_accepted` covers it, or whose page-0 `iat` is past its `D`
-        // while `last_accepted` is still below it.
-        book.uncertain.retain(|_, uncertain| {
-            let Some((_, obligation)) = listed.get(&uncertain.obligation_id) else {
+        // while `last_accepted` is still below it. The deadline also settles
+        // an attempt whose obligation left the list: a later list that names
+        // it again is past `D` too. A receipt already queued is read first.
+        book.uncertain.retain(|key, uncertain| {
+            let obligation = listed.get(&uncertain.obligation_id).map(|(_, o)| o);
+            if obligation.is_none() && self.late_reports.iter().any(|(_, k, _)| k == key) {
                 return true;
-            };
-            let accepted = obligation.last_accepted.map(|(state, _)| state);
+            }
+            let accepted = obligation.and_then(|o| o.last_accepted).map(|(s, _)| s);
             let covered = accepted.is_some_and(|a| a >= uncertain.state);
             let not_committed = page0_iat_s > uncertain.latest_exp_s() + ABSENCE_BOUND_S;
             let resolved = covered || not_committed;
