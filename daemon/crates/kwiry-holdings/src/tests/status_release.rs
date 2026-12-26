@@ -434,6 +434,71 @@ fn a_reservation_the_purger_has_not_confirmed_holds_every_list_back() {
     assert_eq!(rig.release().unwrap().executed, 1);
 }
 
+/// A release whose reservation the purger failed to confirm once.
+fn unconfirmed_reservation() -> (World, String) {
+    let mut w = world();
+    let digest = purged_and_reported(&mut w);
+    let ins = w.rig.authority.state().issue_release(&digest, 2);
+    applied(w.rig.relist());
+    w.rig.purger.view().fail_reserve = true;
+    w.rig.release().unwrap();
+    assert_eq!(step(&mut w.rig, &ins), Some(ReleaseStep::Reserving));
+    (w, ins)
+}
+
+/// The purger works again: one release pass without current authority
+/// confirms the reservation and nothing else, and lists then resume.
+fn confirms_without_authority_then_executes(w: &mut World, ins: &str, refused: ObligationsRefused) {
+    let rig = &mut w.rig;
+    let deletions = rig.purger.view().deletions.len();
+    let served = rig.gate().check(A);
+    rig.purger.view().fail_reserve = false;
+    assert_eq!(rig.relist(), ListOutcome::ReservationPending);
+    assert_eq!(rig.release(), Err(refused));
+    assert_eq!(step(rig, ins), Some(ReleaseStep::Draining));
+    assert_eq!(rig.purger.view().deletions.len(), deletions);
+    assert_eq!(rig.gate().check(A), served, "confirming serves nothing new");
+    applied(rig.relist());
+    assert_eq!(rig.gate().check(A), Ok(()));
+    assert_eq!(rig.release().unwrap().executed, 1);
+    let expected: BTreeSet<String> = w.x_units.iter().cloned().collect();
+    assert_eq!(release_deletions(rig, ins), expected);
+}
+
+#[test]
+fn l1d_a_reservation_unconfirmed_past_the_lease_is_still_retried() {
+    let (mut w, ins) = unconfirmed_reservation();
+    w.rig.advance(1_000_000); // past the 900 s lease
+    assert_eq!(w.rig.release(), Err(ObligationsRefused::NoCurrentAuthority));
+    assert_eq!(step(&mut w.rig, &ins), Some(ReleaseStep::Reserving));
+    assert_eq!(
+        w.rig.gate().check(A),
+        Err(crate::gate::Refusal::LeaseLapsed)
+    );
+    confirms_without_authority_then_executes(&mut w, &ins, ObligationsRefused::NoCurrentAuthority);
+}
+
+#[test]
+fn l1d_a_reservation_unconfirmed_when_the_authority_fails_is_still_retried() {
+    let (mut w, ins) = unconfirmed_reservation();
+    problem(&w.rig, 503, "lifecycle_unavailable");
+    later(&w.rig);
+    assert_eq!(w.rig.status().unwrap().sent, 1);
+    confirms_without_authority_then_executes(
+        &mut w,
+        &ins,
+        ObligationsRefused::LifecycleUnavailable,
+    );
+}
+
+#[test]
+fn l1d_a_reservation_unconfirmed_at_startup_is_still_retried() {
+    let (mut w, ins) = unconfirmed_reservation();
+    w.rig.restart().unwrap();
+    assert_eq!(w.rig.honor().unwrap(), 0);
+    confirms_without_authority_then_executes(&mut w, &ins, ObligationsRefused::NoListThisProcess);
+}
+
 /// L9: units a release holds are never claimed by an obligation, even
 /// when their resource becomes obligated; only the release deletes them.
 #[test]

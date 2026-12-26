@@ -29,7 +29,8 @@
 //! A crash at any point resumes from the durable step. A recorded
 //! reservation the purger has not confirmed in any process holds every list
 //! back until [`Holder::honor_reservations`] confirms it (startup honours a
-//! reservation before any list applies). Reserved units are counted
+//! reservation before any list applies, and every release pass retries it
+//! first, with or without a current list). Reserved units are counted
 //! unattributed, never claimed by an obligation and never re-mapped.
 //!
 //! **Already done (L10).** An instruction the holder executed or reported
@@ -160,8 +161,12 @@ impl<S: ResourceStore, T: Transport> Holder<S, T> {
         &mut self,
         purger: &mut dyn ArtifactPurger,
     ) -> Result<ReleaseSummary, ObligationsRefused> {
-        self.deletion_permitted()?;
+        // An unconfirmed reservation holds every list back, so confirming it
+        // must not wait for a current list. It deletes nothing: the purger
+        // re-checks the recorded units, and all that follows needs permission.
+        let permitted = self.deletion_permitted();
         self.honor_reservations(purger)?;
+        permitted?;
         let mut summary = ReleaseSummary::default();
         let listed: Vec<Instruction> = self
             .applied
