@@ -9,7 +9,7 @@ use crate::capability::CapabilityFailure;
 /// Single-instance replay set. Losing the set requires advancing its durable
 /// epoch before serving again. The lock prevents two live sets per data root.
 pub(crate) struct ReplayState {
-    _lock: File,
+    lock: File,
     epoch: u64,
     watermark: PathBuf,
     entries: Mutex<Entries>,
@@ -19,6 +19,14 @@ struct Entries {
     high_water: u64,
     persisted_iat: u64,
     by_jti: HashMap<String, u64>,
+}
+
+impl Drop for ReplayState {
+    /// Closing alone leaves the lock held while a child process being started
+    /// still has its copy of the descriptor.
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl ReplayState {
@@ -36,7 +44,7 @@ impl ReplayState {
         let epoch = now.max(read_floor(&path)?).max(read_floor(&watermark)?);
         write_floor(&path, epoch)?;
         Ok(Self {
-            _lock: lock,
+            lock,
             epoch,
             watermark,
             entries: Mutex::new(Entries {
@@ -142,6 +150,19 @@ mod tests {
             Err(CapabilityFailure::Unauthorized)
         );
         assert!(state.record("fresh", 103, 160, 103).is_ok());
+    }
+
+    #[test]
+    fn dropping_the_state_frees_its_lock_even_while_a_copy_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let state = ReplayState::start(root.path(), 100).unwrap();
+        let copy = state.lock.try_clone().unwrap();
+        assert!(ReplayState::start(root.path(), 100).is_err());
+        drop(state);
+        let state = ReplayState::start(root.path(), 100).expect("the lock is free");
+        drop(copy);
+        assert!(ReplayState::start(root.path(), 100).is_err());
+        drop(state);
     }
 
     #[test]
