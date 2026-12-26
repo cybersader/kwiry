@@ -163,7 +163,15 @@ pub enum DirError {
 /// An opened holder directory with its exclusive lock held.
 pub struct HolderDir {
     root: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for HolderDir {
+    /// Closing alone leaves the lock held while a child process being started
+    /// still has its copy of the descriptor.
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.lock);
+    }
 }
 
 impl HolderDir {
@@ -192,7 +200,7 @@ impl HolderDir {
             .write(true)
             .open(root.join(LOCK_FILE))?;
         fs2::FileExt::try_lock_exclusive(&lock).map_err(|_| DirError::LockHeld)?;
-        Ok(Self { root, _lock: lock })
+        Ok(Self { root, lock })
     }
 
     /// Resolves and checks an existing holder directory without creating or
@@ -786,6 +794,29 @@ mod tests {
         assert!(!holder_dir_is_private(1001, 0o700, 1000));
         assert!(!holder_dir_is_private(1000, 0o720, 1000));
         assert!(!holder_dir_is_private(1000, 0o702, 1000));
+    }
+
+    /// A child process being started holds a copy of every descriptor until
+    /// it runs its program. A duplicate stands in for that copy.
+    #[test]
+    fn dropping_the_directory_frees_its_lock_even_while_a_copy_is_open() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("holder");
+        let first = HolderDir::open(&path, &[]).unwrap();
+        let copy = first.lock.try_clone().unwrap();
+        assert!(matches!(
+            HolderDir::open(&path, &[]),
+            Err(DirError::LockHeld)
+        ));
+        drop(first);
+        let second = HolderDir::open(&path, &[]).expect("the lock is free");
+        // Closing the old copy does not free the new holder's lock.
+        drop(copy);
+        assert!(matches!(
+            HolderDir::open(&path, &[]),
+            Err(DirError::LockHeld)
+        ));
+        drop(second);
     }
 
     #[test]
