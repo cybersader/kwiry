@@ -151,6 +151,9 @@ top of that ranking:
   Kwiry ranked come first, in Kwiry's order; the rest follow by a BM25 score
   over the body words (statistics summed over the asked partitions only).
 - **Tier 2** is every other note Kwiry ranked, in Kwiry's order.
+- **One exception to the order, not to the promise:** a note whose file name,
+  title or alias is exactly the text searched for keeps Kwiry's place among
+  tier 1, but only while every tier-1 note still fits in `limit`.
 - The answer is tier 1 then tier 2, cut at `limit`. So when tier 1 fits in
   `limit` every one of its notes is returned, and when it does not, every
   returned note is a tier-1 note; a non-matching note only ever fills space

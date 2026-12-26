@@ -4,6 +4,16 @@
   "documents": [
     {
       "scope": "allowed",
+      "path": "Heat pump - first winter.md",
+      "markdown": "Costs were lower than with oil."
+    },
+    {
+      "scope": "allowed",
+      "path": "site-ranking.md",
+      "markdown": "---\ntitle: \"SEO: where do I start?\"\n---\n\nA short list of first jobs."
+    },
+    {
+      "scope": "allowed",
       "path": "exact-title.md",
       "markdown": "---\ntitle: Exact Metadata Signal\n---\n\n# Exact title\nThe strongest metadata document."
     },
@@ -458,6 +468,50 @@
         {
           "path": "natural-punctuation.md",
           "tier": "exact_phrase"
+        }
+      ]
+    },
+    {
+      "id": "lone-hyphen-is-text",
+      "query": "Heat pump - first winter",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "all_terms",
+        "partial_coverage"
+      ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "Heat pump - first winter.md",
+          "tier": "exact_metadata"
+        }
+      ]
+    },
+    {
+      "id": "colon-after-a-word-is-text",
+      "query": "SEO: where do I start?",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "all_terms",
+        "partial_coverage"
+      ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "site-ranking.md",
+          "tier": "exact_metadata"
         }
       ]
     },

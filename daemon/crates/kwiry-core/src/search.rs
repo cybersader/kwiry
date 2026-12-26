@@ -38,7 +38,7 @@ use crate::query::{
     QueryEvidenceReport, QueryEvidenceStage, QueryEvidenceStageCondition, QueryEvidenceStageKind,
     QueryExecutionDisposition, QueryField, QueryFieldGroup, QueryMatchOperator, QueryMetadataField,
     QueryMetadataProbe, QueryPlanKind, QueryTermProjection, QueryTermRole,
-    QueryTermSupportObservation, prepare_lexical_query,
+    QueryTermSupportObservation, explicit_engine_text, prepare_lexical_query,
 };
 #[cfg(feature = "internal-d5c-preview")]
 use crate::ranking::{
@@ -144,6 +144,7 @@ pub(crate) fn search_pinned_with_quality(
     if targets.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -233,6 +234,9 @@ struct ResolvedLexicalPlan {
 
 pub(crate) struct LexicalSearchOutcome {
     pub hits: Vec<SearchHit>,
+    /// Per hit, whether the note's file name, title or alias is exactly the
+    /// text searched for. Empty for explicit syntax, which is not ranked on it.
+    pub exact_names: Vec<bool>,
     pub match_quality: LexicalMatchQuality,
 }
 
@@ -372,6 +376,7 @@ pub(crate) fn search_partitions_with_quality(
     if partitions.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -748,6 +753,7 @@ fn execute_lexical_plan(
     if limit == 0 {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -759,6 +765,7 @@ fn execute_lexical_plan(
     match resolved.plan.execution {
         QueryExecutionDisposition::EmptyNoEvidence => Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         }),
         QueryExecutionDisposition::ExplicitBypass => {
@@ -770,6 +777,7 @@ fn execute_lexical_plan(
             };
             Ok(LexicalSearchOutcome {
                 hits,
+                exact_names: Vec::new(),
                 match_quality,
             })
         }
@@ -835,6 +843,7 @@ fn execute_lexical_v2(
     if lanes.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -927,6 +936,7 @@ fn execute_lexical_v2(
     let ranked = rank_lexical_v2(&input).map_err(ranking_error)?;
     let mut hits_by_identity = candidates;
     let mut hits = Vec::with_capacity(ranked.len().min(limit));
+    let mut exact_names = Vec::with_capacity(ranked.len().min(limit));
     let mut selected_kinds = Vec::with_capacity(ranked.len().min(limit));
     for ranked in ranked.into_iter().take(limit) {
         let identity = NativeLexicalV2Identity {
@@ -941,11 +951,21 @@ fn execute_lexical_v2(
             })?
             .hit;
         hit.score = ranked.selected_proof.engine_score;
+        exact_names.push(
+            ranked.selected_proof.kind == LexicalV2ProofKind::Exact
+                && matches!(
+                    ranked.selected_proof.field,
+                    LexicalV2ProofField::Filename
+                        | LexicalV2ProofField::Title
+                        | LexicalV2ProofField::Alias
+                ),
+        );
         selected_kinds.push(ranked.selected_proof.kind);
         hits.push(hit);
     }
     Ok(LexicalSearchOutcome {
         hits,
+        exact_names,
         match_quality: lexical_match_quality(selected_kinds),
     })
 }
@@ -1291,7 +1311,7 @@ fn execute_explicit_candidates(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -1878,7 +1898,7 @@ fn execute_explicit(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -3320,6 +3340,68 @@ mod tests {
             .map(|(_, score)| *score)
             .collect();
         assert!(latent.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn explicit_field_names_match_the_index_schema() {
+        let schema = crate::index::build_schema();
+        let mut indexed: Vec<_> = schema
+            .fields()
+            .filter(|(_, entry)| entry.is_indexed())
+            .map(|(_, entry)| entry.name())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(indexed, crate::query::EXPLICIT_FIELD_NAMES);
+    }
+
+    #[test]
+    fn ordinary_punctuation_searches_and_ambiguous_syntax_is_still_refused() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(
+            vault.join("Heat pump - first winter.md"),
+            "---\ndate: 2025-01-13\n---\n\nCost: 610. Fitted at 18:00.",
+        )
+        .unwrap();
+        fs::write(vault.join("Other.md"), "Something else entirely.").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        for query in [
+            "Heat pump - first winter",
+            "heat pump: first winter",
+            "fitted 18:00",
+            "pump: \"first winter\"",
+            // Colons inside a range belong to its values.
+            "date_exact:[2025-01-12T10:30 TO 2025-01-14T10:30]",
+        ] {
+            let found: Vec<_> = search(&data, query, 20)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect();
+            assert_eq!(found, ["Heat pump - first winter.md"], "{query}");
+        }
+        for query in ["display:none", "\"heat pump first"] {
+            let request = LexicalSearchRequest {
+                query: query.into(),
+                limit: 20,
+                vault_id: None,
+            };
+            assert!(search_index(&data, &request).is_err(), "{query}");
+        }
     }
 
     #[test]
