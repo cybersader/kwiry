@@ -38,7 +38,7 @@ use crate::query::{
     QueryEvidenceReport, QueryEvidenceStage, QueryEvidenceStageCondition, QueryEvidenceStageKind,
     QueryExecutionDisposition, QueryField, QueryFieldGroup, QueryMatchOperator, QueryMetadataField,
     QueryMetadataProbe, QueryPlanKind, QueryTermProjection, QueryTermRole,
-    QueryTermSupportObservation, prepare_lexical_query,
+    QueryTermSupportObservation, explicit_engine_text, prepare_lexical_query,
 };
 #[cfg(feature = "internal-d5c-preview")]
 use crate::ranking::{
@@ -1291,7 +1291,7 @@ fn execute_explicit_candidates(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -1878,7 +1878,7 @@ fn execute_explicit(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -3320,6 +3320,66 @@ mod tests {
             .map(|(_, score)| *score)
             .collect();
         assert!(latent.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[test]
+    fn explicit_field_names_match_the_index_schema() {
+        let schema = crate::index::build_schema();
+        let mut indexed: Vec<_> = schema
+            .fields()
+            .filter(|(_, entry)| entry.is_indexed())
+            .map(|(_, entry)| entry.name())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(indexed, crate::query::EXPLICIT_FIELD_NAMES);
+    }
+
+    #[test]
+    fn ordinary_punctuation_searches_and_ambiguous_syntax_is_still_refused() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(
+            vault.join("Heat pump - first winter.md"),
+            "Cost: 610. Fitted at 18:00.",
+        )
+        .unwrap();
+        fs::write(vault.join("Other.md"), "Something else entirely.").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        for query in [
+            "Heat pump - first winter",
+            "heat pump: first winter",
+            "fitted 18:00",
+            "pump: \"first winter\"",
+        ] {
+            let found: Vec<_> = search(&data, query, 20)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect();
+            assert_eq!(found, ["Heat pump - first winter.md"], "{query}");
+        }
+        for query in ["display:none", "\"heat pump first"] {
+            let request = LexicalSearchRequest {
+                query: query.into(),
+                limit: 20,
+                vault_id: None,
+            };
+            assert!(search_index(&data, &request).is_err(), "{query}");
+        }
     }
 
     #[test]

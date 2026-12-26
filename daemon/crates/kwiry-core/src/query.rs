@@ -1551,18 +1551,130 @@ fn lowercase_identifier_components(query: &str) -> Option<(Vec<&str>, usize)> {
     has_candidate.then_some((tokens, number_index))
 }
 
+/// Every field name the native engine's explicit syntax accepts before a
+/// colon. `search::tests` holds this list equal to the index schema.
+pub(crate) const EXPLICIT_FIELD_NAMES: &[&str] = &[
+    "aliases",
+    "aliases_raw",
+    "chunk_id",
+    "chunking_version",
+    "content",
+    "content_hash",
+    "content_identifiers",
+    "date_exact",
+    "description_exact",
+    "filename",
+    "filename_raw",
+    "heading_raw",
+    "heading_text",
+    "mtime",
+    "path",
+    "property_date",
+    "property_exact",
+    "property_f64",
+    "property_i64",
+    "property_names",
+    "property_path_date",
+    "property_path_exact",
+    "property_path_f64",
+    "property_path_i64",
+    "property_path_u64",
+    "property_paths",
+    "property_text_boolean",
+    "property_text_date",
+    "property_text_integer",
+    "property_text_real",
+    "property_text_string",
+    "property_u64",
+    "room",
+    "source_key",
+    "source_property_owner",
+    "status_exact",
+    "stem",
+    "stem_raw",
+    "tags",
+    "tags_text",
+    "title",
+    "title_exact",
+    "title_raw",
+    "vault_id",
+];
+
+/// Whether the colon at `at` can only be punctuation.
+///
+/// `title:x` and `title : x` stay field syntax. `word:x` with an unknown name
+/// stays syntax too, because it may be a mistyped field, and the engine
+/// refuses it. What is left is text: `Re: x`, `18:00`, `https://x`, `a::b`.
+fn colon_is_text(query: &str, at: usize) -> bool {
+    let (before, after) = (&query[..at], &query[at + 1..]);
+    if after.starts_with("//") {
+        return true;
+    }
+    let name = before
+        .trim_end()
+        .rsplit(|character: char| {
+            character.is_whitespace() || matches!(character, '(' | '"' | '\'' | '+' | '-')
+        })
+        .next()
+        .unwrap_or_default();
+    let root = name.split('.').next().unwrap_or_default();
+    if EXPLICIT_FIELD_NAMES.contains(&root) {
+        return false;
+    }
+    after.chars().next().is_none_or(char::is_whitespace)
+        || after.starts_with(':')
+        || before.ends_with(':')
+        || name.is_empty()
+        || name.starts_with(|character: char| character.is_ascii_digit())
+}
+
+/// Whether a whitespace-separated token is only hyphens or plus signs, so it
+/// excludes or requires nothing.
+fn dash_is_text(token: &str) -> bool {
+    token
+        .chars()
+        .all(|character| matches!(character, '-' | '+'))
+}
+
+/// The explicit query as the engine should read it: punctuation that can only
+/// be text becomes a space, and everything an operator could need is kept.
+/// Text inside quotes is untouched.
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
+pub(crate) fn explicit_engine_text(query: &str) -> String {
+    let mut text = String::with_capacity(query.len());
+    let mut quoted = false;
+    let mut at = 0;
+    for token in query.split_inclusive(char::is_whitespace) {
+        if !quoted && !token.trim_end().is_empty() && dash_is_text(token.trim_end()) {
+            text.extend(token.chars().map(|_| ' '));
+        } else {
+            for (offset, character) in token.char_indices() {
+                quoted ^= character == '"';
+                let punctuation = !quoted && character == ':' && colon_is_text(query, at + offset);
+                text.push(if punctuation { ' ' } else { character });
+            }
+        }
+        at += token.len();
+    }
+    text
+}
+
 fn has_explicit_syntax(query: &str) -> bool {
     let boolean_syntax = query
         .split_whitespace()
         .any(|token| matches!(token, "AND" | "OR" | "NOT"));
+    // An unclosed quote stays syntax and is refused: the governed wire fixture
+    // `invalid-query-syntax` promises hosts that answer.
     if boolean_syntax
         || query
             .chars()
             .any(|character| matches!(character, '"' | '[' | ']' | '{' | '}' | '^' | '~' | '*'))
-        || query.contains(':')
+        || query
+            .match_indices(':')
+            .any(|(at, _)| !colon_is_text(query, at))
         || query
             .split_whitespace()
-            .any(|token| token.starts_with('+') || token.starts_with('-'))
+            .any(|token| (token.starts_with('+') || token.starts_with('-')) && !dash_is_text(token))
     {
         return true;
     }
@@ -2509,5 +2621,59 @@ mod tests {
         let mut excessive_prefix = evidence_report(&prepared, None, &[(1, 0), (0, 0)]);
         excessive_prefix.term_support[1].prefix_expansions = MAX_PREFIX_EXPANSIONS_PER_TERM + 1;
         assert!(prepared.finalize_evidence(excessive_prefix).is_err());
+    }
+
+    #[test]
+    fn ordinary_punctuation_is_text_and_deliberate_operators_stay_operators() {
+        for text in [
+            "SEO: where do I start?",
+            "Heat pump - first winter",
+            "Heat pump -- first winter",
+            "C + D",
+            "meeting at 18:00",
+            "2025-01-13T10:30 standup",
+            "https://example.com/page",
+            "std::vec capacity",
+            "note :",
+            ": note",
+            "Title: capitalised, so not a field",
+        ] {
+            assert_ne!(classify_query(text), QueryPlanKind::Explicit, "{text}");
+            assert!(!prepare_lexical_query(text).unwrap().terms.is_empty());
+        }
+        for syntax in [
+            "title:Alpha",
+            "title : Alpha",
+            "title: Alpha",
+            "(title:Alpha)",
+            "-title:Alpha",
+            "property_text_string.status:open",
+            "bogus:Alpha",
+            "display:none",
+            "\"the storm\"",
+            "\"the storm of",
+            "storm -flood",
+            "storm +flood",
+            "storm AND flood",
+            "stor*",
+            "mtime:[0 TO 9]",
+        ] {
+            assert_eq!(classify_query(syntax), QueryPlanKind::Explicit, "{syntax}");
+        }
+        // Field controls keep working with punctuation in the text after them.
+        let scoped = prepare_lexical_query("in:title SEO: a guide - part one").unwrap();
+        assert_eq!(scoped.scope, Some(QueryPublicField::Title));
+        assert_eq!(scoped.terms, ["seo", "a", "guide", "part", "one"]);
+        assert!(prepare_lexical_query("in:title title:Alpha").is_err());
+        assert!(prepare_lexical_query("in:bogus Alpha").is_err());
+    }
+
+    #[test]
+    fn explicit_text_keeps_operators_and_blanks_only_punctuation() {
+        assert_eq!(
+            explicit_engine_text("SEO: \"a: b - c\" - title:x -y at 18:00"),
+            "SEO  \"a: b - c\"   title:x -y at 18 00"
+        );
+        assert_eq!(explicit_engine_text("bogus:x"), "bogus:x");
     }
 }
