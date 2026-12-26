@@ -1974,8 +1974,8 @@ impl ProviderStore {
         }
         // Blank ranking text supplies no extra candidates, but never skips
         // the host's authoritative terms.
-        let hits = if text.trim().is_empty() {
-            Vec::new()
+        let (hits, exact_names) = if text.trim().is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let targets: Vec<_> = pinned
                 .iter()
@@ -1987,7 +1987,7 @@ impl ProviderStore {
                 .collect();
             // Rank the plan's whole candidate window, then keep the best chunk of
             // each note, so `limit` notes survive the per-note collapse.
-            search_pinned_with_quality(
+            let outcome = search_pinned_with_quality(
                 &targets,
                 text,
                 MAX_TOTAL_CANDIDATES,
@@ -1996,8 +1996,8 @@ impl ProviderStore {
             .map_err(|error| match error {
                 crate::Error::Query(message) => ProviderError::bad(message),
                 other => ProviderError::internal(other),
-            })?
-            .hits
+            })?;
+            (outcome.hits, outcome.exact_names)
         };
         let matches = all_terms_matches(&pinned, terms)?;
         let views: Vec<_> = pinned
@@ -2016,7 +2016,9 @@ impl ProviderStore {
         // Kwiry's order, one entry per note (its best chunk).
         let mut seen = HashSet::new();
         let mut ranked: Vec<(Arc<ProviderReference>, Score)> = Vec::new();
-        for hit in hits {
+        // Notes whose name is exactly the text searched for.
+        let mut named = HashSet::new();
+        for (index, hit) in hits.into_iter().enumerate() {
             if !seen.insert((hit.vault_id.clone(), hit.path.clone())) {
                 continue;
             }
@@ -2026,6 +2028,9 @@ impl ProviderStore {
                 .find(|((_, served), _)| served.owner == hit.vault_id)
                 .and_then(|(_, view)| view.by_path.get(&hit.path))
                 .ok_or_else(|| ProviderError::internal("a hit has no reference at its commit"))?;
+            if exact_names.get(index) == Some(&true) {
+                named.insert((reference.partition.clone(), reference.id.clone()));
+            }
             ranked.push((Arc::clone(reference), hit.score));
         }
         // Notes containing every term, with a body-words BM25 score.
@@ -2038,7 +2043,10 @@ impl ProviderStore {
             all_terms.push((Arc::clone(reference), score));
         }
         drop(views);
-        Ok(Some((coverage, superset_order(ranked, all_terms, limit))))
+        Ok(Some((
+            coverage,
+            superset_order(ranked, &named, all_terms, limit),
+        )))
     }
 
     fn embed_query(&self, text: &str) -> ProviderResult<Option<Vec<f32>>> {
@@ -2397,16 +2405,29 @@ impl SemanticShared {
 /// `limit` notes the answer is made of tier-1 notes only, and when it holds
 /// `limit` or fewer all of them are in the answer. Equal scores are ordered
 /// by id bytes ascending.
+///
+/// One exception, which cannot push a tier-1 note out: a note `named` exactly
+/// what was searched for keeps Kwiry's place among tier 1 while there is room
+/// left over. Its title need not repeat in its body.
 fn superset_order(
     ranked: Vec<(Arc<ProviderReference>, Score)>,
+    named: &HashSet<(String, String)>,
     all_terms: Vec<(Arc<ProviderReference>, Score)>,
     limit: usize,
 ) -> Vec<Arc<ProviderReference>> {
     let key = |reference: &ProviderReference| (reference.partition.clone(), reference.id.clone());
     let matching: HashSet<_> = all_terms.iter().map(|(r, _)| key(r)).collect();
-    let (mut tier_one, mut tier_two): (Vec<_>, Vec<_>) = ranked
-        .into_iter()
-        .partition(|(reference, _)| matching.contains(&key(reference)));
+    let mut room = limit.saturating_sub(matching.len());
+    let (mut tier_one, mut tier_two): (Vec<_>, Vec<_>) =
+        ranked.into_iter().partition(|(reference, _)| {
+            let key = key(reference);
+            if matching.contains(&key) {
+                return true;
+            }
+            let ahead = room > 0 && named.contains(&key);
+            room -= usize::from(ahead);
+            ahead
+        });
     tie_break_equal_runs(&mut tier_one);
     tie_break_equal_runs(&mut tier_two);
     let ranked_keys: HashSet<_> = tier_one.iter().map(|(r, _)| key(r)).collect();

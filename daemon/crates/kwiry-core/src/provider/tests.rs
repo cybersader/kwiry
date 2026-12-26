@@ -492,18 +492,79 @@ fn superset_order_keeps_tiers_and_breaks_ties_by_id() {
     let all = vec![(r("a"), 2.0), (r("b"), 1.0), (r("c"), 1.0), (r("d"), 3.0)];
     let ids =
         |out: Vec<Arc<ProviderReference>>| out.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let none = HashSet::new();
     assert_eq!(
-        ids(superset_order(ranked.clone(), all.clone(), 10)),
+        ids(superset_order(ranked.clone(), &none, all.clone(), 10)),
         ["b", "c", "d", "a", "x", "z"]
     );
     assert_eq!(
-        ids(superset_order(ranked.clone(), all.clone(), 3)),
+        ids(superset_order(ranked.clone(), &none, all.clone(), 3)),
         ["b", "c", "d"]
     );
-    assert_eq!(ids(superset_order(ranked.clone(), all.clone(), 1)), ["b"]);
     assert_eq!(
-        ids(superset_order(ranked, Vec::new(), 10)),
+        ids(superset_order(ranked.clone(), &none, all.clone(), 1)),
+        ["b"]
+    );
+    assert_eq!(
+        ids(superset_order(ranked.clone(), &none, Vec::new(), 10)),
         ["x", "b", "c", "z"]
+    );
+    // An exact name keeps its place, but never at the cost of an owed note.
+    let named = HashSet::from([("p".to_owned(), "x".to_owned())]);
+    assert_eq!(
+        ids(superset_order(ranked.clone(), &named, all.clone(), 10)),
+        ["x", "b", "c", "d", "a", "z"]
+    );
+    assert_eq!(
+        ids(superset_order(ranked.clone(), &named, all.clone(), 5)),
+        ["x", "b", "c", "d", "a"]
+    );
+    assert_eq!(
+        ids(superset_order(ranked, &named, all, 4)),
+        ["b", "c", "d", "a"]
+    );
+}
+
+#[test]
+fn an_exact_title_comes_before_a_note_that_only_repeats_its_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProviderStore::open(dir.path()).unwrap();
+    feed(
+        &store,
+        "p",
+        &[
+            (
+                "title",
+                "Jobs/Shelf for the reading corner.md",
+                "Birch, because it was cheaper.\n",
+            ),
+            (
+                "words",
+                "Jobs/Corner measurements.md",
+                "Reading corner: one shelf, 80 cm, for the wall by the window.\n",
+            ),
+        ],
+    );
+    assert_eq!(
+        ordered(
+            &store,
+            &["p"],
+            "shelf for the reading corner",
+            ProviderMode::Lexical,
+            20
+        ),
+        ["p/title", "p/words"]
+    );
+    // With room for one note only, the owed note is still the one returned.
+    assert_eq!(
+        ordered(
+            &store,
+            &["p"],
+            "shelf for the reading corner",
+            ProviderMode::Lexical,
+            1
+        ),
+        ["p/words"]
     );
 }
 

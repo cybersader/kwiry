@@ -144,6 +144,7 @@ pub(crate) fn search_pinned_with_quality(
     if targets.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -233,6 +234,9 @@ struct ResolvedLexicalPlan {
 
 pub(crate) struct LexicalSearchOutcome {
     pub hits: Vec<SearchHit>,
+    /// Per hit, whether the note's file name, title or alias is exactly the
+    /// text searched for. Empty for explicit syntax, which is not ranked on it.
+    pub exact_names: Vec<bool>,
     pub match_quality: LexicalMatchQuality,
 }
 
@@ -372,6 +376,7 @@ pub(crate) fn search_partitions_with_quality(
     if partitions.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -748,6 +753,7 @@ fn execute_lexical_plan(
     if limit == 0 {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -759,6 +765,7 @@ fn execute_lexical_plan(
     match resolved.plan.execution {
         QueryExecutionDisposition::EmptyNoEvidence => Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         }),
         QueryExecutionDisposition::ExplicitBypass => {
@@ -770,6 +777,7 @@ fn execute_lexical_plan(
             };
             Ok(LexicalSearchOutcome {
                 hits,
+                exact_names: Vec::new(),
                 match_quality,
             })
         }
@@ -835,6 +843,7 @@ fn execute_lexical_v2(
     if lanes.is_empty() {
         return Ok(LexicalSearchOutcome {
             hits: Vec::new(),
+            exact_names: Vec::new(),
             match_quality: LexicalMatchQuality::None,
         });
     }
@@ -927,6 +936,7 @@ fn execute_lexical_v2(
     let ranked = rank_lexical_v2(&input).map_err(ranking_error)?;
     let mut hits_by_identity = candidates;
     let mut hits = Vec::with_capacity(ranked.len().min(limit));
+    let mut exact_names = Vec::with_capacity(ranked.len().min(limit));
     let mut selected_kinds = Vec::with_capacity(ranked.len().min(limit));
     for ranked in ranked.into_iter().take(limit) {
         let identity = NativeLexicalV2Identity {
@@ -941,11 +951,21 @@ fn execute_lexical_v2(
             })?
             .hit;
         hit.score = ranked.selected_proof.engine_score;
+        exact_names.push(
+            ranked.selected_proof.kind == LexicalV2ProofKind::Exact
+                && matches!(
+                    ranked.selected_proof.field,
+                    LexicalV2ProofField::Filename
+                        | LexicalV2ProofField::Title
+                        | LexicalV2ProofField::Alias
+                ),
+        );
         selected_kinds.push(ranked.selected_proof.kind);
         hits.push(hit);
     }
     Ok(LexicalSearchOutcome {
         hits,
+        exact_names,
         match_quality: lexical_match_quality(selected_kinds),
     })
 }
