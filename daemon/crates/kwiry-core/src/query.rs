@@ -1638,19 +1638,28 @@ fn dash_is_text(token: &str) -> bool {
 
 /// The explicit query as the engine should read it: punctuation that can only
 /// be text becomes a space, and everything an operator could need is kept.
-/// Text inside quotes is untouched.
+/// Text inside quotes or a range, and the rest of a word after a field's own
+/// colon, is untouched: `date_exact:[2025-01-12T10:30 TO 2025-01-14T10:30]`.
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(crate) fn explicit_engine_text(query: &str) -> String {
     let mut text = String::with_capacity(query.len());
-    let mut quoted = false;
+    let (mut quoted, mut range) = (false, false);
     let mut at = 0;
     for token in query.split_inclusive(char::is_whitespace) {
-        if !quoted && !token.trim_end().is_empty() && dash_is_text(token.trim_end()) {
+        if !quoted && !range && !token.trim_end().is_empty() && dash_is_text(token.trim_end()) {
             text.extend(token.chars().map(|_| ' '));
         } else {
+            let mut field_value = false;
             for (offset, character) in token.char_indices() {
-                quoted ^= character == '"';
-                let punctuation = !quoted && character == ':' && colon_is_text(query, at + offset);
+                match character {
+                    '"' => quoted = !quoted,
+                    '[' | '{' if !quoted => range = true,
+                    ']' | '}' if !quoted => range = false,
+                    _ => {}
+                }
+                let open_colon = character == ':' && !quoted && !range && !field_value;
+                let punctuation = open_colon && colon_is_text(query, at + offset);
+                field_value |= open_colon && !punctuation;
                 text.push(if punctuation { ' ' } else { character });
             }
         }
@@ -2674,6 +2683,14 @@ mod tests {
             explicit_engine_text("SEO: \"a: b - c\" - title:x -y at 18:00"),
             "SEO  \"a: b - c\"   title:x -y at 18 00"
         );
-        assert_eq!(explicit_engine_text("bogus:x"), "bogus:x");
+        for unchanged in [
+            "bogus:x",
+            "date_exact:[2025-01-12T10:30 TO 2025-01-14T10:30]",
+            "date_exact:{2025-01-12T10:30 TO *}",
+            "date_exact:>=2025-01-12T10:30",
+            "title:https://x",
+        ] {
+            assert_eq!(explicit_engine_text(unchanged), unchanged);
+        }
     }
 }

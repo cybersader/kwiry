@@ -3362,7 +3362,7 @@ mod tests {
         fs::create_dir(&vault).unwrap();
         fs::write(
             vault.join("Heat pump - first winter.md"),
-            "Cost: 610. Fitted at 18:00.",
+            "---\ndate: 2025-01-13\n---\n\nCost: 610. Fitted at 18:00.",
         )
         .unwrap();
         fs::write(vault.join("Other.md"), "Something else entirely.").unwrap();
@@ -3385,6 +3385,8 @@ mod tests {
             "heat pump: first winter",
             "fitted 18:00",
             "pump: \"first winter\"",
+            // Colons inside a range belong to its values.
+            "date_exact:[2025-01-12T10:30 TO 2025-01-14T10:30]",
         ] {
             let found: Vec<_> = search(&data, query, 20)
                 .into_iter()
