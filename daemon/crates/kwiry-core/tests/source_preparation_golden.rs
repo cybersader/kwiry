@@ -94,6 +94,12 @@ fn real_source_preparations_match_goldens() {
     }
 }
 
+/// Git may check text fixtures out with CRLF on Windows, which would change
+/// their hashes and lengths. The goldens describe the committed bytes.
+fn checked_out_text(source: &str) -> String {
+    source.replace("\r\n", "\n")
+}
+
 fn fixtures() -> Vec<Fixture> {
     let mut fixtures = vec![
         prepare(
@@ -183,14 +189,14 @@ fn fixtures() -> Vec<Fixture> {
         prepare_format(
             "15-base-project-dashboard.json",
             "Golden/Project Dashboard.base",
-            BASE_SOURCE.to_owned(),
+            checked_out_text(BASE_SOURCE),
             Some("fixture-room"),
             SourceFormat::Base,
         ),
         prepare_format(
             "16-canvas-research-board.json",
             "Golden/Research Board.canvas",
-            CANVAS_SOURCE.to_owned(),
+            checked_out_text(CANVAS_SOURCE),
             Some("fixture-room"),
             SourceFormat::Canvas,
         ),
