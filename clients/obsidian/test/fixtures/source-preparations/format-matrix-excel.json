@@ -1,0 +1,74 @@
+{
+  "schema_version": 11,
+  "source_key": "e9c0dc187ae4bfc8c0582974478233c3aab9aa2fe6e2d545b33e9889ab417129",
+  "vault_id": "golden-vault",
+  "room": "fixture-room",
+  "path": "Format Matrix/meadowstone-northway.xlsx",
+  "format": "excel",
+  "extraction_profile": "portable",
+  "coverage": "indexed-complete",
+  "content_hash": "67d61df5fc2594a3556941e28b0ef224338d983ca1258e9cc62be80d49b2477d",
+  "byte_length": 1859,
+  "mtime": 1785253671659,
+  "mtime_nanos": "1785253671659123456",
+  "retrieval": {
+    "filename": "meadowstone-northway.xlsx",
+    "stem": "meadowstone-northway",
+    "aliases": []
+  },
+  "normalized_exact": {
+    "filename": "meadowstone-northway.xlsx",
+    "stem": "meadowstone-northway",
+    "aliases": [],
+    "title": null
+  },
+  "frontmatter": {},
+  "chunks": [
+    {
+      "chunk": {
+        "chunk_id": "11a6b4b054ed7539ebb80faee186653a66d779b305c144c4f9473448995e680c",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/meadowstone-northway.xlsx",
+        "heading_path": [
+          "Ledger"
+        ],
+        "content": "Ledger",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "67d61df5fc2594a3556941e28b0ef224338d983ca1258e9cc62be80d49b2477d",
+        "chunking_version": 2
+      },
+      "heading_text": "Ledger",
+      "normalized_heading": "ledger",
+      "technical_identifiers": []
+    },
+    {
+      "chunk": {
+        "chunk_id": "363015822d2ec173c87e6c2c5fb2cad11ce6c7226d752e6e7d57e4390ebad19c",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/meadowstone-northway.xlsx",
+        "heading_path": [
+          "Ledger"
+        ],
+        "content": "Compact neutral spreadsheet body.",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "67d61df5fc2594a3556941e28b0ef224338d983ca1258e9cc62be80d49b2477d",
+        "chunking_version": 2
+      },
+      "heading_text": "Ledger",
+      "normalized_heading": "ledger",
+      "technical_identifiers": [],
+      "source_locator": {
+        "kind": "excel_cell",
+        "sheet": "Ledger",
+        "cell": "A1"
+      }
+    }
+  ],
+  "kind": "indexed"
+}

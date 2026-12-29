@@ -17,11 +17,12 @@ const TOKEN_B = "B".repeat(43);
 function mockTransport(
   status: number,
   responseBody: unknown,
+  responseHeaders: Record<string, string> = {},
 ): { transport: Transport; calls: Call[] } {
   const calls: Call[] = [];
   const transport: Transport = async (options) => {
     calls.push(options);
-    return { status, text: JSON.stringify(responseBody) };
+    return { status, text: JSON.stringify(responseBody), headers: responseHeaders };
   };
   return { transport, calls };
 }
@@ -61,6 +62,59 @@ describe("KwiryClient.search", () => {
     expect(JSON.parse(call.body!)).toEqual({ q: "query", mode: "hybrid", limit: 20 });
   });
 
+  it("reads closed field-policy headers without widening the frozen response body", async () => {
+    const { transport } = mockTransport(200, {
+      hits: [HIT],
+      next_cursor: null,
+      extraction_policy_fingerprint: "a".repeat(64),
+    }, {
+      "X-Kwiry-Lexical-Profile": "lexical-v2",
+      "X-Kwiry-Field-Scope": "name",
+      "X-Kwiry-Field-Emphasis": "title",
+      "X-Kwiry-Lexical-Match-Quality": "partial_only",
+    });
+    await expect(client(transport).searchWithPolicy({
+      q: "in:name >title query",
+      mode: "lexical",
+    })).resolves.toMatchObject({
+      queryPolicy: {
+        lexical_profile: "lexical-v2",
+        scope: "name",
+        emphasis: "title",
+      },
+      lexicalMatchQuality: "partial_only",
+      response: { hits: [{ chunk_id: "c1" }] },
+    });
+  });
+
+  it("rejects partial or unknown field-policy headers", async () => {
+    const { transport } = mockTransport(200, { hits: [], next_cursor: null }, {
+      "x-kwiry-lexical-profile": "lexical-v2",
+    });
+    const error = await client(transport)
+      .searchWithPolicy({ q: "query", mode: "lexical" })
+      .catch((caught) => caught);
+    expect(error).toBeInstanceOf(KwiryApiError);
+    expect(error.code).toBe("invalid_response");
+  });
+
+  it("rejects lexical match-quality values outside the closed header vocabulary", async () => {
+    const { transport } = mockTransport(200, { hits: [], next_cursor: null }, {
+      "x-kwiry-lexical-match-quality": "best_effort",
+    });
+    const error = await client(transport)
+      .searchWithPolicy({ q: "query", mode: "lexical" })
+      .catch((caught) => caught);
+    expect(error).toBeInstanceOf(KwiryApiError);
+    expect(error.code).toBe("invalid_response");
+  });
+
+  it("leaves lexical match quality unavailable when an older daemon omits the header", async () => {
+    const { transport } = mockTransport(200, { hits: [], next_cursor: null });
+    await expect(client(transport).searchWithPolicy({ q: "query", mode: "lexical" }))
+      .resolves.toMatchObject({ lexicalMatchQuality: null });
+  });
+
   it("reads the token provider fresh for every authenticated request", async () => {
     const { transport, calls } = mockTransport(200, { hits: [], next_cursor: null });
     const tokens = [TOKEN_A, TOKEN_B];
@@ -84,15 +138,18 @@ describe("KwiryClient.search", () => {
     expect(JSON.parse(calls[1]!.body!).filters).toEqual({ vault_id: "notes" });
   });
 
-  it("maps daemon errors to typed safe messages without echoing private input", async () => {
+  it.each([
+    "invalid_query",
+    "invalid_field_control",
+  ])("maps %s to a typed safe message without echoing private input", async (code) => {
     const { transport } = mockTransport(400, {
-      error: { code: "invalid_query", message: "private sentinel query" },
+      error: { code, message: "private sentinel query" },
     });
     const error = await client(transport)
       .search({ q: "private sentinel query", mode: "lexical" })
       .catch((caught) => caught);
     expect(error).toBeInstanceOf(KwiryApiError);
-    expect(error.code).toBe("invalid_query");
+    expect(error.code).toBe(code);
     expect(error.message).not.toContain("sentinel");
   });
 
@@ -113,6 +170,50 @@ describe("KwiryClient.search", () => {
     const error = await client(transport)
       .search({ q: "a", mode: "lexical" })
       .catch((caught) => caught);
+    expect(error).toBeInstanceOf(KwiryApiError);
+    expect(error.code).toBe("invalid_response");
+  });
+
+  it("preserves bounded daemon heading paths exactly", async () => {
+    const headingPath = Array.from({ length: 64 }, (_, index) =>
+      index === 63 ? "h".repeat(1_024) : `h${index}`);
+    const { transport } = mockTransport(200, {
+      hits: [{ ...HIT, heading_path: headingPath }],
+      next_cursor: null,
+    });
+
+    await expect(client(transport).search({ q: "a", mode: "lexical" })).resolves.toMatchObject({
+      hits: [{ heading_path: headingPath }],
+    });
+  });
+
+  it.each([
+    ["a deep path", Array.from({ length: 65 }, (_, index) => `h${index}`)],
+    ["a long component", ["h".repeat(1_025)]],
+    ["an empty component", [""]],
+  ])("normalizes %s from a daemon to source-level navigation", async (_name, headingPath) => {
+    const { transport } = mockTransport(200, {
+      hits: [{ ...HIT, heading_path: headingPath }],
+      next_cursor: null,
+    });
+
+    await expect(client(transport).search({ q: "a", mode: "lexical" })).resolves.toMatchObject({
+      hits: [{ heading_path: [] }],
+    });
+  });
+
+  it.each([
+    ["a non-array", "Heading"],
+    ["a non-string component", ["Heading", 42]],
+  ])("rejects %s in a daemon heading path", async (_name, headingPath) => {
+    const { transport } = mockTransport(200, {
+      hits: [{ ...HIT, heading_path: headingPath }],
+      next_cursor: null,
+    });
+    const error = await client(transport)
+      .search({ q: "a", mode: "lexical" })
+      .catch((caught) => caught);
+
     expect(error).toBeInstanceOf(KwiryApiError);
     expect(error.code).toBe("invalid_response");
   });
@@ -144,8 +245,45 @@ describe("KwiryClient.search", () => {
     });
   });
 
+  it("parses an HTML hit without inventing a locator", async () => {
+    const htmlHit = {
+      ...HIT,
+      path: "site/index.htm",
+      format: "html",
+      heading_path: ["Reader heading"],
+      locator: null,
+      frontmatter: { title: "Canonical Portal" },
+    };
+    const { transport } = mockTransport(200, { hits: [htmlHit], next_cursor: null });
+    await expect(client(transport).search({ q: "portal", mode: "lexical" })).resolves.toMatchObject({
+      hits: [{
+        path: "site/index.htm",
+        format: "html",
+        locator: null,
+        frontmatter: { title: "Canonical Portal" },
+      }],
+    });
+  });
+
+  it("accepts source-bounded HTML titles beyond the exact-title ceiling", async () => {
+    const title = "x".repeat(4_097);
+    const htmlHit = {
+      ...HIT,
+      path: "site/index.html",
+      format: "html",
+      heading_path: [],
+      locator: null,
+      frontmatter: { title },
+    };
+    const { transport } = mockTransport(200, { hits: [htmlHit], next_cursor: null });
+    await expect(client(transport).search({ q: "portal", mode: "lexical" })).resolves.toMatchObject({
+      hits: [{ format: "html", frontmatter: { title } }],
+    });
+  });
+
   it.each([
     { format: "epub" },
+    { format: "html", path: "site/index.html", locator: { kind: "pdf_page", page: 1 } },
     { locator: { kind: "base_view", view: "Active" } },
     { locator: { kind: "page", page: 3 } },
     { locator: { kind: "base_view", view: "" } },

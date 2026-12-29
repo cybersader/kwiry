@@ -1,0 +1,49 @@
+{
+  "schema_version": 11,
+  "source_key": "69e8928c991a4df25a0a060853b09ffc506541b5c0cdd7da37e1c5fac95c7b51",
+  "vault_id": "golden-vault",
+  "room": "fixture-room",
+  "path": "Format Matrix/standard-source.md",
+  "format": "markdown",
+  "extraction_profile": "portable",
+  "coverage": "indexed-complete",
+  "content_hash": "2f19e24b8cf507857f941b74186189cb5f62c2665c084786eb44a7fec224befe",
+  "byte_length": 194,
+  "mtime": 1785253671659,
+  "mtime_nanos": "1785253671659123456",
+  "retrieval": {
+    "filename": "standard-source.md",
+    "stem": "standard-source",
+    "aliases": []
+  },
+  "normalized_exact": {
+    "filename": "standard-source.md",
+    "stem": "standard-source",
+    "aliases": [],
+    "title": null
+  },
+  "frontmatter": {},
+  "chunks": [
+    {
+      "chunk": {
+        "chunk_id": "b79f8f34e10589d22b6227ba6c6d5ecca6dd9bf0f11042b9c71ab8a95851c6bf",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/standard-source.md",
+        "heading_path": [
+          "Standard source"
+        ],
+        "content": "# Standard source\n\namber cedar marker\nbirch delta inlet\ncobalt elm lantern\nforest garden grove\nharbor island orchard\njuniper kestrel prairie\nlake maple quartz\nmeadow north river\noak pine summit",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "2f19e24b8cf507857f941b74186189cb5f62c2665c084786eb44a7fec224befe",
+        "chunking_version": 2
+      },
+      "heading_text": "Standard source",
+      "normalized_heading": "standard source",
+      "technical_identifiers": []
+    }
+  ],
+  "kind": "indexed"
+}

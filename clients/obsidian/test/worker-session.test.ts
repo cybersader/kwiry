@@ -8,6 +8,7 @@ import {
   INITIAL_BUILD_CHECKPOINT_IMAGE_VERSION,
   INITIAL_BUILD_CHECKPOINT_RECORD_KIND,
   INITIAL_BUILD_CHECKPOINT_RECORD_VERSION,
+  WORKER_INITIALIZE_TIMEOUT_MS,
   WORKER_PROTOCOL_VERSION,
   emptyRestoreEvictionReport,
   emptySourceFormatCounts,
@@ -63,9 +64,10 @@ function resultFor(message: WorkerRequest): WorkerResult {
     case "initialize":
       return {
         rustAbiVersion: 3,
-        sourceSchemaVersion: 9,
-        querySchemaVersion: 7,
-        matchPlanSchemaVersion: 6,
+        sourceSchemaVersion: 11,
+        querySchemaVersion: 12,
+        matchPlanSchemaVersion: 11,
+        rankSchemaVersion: 2,
         sqliteVersion: "3.53.0",
         fts5Enabled: 1,
       };
@@ -77,6 +79,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         generation: message.generation,
         documents: 0,
         chunks: 0,
+        zero_chunk_sources: 0,
         database_bytes: 0,
         database_byte_limit: 1,
         quarantined_sources: 0,
@@ -88,6 +91,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         generation: message.generation,
         documents: 0,
         chunks: 0,
+        zero_chunk_sources: 0,
         database_bytes: 0,
         database_byte_limit: 1,
         quarantined_sources: 0,
@@ -100,6 +104,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         generation: message.generation,
         documents: 0,
         chunks: 0,
+        zero_chunk_sources: 0,
         database_bytes: 0,
         database_byte_limit: 1,
         quarantined_sources: 0,
@@ -116,6 +121,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         generation: message.next_generation ?? message.generation,
         documents: message.upserts.length,
         chunks: message.upserts.length,
+        zero_chunk_sources: 0,
         database_bytes: 0,
         database_byte_limit: 1,
         quarantined_sources: 0,
@@ -168,6 +174,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         generation: message.generation,
         documents: 0,
         chunks: 0,
+        zero_chunk_sources: 0,
         database_bytes: 1,
         database_byte_limit: 2,
         quarantined_sources: 0,
@@ -202,6 +209,42 @@ function resultFor(message: WorkerRequest): WorkerResult {
           candidate_count: 0,
           candidate_limit: 512,
         },
+        lexical_match_quality: "none",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: "query",
+          scope: null,
+          emphasis: null,
+        },
+        source_generation: {
+          documents: 0,
+          chunks: 0,
+          zero_chunk_sources: 0,
+          source_format_counts: emptySourceFormatCounts(),
+        },
+        lexical_execution: {
+          schema_version: 1,
+          disposition: "empty_no_evidence",
+          evidence_probe_count: 0,
+          matched_evidence_probe_count: 0,
+          prefix_probe_count: 0,
+          prefix_expansion_count: 0,
+          planned_lane_count: 0,
+          executed_lane_count: 0,
+          zero_observation_lane_count: 0,
+          saturated_lane_count: 0,
+          observation_count: 0,
+          duplicate_observation_count: 0,
+          collection_cap_discarded_observation_count: 0,
+          unique_candidate_count: 0,
+          returned_count: 0,
+          result_limit: 20,
+          retained_candidate_truncation_count: 0,
+          candidate_limit: 512,
+          unique_candidate_limit_reached: false,
+          lane_kinds: [],
+          proof_fields: [],
+        },
       };
     case "status":
       return {
@@ -211,6 +254,7 @@ function resultFor(message: WorkerRequest): WorkerResult {
         staging_generation: null,
         documents: 0,
         chunks: 0,
+        zero_chunk_sources: 0,
         active_database_bytes: 0,
         staging_database_bytes: 0,
         database_byte_limit: 1,
@@ -472,12 +516,38 @@ describe("InPluginWorkerSession", () => {
     vi.useFakeTimers();
     try {
       const worker = new MockWorker();
-      worker.heldOperations.add("initialize");
+      worker.heldOperations.add("status");
       const session = new InPluginWorkerSession(worker, "blob:kwiry", vi.fn(), 10);
-      const pending = session.initialize("active-vault");
+      const pending = session.status();
       const rejected = expect(pending).rejects.toMatchObject({ code: "timeout" });
 
       await vi.advanceTimersByTimeAsync(11);
+
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the cold initialize its own first-signal window, not the ordinary deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const worker = new MockWorker();
+      worker.heldOperations.add("initialize");
+      const session = new InPluginWorkerSession(worker, "blob:kwiry", vi.fn(), 10);
+      let settled = false;
+      const pending = session.initialize("active-vault");
+      void pending.then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
+
+      // Field failure: a contended desktop spent more than the ordinary window
+      // booting the Worker, and the old fixed deadline killed it every time.
+      await vi.advanceTimersByTimeAsync(WORKER_INITIALIZE_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      const rejected = expect(pending).rejects.toMatchObject({ code: "timeout" });
+      await vi.advanceTimersByTimeAsync(2);
 
       await rejected;
     } finally {

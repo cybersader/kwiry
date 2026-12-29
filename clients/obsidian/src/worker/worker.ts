@@ -4,7 +4,7 @@
 
 import sqlite3InitModule from "@sqlite.org/sqlite-wasm";
 import sqliteWasmBytes from "@sqlite.org/sqlite-wasm/sqlite3.wasm";
-import rustWasmBytes from "virtual:kwiry-rust-wasm-bytes";
+import rustWasmArtifact from "virtual:kwiry-rust-wasm-artifact";
 import { createInternalD5cPreviewHandler } from "virtual:kwiry-internal-d5c-preview";
 import { createInternalPrototypeHandler } from "virtual:kwiry-internal-prototype";
 import {
@@ -16,6 +16,7 @@ import {
   SQLITE_WASM_SIZE,
 } from "virtual:kwiry-artifact-identities";
 
+import { SOURCE_PREPARATION_SCHEMA_VERSION } from "../source-formats";
 import { BlockVfsUnavailableError } from "./block-vfs";
 import {
   isD5cOwnerWorkerOperation,
@@ -31,6 +32,7 @@ import {
   MAX_INDEX_CHUNKS,
   openFts5Generation,
   openRestoredFts5Generation,
+  projectInternalLexicalTrace,
   type Fts5GenerationIndex,
   type SQLiteApi,
 } from "./fts5-index";
@@ -43,6 +45,7 @@ import {
   MAX_EXPORT_BLOB_BYTES,
   SOURCE_FORMATS,
   SOURCE_QUARANTINE_WARNING_CODE,
+  WORKER_PROGRESS_KIND,
   WORKER_PROTOCOL_VERSION,
   type BuildResult,
   type DisposeResult,
@@ -61,6 +64,7 @@ import {
   type StatusResult,
   type WorkerError,
   type WorkerOperation,
+  type WorkerProgressNotice,
   type WorkerRequest,
   type WorkerResponse,
   emptySourceFormatCounts,
@@ -122,6 +126,9 @@ let stagingPreviewEligible = false;
 let stagingRevision = 0;
 const usedGenerations = new Set<string>();
 let lastRequestId = 0;
+// The production request currently being dispatched, if any. Progress notices
+// name it so the host can re-arm its no-progress watchdog; nothing else reads it.
+let progressRequest: { id: number; operation: WorkerOperation } | null = null;
 let guards: GuardCounters | null = null;
 // Declared by the Rust adapter at initialize. A generation with no chunks
 // still has to be able to name the chunking contract its image was built
@@ -173,7 +180,7 @@ const handleInternalD5cPreviewMessage = __KWIRY_D5C_OWNER_WORKER__
 
 async function initialize(
   vaultId: string,
-  sourcePolicyHash = "c414b56f31d22f8e1fbe69f5074bc8862337d1c8ee6065b6ad0da441b4f63860",
+  sourcePolicyHash = "629adc7dd37b09cc9e452f5307199d3b5a6965fa0078f7a2b372aa397ae536a8",
   enabledFormats: readonly SourceFormat[] = SOURCE_FORMATS,
 ): Promise<InitializeResult> {
   if (state !== "cold") {
@@ -182,9 +189,30 @@ async function initialize(
   state = "initializing";
   try {
     guards = installGuards();
+    // Each boot step is reported as it completes. On a contended desktop the
+    // whole boot can take far longer than one step, and a host watchdog that
+    // sees steps completing must not kill a Worker for being slow.
+    reportProgress();
     await verifyArtifact(sqliteWasmBytes, SQLITE_WASM_SIZE, SQLITE_WASM_SHA256);
+    reportProgress();
+    let rustWasmBytes: Uint8Array;
+    if (rustWasmArtifact instanceof Uint8Array) {
+      rustWasmBytes = rustWasmArtifact;
+    } else {
+      // The decoder only handles build-verified bytes, never a damaged stream.
+      const { packed, packedSize, packedSha256, decode } = rustWasmArtifact;
+      await verifyArtifact(packed, packedSize, packedSha256);
+      reportProgress();
+      try {
+        rustWasmBytes = decode();
+      } catch {
+        throw artifactMismatch();
+      }
+    }
     await verifyArtifact(rustWasmBytes, RUST_WASM_SIZE, RUST_WASM_SHA256);
-    const rustIdentity = initializeRustAdapter();
+    reportProgress();
+    const rustIdentity = initializeRustAdapter(rustWasmBytes);
+    reportProgress();
     declaredChunkingVersion = rustIdentity.chunking_version;
     initializedVaultId = vaultId;
     initializedSourcePolicyHash = sourcePolicyHash;
@@ -211,6 +239,7 @@ async function initialize(
     } finally {
       console.warn = originalWarn;
     }
+    reportProgress();
     if (unexpectedWarnings !== 0 || !sqlite) {
       throw fixedWorkerError(
         "sqlite_init_failed",
@@ -253,6 +282,7 @@ async function initialize(
       sourceSchemaVersion: rustIdentity.source_preparation_schema_version,
       querySchemaVersion: rustIdentity.lexical_query_plan_schema_version,
       matchPlanSchemaVersion: rustIdentity.fts5_match_plan_schema_version,
+      rankSchemaVersion: rustIdentity.lexical_v2_rank_schema_version,
       sqliteVersion: "3.53.0",
       fts5Enabled: 1,
     };
@@ -315,6 +345,7 @@ async function addSourceBatch(
   try {
     const prepared = await prepareSourceBatch(sources);
     target.index.applySourceChanges(prepared.preparations, []);
+    reportProgress();
     updateQuarantinedSources(target, sources, [], prepared.quarantined);
     if (stagingIsInitialCold) {
       stagingRevision += 1;
@@ -1093,12 +1124,21 @@ function search(query: string, limit: number): SearchResult {
       limit,
       trace,
     );
-    active.index.finishInternalLexicalTrace(trace);
+    const finishedTrace = active.index.finishInternalLexicalTrace(trace);
     traceFinished = true;
     return {
       generation: active.id,
       hits: collected.hits,
       candidate_window: collected.candidate_window,
+      lexical_match_quality: collected.lexical_match_quality,
+      query_policy: {
+        profile_id: finalized.plan.profile_id,
+        query_text: finalized.plan.query_text,
+        scope: finalized.plan.scope ?? null,
+        emphasis: finalized.plan.emphasis ?? null,
+      },
+      source_generation: active.index.sourceGeneration,
+      lexical_execution: projectInternalLexicalTrace(finishedTrace),
     };
   } catch (error) {
     if (!traceFinished) {
@@ -1131,6 +1171,13 @@ function rustQueryError(error: RustAdapterError): WorkerError {
         "This explicit query is unavailable in the in-plugin backend.",
         false,
       );
+    case "invalid_field_control":
+      return fixedWorkerError(
+        "invalid_field_control",
+        "query",
+        "The query contains an invalid field control.",
+        false,
+      );
     case "invalid_query":
       return fixedWorkerError(
         "invalid_query",
@@ -1161,6 +1208,7 @@ function status(): StatusResult {
       staging_generation: null,
       documents: 0,
       chunks: 0,
+      zero_chunk_sources: 0,
       active_database_bytes: 0,
       staging_database_bytes: 0,
       database_byte_limit: DEFAULT_DATABASE_BYTE_LIMIT,
@@ -1177,6 +1225,7 @@ function status(): StatusResult {
     staging_generation: staging?.id ?? null,
     documents: active?.index.documents ?? 0,
     chunks: active?.index.chunks ?? 0,
+    zero_chunk_sources: active?.index.zeroChunkSources ?? 0,
     active_database_bytes: active?.index.databaseBytes ?? 0,
     staging_database_bytes: staging?.index.databaseBytes ?? 0,
     database_byte_limit: active?.index.databaseByteLimit
@@ -1275,6 +1324,7 @@ function generationResult(generation: Generation): BuildResult {
     generation: generation.id,
     documents: generation.index.documents,
     chunks: generation.index.chunks,
+    zero_chunk_sources: generation.index.zeroChunkSources,
     database_bytes: generation.index.databaseBytes,
     database_byte_limit: generation.index.databaseByteLimit,
     quarantined_sources: generation.quarantinedSources.size,
@@ -1311,6 +1361,10 @@ async function prepareSourceBatch(sources: readonly SourceUpsert[]): Promise<Pre
       preparations.push(await quarantinedPreparation(source));
       quarantined.set(identity, defectField);
     }
+    // One prepared source is one unit of progress. Extraction is synchronous,
+    // so a batch of slow sources (large PDFs on a slow disk) reports each one
+    // rather than going silent for the whole batch.
+    reportProgress();
   }
   return { preparations, quarantined };
 }
@@ -1338,8 +1392,8 @@ async function quarantinedPreparation(source: SourceUpsert): Promise<SourcePrepa
   const filename = descriptor.path.split("/").at(-1) ?? descriptor.path;
   const separator = filename.lastIndexOf(".");
   return {
-    schema_version: 9,
-    source_key: await sourceKey(descriptor.vault_id, descriptor.path),
+    schema_version: SOURCE_PREPARATION_SCHEMA_VERSION,
+    source_key: await sourceKey(descriptor.vault_id, descriptor.room, descriptor.path),
     vault_id: descriptor.vault_id,
     ...(descriptor.room === undefined ? {} : { room: descriptor.room }),
     path: descriptor.path,
@@ -1393,10 +1447,10 @@ function updateQuarantinedSources(
 // A later successful retry arrives with Rust's path-derived key. Reproducing
 // that contract here lets it replace the quarantine row instead of tripping the
 // index's source-key/identity conflict check.
-async function sourceKey(vaultId: string, path: string): Promise<string> {
+async function sourceKey(vaultId: string, room: string | undefined, path: string): Promise<string> {
   const encoder = new TextEncoder();
-  const parts = [encoder.encode("kwiry-source-v1\0")];
-  for (const component of [encoder.encode(vaultId), encoder.encode(path)]) {
+  const parts = [encoder.encode("kwiry-source-v2\0")];
+  for (const component of [encoder.encode(vaultId), encoder.encode(room ?? ""), encoder.encode(path)]) {
     const length = new Uint8Array(8);
     new DataView(length.buffer).setBigUint64(0, BigInt(component.byteLength), true);
     parts.push(length, component);
@@ -1523,6 +1577,26 @@ async function dispatchOwner(
   }
 }
 
+/**
+ * Posts a liveness notice for the request being dispatched. Best effort: a
+ * notice that cannot be posted only means the host watchdog is not re-armed,
+ * which is the pre-existing behaviour, never a reason to fail the request.
+ */
+function reportProgress(): void {
+  const current = progressRequest;
+  if (current === null) return;
+  try {
+    scope.postMessage({
+      version: WORKER_PROTOCOL_VERSION,
+      kind: WORKER_PROGRESS_KIND,
+      request_id: current.id,
+      operation: current.operation,
+    } satisfies WorkerProgressNotice);
+  } catch {
+    // See above.
+  }
+}
+
 async function handleMessage(event: MessageEvent<unknown>): Promise<void> {
   if (await handleInternalD5cPreviewMessage(event.data)) return;
   if (await handleInternalPrototypeMessage(event.data)) return;
@@ -1540,6 +1614,10 @@ async function handleMessage(event: MessageEvent<unknown>): Promise<void> {
     };
   } else {
     try {
+      if (!__KWIRY_D5C_OWNER_WORKER__) {
+        const production = parsed as WorkerRequest;
+        progressRequest = { id: production.id, operation: production.operation };
+      }
       const result = __KWIRY_D5C_OWNER_WORKER__
         ? await dispatchOwner(parsed as D5cOwnerWorkerRequest)
         : await dispatchProduction(parsed as WorkerRequest);
@@ -1567,6 +1645,9 @@ async function handleMessage(event: MessageEvent<unknown>): Promise<void> {
       };
     }
   }
+  // No progress may follow a response: the host treats a notice for a settled
+  // request as a protocol violation.
+  progressRequest = null;
   // Posting is itself fallible — the transfer list is the realistic source, and
   // a buffer that cannot be transferred raises DataCloneError. Left to
   // propagate, that throw escapes `handleMessage` entirely and rejects the
@@ -1676,13 +1757,13 @@ async function verifyArtifact(
   expectedSize: number,
   expectedSha256: string,
 ): Promise<void> {
-  if (bytes.byteLength !== expectedSize) {
-    throw fixedWorkerError("artifact_mismatch", "artifact", "Embedded WASM artifact mismatch.", false);
+  if (bytes.byteLength !== expectedSize || await sha256Hex(bytes.slice()) !== expectedSha256) {
+    throw artifactMismatch();
   }
-  const actual = await sha256Hex(bytes.slice());
-  if (actual !== expectedSha256) {
-    throw fixedWorkerError("artifact_mismatch", "artifact", "Embedded WASM artifact mismatch.", false);
-  }
+}
+
+function artifactMismatch(): WorkerError {
+  return fixedWorkerError("artifact_mismatch", "artifact", "Embedded WASM artifact mismatch.", false);
 }
 
 function wrapInitialBuildCheckpoint(payload: Uint8Array): Uint8Array {

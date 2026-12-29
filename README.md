@@ -17,7 +17,7 @@
 
 <p align="center">
   <strong>Local-first search for the knowledge you already own.</strong><br>
-  In the desktop sidecar profile, kwiry combines Tantivy BM25, fully offline ONNX embeddings, and RRF hybrid ranking in one Rust binary — nothing leaves your machine, and no cloud API is required. Point it at a supported source tree, not just an Obsidian vault, then search through its watching daemon, authenticated HTTP API, or BRAT-installable Obsidian client. Beta.15 also publishes an explicit **In-plugin · Lexical** profile using portable Rust plus official SQLite FTS5-WASM for desktops that cannot run a daemon. It supports multi-format extraction with Excel disabled by default and a disposable machine-local warm start. Property projection and grouped UX are published, while ranking, daily-drive, and distribution acceptance remain pending. Enterprise deployments use the separate OpenClast profile and its governed server-to-server boundary.
+  In the desktop sidecar profile, kwiry combines Tantivy BM25, fully offline ONNX embeddings, and RRF hybrid ranking in one Rust binary — nothing leaves your machine, and no cloud API is required. Point it at a supported source tree, not just an Obsidian vault, then search through its watching daemon, authenticated HTTP API, or BRAT-installable Obsidian client. The explicit **In-plugin · Lexical** profile uses portable Rust plus official SQLite FTS5-WASM for desktops that cannot run a daemon. It supports Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`); PDF and Excel are off by default, while HTML is on by default. It also provides a disposable machine-local warm start. Property projection and grouped UX are published, while ranking, daily-drive, and distribution acceptance remain pending. Enterprise deployments use the separate OpenClast profile and its governed server-to-server boundary.
 </p>
 
 ---
@@ -29,7 +29,7 @@ A single Rust binary provides:
 - **Hybrid ranking** (reciprocal rank fusion over both legs)
 - A **watching daemon** with authenticated HTTP API, incremental hash-based updates, rename/delete correctness, and boot reconciliation for offline changes
 - A **disposable index**: files are the sole source of truth; all derived state rebuilds from nothing, deterministically
-- A published **In-plugin · Lexical** Obsidian profile using portable Rust and official SQLite FTS5-WASM, with supported multi-format extraction and Excel disabled by default
+- A published **In-plugin · Lexical** Obsidian profile using portable Rust and official SQLite FTS5-WASM, with HTML supported and on by default and only PDF and Excel off by default
 
 ## Quick start
 
@@ -60,6 +60,8 @@ cargo run -p kwiry -- search "your query"
 cargo run -p kwiry -- serve --semantic
 ```
 
+This covers the daemon only. For prerequisites and the full local test set (daemon plus the Obsidian client), see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## Documentation
 
 Start with the orientation layer, then follow links to the canonical contract and delivered behavior:
@@ -72,13 +74,14 @@ Start with the orientation layer, then follow links to the canonical contract an
 - [`docs/vertical-2.md`](docs/vertical-2.md) — daemon, watcher, authentication, and incremental correctness
 - [`docs/vertical-3.md`](docs/vertical-3.md) — local semantic and hybrid search
 - [`docs/openclast-ig1.md`](docs/openclast-ig1.md) — identity-governed OpenClast lexical gateway and operator configuration
+- [`docs/checkroom.md`](docs/checkroom.md) — `kwiry checkroom`, the offline preflight that reports whether a room would receive its publication label, its reason classes, and the section and heading-path definitions
 - [`clients/obsidian/README.md`](clients/obsidian/README.md) — published Daemon and In-plugin · Lexical behavior, installation, formats, and privacy boundaries
 - [`docs/design/obsidian-lite.md`](docs/design/obsidian-lite.md) — in-plugin architecture, historical feasibility gates, published beta.15 baseline, and remaining acceptance gates
 - [`bench/fts5-wasm/README.md`](bench/fts5-wasm/README.md) — verified standalone official SQLite FTS5-WASM Gate 1 evidence and limitations
 - [`bench/fts5-wasm-obsidian-probe/README.md`](bench/fts5-wasm-obsidian-probe/README.md) — one-file Gate 2 automation, public frozen releases, field evidence, and accepted verdict
 - [`docs/roadmap/desktop-obsidian.md`](docs/roadmap/desktop-obsidian.md) — D5 status, including published property projection and grouped UX plus pending ranking/daily-drive/distribution acceptance
 
-Serve the repository documentation and logo previews without GitHub:
+Optional, maintainer-only: serve the repository documentation and logo previews without GitHub. Contributors don't need this; the tailnet modes require Tailscale.
 
 ```bash
 ./scripts/serve-docs.sh local      # localhost only
@@ -87,7 +90,9 @@ Serve the repository documentation and logo previews without GitHub:
 ./scripts/serve-docs.sh unmount    # remove only the /kwiry HTTPS mount
 ```
 
-The HTTPS mode preserves any existing Tailscale Serve root proxy and removes its `/kwiry` mount when the session exits.
+All modes serve a temporary export of the last commit's root Markdown files, `docs/`, and tracked files linked or embedded by those pages. Relative paths stay intact. Untracked and ignored files, symlinks, and unrelated source files are excluded; uncommitted edits are not shared. The export is removed when the server exits. The script requires Git, Python 3, and miniserve.
+
+Local mode binds to `127.0.0.1` only. Direct tailnet HTTP binds only to the machine's Tailscale IPv4 and IPv6 addresses where present, and refuses to start without a valid Tailscale address. HTTPS mode uses a loopback server behind Tailscale Serve, preserves any existing root proxy, and removes its `/kwiry` mount when the session exits. Tailnet access follows your Tailscale access rules; these modes do not open a listener on Wi-Fi or Ethernet addresses. Set `KWIRY_DOCS_PORT` to override port `32190`.
 
 ## Repository layout
 

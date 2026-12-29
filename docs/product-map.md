@@ -22,7 +22,8 @@ The binding version of these principles lives in [`CONTRACT.md`](../CONTRACT.md)
 Files and connector materializations
     │
     ├─ Markdown, text, and enabled supported document formats
-    ├─ Excel extraction supported but disabled by default
+    ├─ standalone HTML extraction supported and enabled by default
+    ├─ PDF and Excel extraction supported but disabled by default
     ├─ headings, links, paths, and frontmatter
     └─ future provenance and ACL sidecars
     │
@@ -36,7 +37,7 @@ Kwiry core
     └─ future authorized structural projections
     │
     ├─ desktop sidecar ── CLI, local HTTP, full Obsidian modes, future local MCP
-    ├─ in-plugin lexical ── portable Rust preparation + FTS5-WASM, published in beta.15
+    ├─ in-plugin lexical ── portable Rust preparation + FTS5-WASM
     │
     └─ OpenClast sidecar ── governed enterprise search and future agent access
 ```
@@ -47,7 +48,7 @@ Kwiry core
 
 The desktop profile is the local `kwiry` daemon and CLI, not necessarily a separate graphical application. It uses a loopback HTTP listener and a local bearer-token file. It currently supports lexical search and optional local semantic/hybrid search.
 
-The [Kwiry Search Obsidian plugin](../clients/obsidian/README.md) is a desktop client. In Daemon mode it reads the local token only when making a request and delegates indexing and ranking to the native daemon. In In-plugin · Lexical mode, portable Rust and an application-owned FTS5-WASM Worker maintain a disposable active-vault index; the presentation UI still does not invent parsing or ranking policy.
+The [Kwiry Search Obsidian plugin](../clients/obsidian/README.md) is a desktop client. In the Obsidian mobile app it is only a client of host search, which no mobile provider offers yet. In Daemon mode it reads the local token only when making a request and delegates indexing and ranking to the native daemon. In In-plugin · Lexical mode, portable Rust and an application-owned FTS5-WASM Worker maintain a disposable active-vault index; the presentation UI still does not invent parsing or ranking policy.
 
 ### OpenClast profile
 
@@ -69,7 +70,7 @@ A connector credential permits synchronization; it does not define a user's sear
 
 ### In-plugin lexical profile
 
-Beta.15 publishes the constrained desktop profile for environments where Obsidian may run but a native daemon may not. It uses portable Rust plus official SQLite FTS5-WASM, supports the published multi-format extractor set with Excel disabled by default, and never exposes semantic or hybrid modes. D5C property projection is published but excluded from lexical ranking; D5D grouped UX is published while daily-drive and distribution acceptance remain pending.
+The constrained desktop profile serves environments where Obsidian may run but a native daemon may not. It uses portable Rust plus official SQLite FTS5-WASM and supports Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`). HTML is enabled by default; PDF and Excel are the only default-off formats. The profile never exposes semantic or hybrid modes. D5C property projection is published but excluded from lexical ranking; D5D grouped UX is published while daily-drive and distribution acceptance remain pending.
 
 See [`design/obsidian-lite.md`](design/obsidian-lite.md) and [`roadmap/desktop-obsidian.md`](roadmap/desktop-obsidian.md).
 
@@ -78,6 +79,8 @@ See [`design/obsidian-lite.md`](design/obsidian-lite.md) and [`roadmap/desktop-o
 ### Lexical
 
 Lexical search matches terms, phrases, headings, filenames, aliases, and technical identifiers. Native/OpenClast use Tantivy BM25. The published in-plugin profile uses FTS5 BM25 over project-owned prepared chunks and metadata; raw scores and exact total ordering are not expected to match across engines.
+
+Shared Rust owns the bounded evidence plan and final scorecard across both engines. A fully supported ordinary query with at least two useful optional terms may declare one bounded exploratory partial-coverage pass; one optional term remains unchanged because an any-term fallback would be redundant. The pass executes only when stronger authorized lanes reach fewer than 20 distinct qualified sources. Required identifier anchors stay mandatory, and each useful optional term contributes one alternative: its canonical bounded prefix-expansion group when available, otherwise its analyzed exact form. At least one alternative must match, using one flat disjunction rather than enumerated combinations or sampled subsets. Results selected from that pass are visibly labeled as best-attempt partial matches; mixed standard/partial result windows are labeled separately. Retrieval stops before later lanes once 512 unique candidates are retained, and interactive typeahead permits at most one active backend request plus one replaceable latest pending request after a 100 ms trailing edge. Explicit syntax, required identifier anchors, authorization, mode availability, and existing candidate ceilings are not relaxed.
 
 ### Semantic
 
@@ -97,7 +100,7 @@ Desktop semantic and hybrid behavior is documented in [`vertical-3.md`](vertical
 | Semantic retrieval | Available when the local model is loaded | Planned governed gate |
 | Hybrid retrieval | Available when the local model is loaded | Planned governed gate |
 | Obsidian daemon-backed search | Available as a desktop beta | OpenClast uses its gateway instead |
-| Obsidian in-plugin lexical host | Published in beta.15; supported multi-format extraction with Excel disabled by default; owner field acceptance pending | Not an enterprise browser profile |
+| Obsidian in-plugin lexical host | Published; standalone HTML supported/on by default, PDF and Excel off by default; owner field acceptance pending | Not an enterprise browser profile |
 | Read-only MCP retrieval | Planned | Planned through governed OpenClast mediation |
 | Scoped chunk/evidence access | Planned | Planned with the same authorization context |
 | External connectors | File-tree registration today; materializers planned | Planned with ACL/resource normalization |

@@ -1,0 +1,51 @@
+{
+  "schema_version": 11,
+  "source_key": "fae40d188644da4cb975799a7f79ff2b494806504a17694057a036bfb8aebc23",
+  "vault_id": "golden-vault",
+  "room": "fixture-room",
+  "path": "Format Matrix/juniperfield-kestrelway.pdf",
+  "format": "pdf",
+  "extraction_profile": "portable",
+  "coverage": "indexed-complete",
+  "content_hash": "f071e8e9ed1949736f3dc33e7435e76386802df6ee300a9e5da07d26d1f77f15",
+  "byte_length": 641,
+  "mtime": 1785253671659,
+  "mtime_nanos": "1785253671659123456",
+  "retrieval": {
+    "filename": "juniperfield-kestrelway.pdf",
+    "stem": "juniperfield-kestrelway",
+    "aliases": []
+  },
+  "normalized_exact": {
+    "filename": "juniperfield-kestrelway.pdf",
+    "stem": "juniperfield-kestrelway",
+    "aliases": [],
+    "title": null
+  },
+  "frontmatter": {},
+  "chunks": [
+    {
+      "chunk": {
+        "chunk_id": "c4ebe74072d4ecd06839618b8dd302fcb3c664d147da00dbc88a2ec4cb3fb5af",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/juniperfield-kestrelway.pdf",
+        "heading_path": [],
+        "content": "Compact neutral PDF body.",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "f071e8e9ed1949736f3dc33e7435e76386802df6ee300a9e5da07d26d1f77f15",
+        "chunking_version": 2
+      },
+      "heading_text": "",
+      "normalized_heading": null,
+      "technical_identifiers": [],
+      "source_locator": {
+        "kind": "pdf_page",
+        "page": 1
+      }
+    }
+  ],
+  "kind": "indexed"
+}

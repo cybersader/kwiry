@@ -1,13 +1,22 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { KwiryApiError, KwiryClient, type SearchRequest, type Transport } from "../api";
+import {
+  KwiryApiError,
+  KwiryClient,
+  type DaemonLexicalMatchQuality,
+  type SearchMode,
+  type SearchRequest,
+  type Transport,
+} from "../api";
 import {
   type BackendCapabilities,
   type BackendIdentity,
   type BackendStatus,
+  type LexicalMatchQualityFacts,
   type SearchBackend,
   type SearchExecution,
+  DAEMON_HOST_UNAVAILABLE,
   KwiryBackendError,
 } from "../backend";
 import { DaemonCredentialError } from "../credentials";
@@ -19,6 +28,7 @@ export interface DaemonBackendOptions {
   currentVaultId: string | null;
   tokenProvider: () => string;
   transport: Transport;
+  hostAvailable?: boolean;
 }
 
 const LEXICAL_ONLY: BackendCapabilities = {
@@ -32,6 +42,7 @@ export class DaemonBackend implements SearchBackend {
   private readonly baseUrl: string;
   private readonly tokenProvider: () => string;
   private readonly transport: Transport;
+  private readonly hostAvailable: boolean;
   private disposed = false;
   private lastStatus: BackendStatus | null = null;
 
@@ -45,6 +56,7 @@ export class DaemonBackend implements SearchBackend {
     this.baseUrl = options.baseUrl;
     this.tokenProvider = options.tokenProvider;
     this.transport = options.transport;
+    this.hostAvailable = options.hostAvailable ?? true;
   }
 
   async initialize(): Promise<void> {
@@ -54,6 +66,7 @@ export class DaemonBackend implements SearchBackend {
   async status(): Promise<BackendStatus> {
     if (this.disposed) return this.disposedStatus();
     try {
+      this.requireHost();
       const daemon = await this.makeClient().status();
       if (this.disposed) return this.disposedStatus();
       const capabilities: BackendCapabilities = daemon.model
@@ -106,6 +119,7 @@ export class DaemonBackend implements SearchBackend {
 
   async search(request: SearchRequest): Promise<SearchExecution> {
     this.requireActive();
+    this.requireHost();
     const status = this.lastStatus ?? await this.status();
     if (!status.searchable) {
       const issue = status.issue;
@@ -128,12 +142,27 @@ export class DaemonBackend implements SearchBackend {
     }
 
     try {
-      const response = await this.makeClient().search(request);
+      const result = await this.makeClient().searchWithPolicy(request);
+      if (result.queryPolicy === null && hasLeadingFieldControl(request.q)) {
+        throw new KwiryBackendError(
+          "daemon_upgrade_required",
+          "daemon",
+          "query",
+          false,
+          "Field controls require a beta.27-compatible daemon.",
+        );
+      }
+      const response = result.response;
       this.requireActive();
       return {
         backend: this.identity,
         requestedMode: request.mode,
         effectiveMode: request.mode,
+        queryPolicy: result.queryPolicy,
+        lexicalMatchQuality: daemonLexicalMatchQuality(
+          request.mode,
+          result.lexicalMatchQuality,
+        ),
         generation: status.generation,
         candidateWindow: {
           // The frozen daemon body exposes only positive continuation evidence.
@@ -141,6 +170,12 @@ export class DaemonBackend implements SearchBackend {
           state: response.next_cursor === null ? "unknown" : "more_available",
           candidateCount: null,
           candidateLimit: null,
+        },
+        diagnostics: {
+          sourceGeneration: { availability: "unavailable" },
+          lexicalExecution: request.mode === "semantic"
+            ? { availability: "not_applicable" }
+            : { availability: "unavailable" },
         },
         response: {
           hits: response.hits.map((hit) => ({
@@ -171,6 +206,18 @@ export class DaemonBackend implements SearchBackend {
       tokenProvider: this.tokenProvider,
       transport: this.transport,
     });
+  }
+
+  private requireHost(): void {
+    if (!this.hostAvailable) {
+      throw new KwiryBackendError(
+        DAEMON_HOST_UNAVAILABLE.code,
+        "daemon",
+        "configuration",
+        DAEMON_HOST_UNAVAILABLE.recoverable,
+        DAEMON_HOST_UNAVAILABLE.safeMessage,
+      );
+    }
   }
 
   private requireActive(): void {
@@ -204,6 +251,39 @@ export class DaemonBackend implements SearchBackend {
       },
     };
   }
+}
+
+function daemonLexicalMatchQuality(
+  mode: SearchMode,
+  quality: DaemonLexicalMatchQuality | null,
+): LexicalMatchQualityFacts {
+  if (mode !== "lexical") {
+    if (quality !== null && quality !== "not_applicable") {
+      throw new KwiryBackendError(
+        "invalid_response",
+        "daemon",
+        "protocol",
+        false,
+        "Daemon returned lexical match quality for a non-lexical result.",
+      );
+    }
+    return { availability: "not_applicable" };
+  }
+  if (quality === null) return { availability: "unavailable" };
+  if (quality === "not_applicable") {
+    throw new KwiryBackendError(
+      "invalid_response",
+      "daemon",
+      "protocol",
+      false,
+      "Daemon omitted lexical match quality for a lexical result.",
+    );
+  }
+  return { availability: "available", value: quality };
+}
+
+function hasLeadingFieldControl(query: string): boolean {
+  return /^\s*(?:in:[^\s]+|>[^\s]+)/u.test(query);
 }
 
 function backendErrorFrom(error: unknown): KwiryBackendError {

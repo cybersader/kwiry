@@ -1,0 +1,83 @@
+{
+  "schema_version": 11,
+  "source_key": "70c3951b39023ce2f69465e709a5d2d24e37e661ac1fe9ee5717a7452fe82590",
+  "vault_id": "golden-vault",
+  "room": "fixture-room",
+  "path": "Format Matrix/lakewood-maplefield.excalidraw",
+  "format": "excalidraw",
+  "extraction_profile": "portable",
+  "coverage": "indexed-complete",
+  "content_hash": "60ec427da7350d0353f6105670763c784766744fd482e2467285d7c48fb798b0",
+  "byte_length": 196,
+  "mtime": 1785253671659,
+  "mtime_nanos": "1785253671659123456",
+  "retrieval": {
+    "filename": "lakewood-maplefield.excalidraw",
+    "stem": "lakewood-maplefield",
+    "aliases": []
+  },
+  "normalized_exact": {
+    "filename": "lakewood-maplefield.excalidraw",
+    "stem": "lakewood-maplefield",
+    "aliases": [],
+    "title": null
+  },
+  "frontmatter": {
+    "excalidraw": {
+      "type": "map",
+      "value": {
+        "appState": {
+          "type": "map",
+          "value": {}
+        },
+        "elements": {
+          "type": "sequence",
+          "value": [
+            {
+              "type": "map",
+              "value": {
+                "id": {
+                  "type": "string",
+                  "value": "text00000000001"
+                },
+                "type": {
+                  "type": "string",
+                  "value": "text"
+                }
+              }
+            }
+          ]
+        },
+        "type": {
+          "type": "string",
+          "value": "excalidraw"
+        },
+        "version": {
+          "type": "i64",
+          "value": "2"
+        }
+      }
+    }
+  },
+  "chunks": [
+    {
+      "chunk": {
+        "chunk_id": "31ba71a1951249306d005da43132cf349618fbcca1c1c27293fa26bff31ce3d0",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/lakewood-maplefield.excalidraw",
+        "heading_path": [],
+        "content": "Compact neutral drawing body.",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "60ec427da7350d0353f6105670763c784766744fd482e2467285d7c48fb798b0",
+        "chunking_version": 2
+      },
+      "heading_text": "",
+      "normalized_heading": null,
+      "technical_identifiers": []
+    }
+  ],
+  "kind": "indexed"
+}

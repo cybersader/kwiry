@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   RESERVED_EXCERPT_MARKERS,
   flattenExcerpt,
+  markTypedWords,
   parseExcerpt,
   sanitizeExcerptText,
 } from "../src/excerpt";
@@ -40,6 +41,24 @@ describe("parseExcerpt", () => {
     expect(parseExcerpt("just plain text")).toEqual([
       { text: "just plain text", highlighted: false },
     ]);
+  });
+});
+
+describe("markTypedWords", () => {
+  const marked = (excerpt: string, query: string) =>
+    markTypedWords(excerpt, query).map(({ text, highlighted }) => highlighted ? `[${text}]` : text).join("");
+
+  it.each([
+    ["whole words only, ignoring case", "Rope, ropes and ROPE.", "rope", "[Rope], ropes and [ROPE]."],
+    ["accents, in either form", "Caf\u00e9 or cafe\u0301 or cafe", "caf\u00e9", "[Caf\u00e9] or [cafe\u0301] or [cafe]"],
+    ["scripts that use combining marks", "यह टिप्पणी है", "टिप्पणी", "यह [टिप्पणी] है"],
+    ["a word at each end", "lark at dawn, lark", "lark", "[lark] at dawn, [lark]"],
+    ["markup as literal text", "<b>rope</b> <img src=x>", "rope", "<b>[rope]</b> <img src=x>"],
+    ["nothing typed", "a plain line", "", "a plain line"],
+    ["no typed word present", "a plain line", "rope", "a plain line"],
+  ])("marks %s", (_name, excerpt, query, expected) => {
+    expect(marked(excerpt, query)).toBe(expected);
+    expect(markTypedWords(excerpt, query).map(({ text }) => text).join("")).toBe(excerpt);
   });
 });
 

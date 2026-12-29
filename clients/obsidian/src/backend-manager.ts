@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import {
-  type BackendProfile,
+  type ManagedBackend,
+  type SearchProfile,
   type SearchBackend,
+  type HostBackend,
   KwiryBackendError,
 } from "./backend";
+import { HostSearchBackend } from "./backends/host-search-backend";
 import type {
   DiagnosticDetails,
   DiagnosticEventBuilder,
@@ -17,6 +20,7 @@ import type {
 export interface BackendFactories {
   daemon: (instanceId: string) => SearchBackend;
   in_plugin: (instanceId: string) => SearchBackend;
+  host?: (instanceId: string) => HostBackend;
 }
 
 export interface BackendManagerDiagnostics {
@@ -32,14 +36,15 @@ const NOOP_DIAGNOSTICS: BackendManagerDiagnostics = {
   capture: async (_level, _code, _details, operation) => operation({
     set: () => undefined,
     increment: () => undefined,
-    setLevel: () => undefined,
+    complete: () => undefined,
+    rejectAnnotation: () => undefined,
   }),
 };
 
 export class BackendManager {
-  private activeBackend: SearchBackend | null = null;
+  private activeBackend: ManagedBackend | null = null;
   private nextInstance = 1;
-  private activation: Promise<SearchBackend | null> = Promise.resolve(null);
+  private activation: Promise<ManagedBackend | null> = Promise.resolve(null);
   private activationEpoch = 0;
   private closed = false;
   private disposal: Promise<void> | null = null;
@@ -49,7 +54,7 @@ export class BackendManager {
     private readonly diagnostics: BackendManagerDiagnostics = NOOP_DIAGNOSTICS,
   ) {}
 
-  activate(profile: BackendProfile): Promise<SearchBackend> {
+  activate(profile: SearchProfile): Promise<ManagedBackend> {
     if (this.closed) return Promise.reject(managerDisposedError());
     const epoch = ++this.activationEpoch;
     const previousNow = this.activeBackend;
@@ -75,7 +80,9 @@ export class BackendManager {
 
       const instanceId = `${profile}-${this.nextInstance}`;
       this.nextInstance += 1;
-      const backend = this.factories[profile](instanceId);
+      const backend = profile === "host"
+        ? (this.factories.host ?? ((id) => new HostSearchBackend(id)))(instanceId)
+        : this.factories[profile](instanceId);
       this.activeBackend = backend;
       try {
         await backend.initialize();
@@ -96,8 +103,12 @@ export class BackendManager {
         throw error;
       }
       if (this.closed || epoch !== this.activationEpoch) {
-        if (this.activeBackend === backend) this.activeBackend = null;
-        await backend.dispose();
+        // Whoever cleared the active slot (dispose, deactivate or a newer
+        // activation) has already disposed this backend.
+        if (this.activeBackend === backend) {
+          this.activeBackend = null;
+          await backend.dispose();
+        }
         event.set({ outcome: "cancelled", code: "disposed" });
         throw managerDisposedError();
       }
@@ -107,7 +118,7 @@ export class BackendManager {
     return activation;
   }
 
-  async current(): Promise<SearchBackend> {
+  async current(): Promise<ManagedBackend> {
     if (this.closed) throw managerDisposedError();
     const backend = await this.activation.catch(() => this.activeBackend);
     if (this.closed) throw managerDisposedError();
@@ -121,6 +132,30 @@ export class BackendManager {
       );
     }
     return backend;
+  }
+
+  /// Stops the active backend, and any activation still in flight, without
+  /// closing the manager. Used when policy forbids the selected backend.
+  deactivate(): Promise<void> {
+    if (this.closed) return this.disposal ?? Promise.resolve();
+    const epoch = ++this.activationEpoch;
+    const active = this.activeBackend;
+    this.activeBackend = null;
+    const pending = this.activation;
+    const stopped = this.diagnostics.capture("info", "backend.dispose", {
+      activationEpoch: epoch,
+      subsystem: "backend_manager",
+      operation: "dispose",
+    }, async (event) => {
+      if (active) await active.dispose();
+      const late = await pending.catch(() => {
+        event.increment("warningCount");
+        return null;
+      });
+      if (late && late !== active) await late.dispose();
+    });
+    this.activation = stopped.then(() => null, () => null);
+    return stopped;
   }
 
   dispose(): Promise<void> {

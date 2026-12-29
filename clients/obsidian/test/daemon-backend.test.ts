@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { Transport } from "../src/api";
 import { DaemonBackend } from "../src/backends/daemon-backend";
+import { presentBackgroundIndex } from "../src/search-status-presenter";
 
 const TOKEN = "A".repeat(43);
 const SOURCE_FORMAT_COUNTS = {
@@ -64,6 +65,13 @@ const SOURCE_FORMAT_COUNTS = {
     unreadable: 0,
     quarantined: 0,
   },
+  html: {
+    "indexed-complete": 0,
+    "indexed-partial": 0,
+    "skipped-no-extractable-text": 0,
+    unreadable: 0,
+    quarantined: 0,
+  },
 };
 const STATUS = {
   state: "ready",
@@ -92,10 +100,18 @@ const HIT = {
   frontmatter: {},
 };
 
-function jsonTransport(handler: (url: string) => { status: number; body: unknown }): Transport {
+function jsonTransport(handler: (url: string) => {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+}): Transport {
   return async (options) => {
     const response = handler(options.url);
-    return { status: response.status, text: JSON.stringify(response.body) };
+    return {
+      status: response.status,
+      text: JSON.stringify(response.body),
+      headers: response.headers,
+    };
   };
 }
 
@@ -110,6 +126,39 @@ function backend(transport: Transport, tokenProvider = () => TOKEN): DaemonBacke
 }
 
 describe("DaemonBackend", () => {
+  it("explains an unsupported host without reading a token or attempting transport", async () => {
+    const tokenProvider = vi.fn(() => TOKEN);
+    const transport = vi.fn(jsonTransport(() => ({ status: 200, body: STATUS })));
+    const daemon = new DaemonBackend({
+      instanceId: "daemon-7",
+      baseUrl: "http://127.0.0.1:32189",
+      currentVaultId: "notes",
+      tokenProvider,
+      transport,
+      hostAvailable: false,
+    });
+    const safeMessage = "The daemon backend is not available in this host.";
+    const status = await daemon.status();
+    expect(status).toMatchObject({
+      identity: { profile: "daemon" },
+      phase: "unavailable",
+      searchable: false,
+      issue: { code: "daemon_host_unavailable", recoverable: false, safeMessage },
+    });
+    expect(presentBackgroundIndex(status)).toEqual({
+      state: "attention",
+      text: `${safeMessage} Choose In-plugin · Lexical to search without a daemon.`,
+    });
+    await expect(daemon.search({ q: "match", mode: "lexical" })).rejects.toMatchObject({
+      code: "daemon_host_unavailable",
+      stage: "configuration",
+      retryable: false,
+      safeMessage,
+    });
+    expect(tokenProvider).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it("maps daemon status and attaches immutable result origin", async () => {
     const transport = jsonTransport((url) => {
       if (url.endsWith("/v0/status")) {
@@ -137,6 +186,7 @@ describe("DaemonBackend", () => {
     const execution = await daemon.search({ q: "match", mode: "hybrid" });
     expect(execution.requestedMode).toBe("hybrid");
     expect(execution.effectiveMode).toBe("hybrid");
+    expect(execution.lexicalMatchQuality).toEqual({ availability: "not_applicable" });
     expect(execution.candidateWindow).toEqual({
       state: "unknown",
       candidateCount: null,
@@ -160,6 +210,77 @@ describe("DaemonBackend", () => {
     });
   });
 
+  it("carries closed field-policy facts from a beta.27 daemon", async () => {
+    const daemon = backend(jsonTransport((url) => url.endsWith("/v0/status")
+      ? {
+          status: 200,
+          body: { ...STATUS, model: { name: "model", version: "1" } },
+        }
+      : {
+          status: 200,
+          body: { hits: [HIT], next_cursor: null },
+          headers: {
+            "x-kwiry-lexical-profile": "lexical-v2",
+            "x-kwiry-field-scope": "none",
+            "x-kwiry-field-emphasis": "body",
+          },
+        }));
+    await daemon.status();
+
+    const execution = await daemon.search({ q: ">body match", mode: "hybrid" });
+    expect(execution.queryPolicy).toEqual({
+      lexical_profile: "lexical-v2",
+      scope: null,
+      emphasis: "body",
+    });
+  });
+
+  it("projects closed lexical match quality from an upgraded daemon", async () => {
+    const daemon = backend(jsonTransport((url) => url.endsWith("/v0/status")
+      ? { status: 200, body: STATUS }
+      : {
+          status: 200,
+          body: { hits: [HIT], next_cursor: null },
+          headers: { "X-Kwiry-Lexical-Match-Quality": "partial_only" },
+        }));
+    await daemon.status();
+
+    const execution = await daemon.search({ q: "match", mode: "lexical" });
+    expect(execution.lexicalMatchQuality).toEqual({
+      availability: "available",
+      value: "partial_only",
+    });
+  });
+
+  it("rejects match quality that contradicts the effective mode", async () => {
+    const daemon = backend(jsonTransport((url) => url.endsWith("/v0/status")
+      ? { status: 200, body: STATUS }
+      : {
+          status: 200,
+          body: { hits: [HIT], next_cursor: null },
+          headers: { "x-kwiry-lexical-match-quality": "not_applicable" },
+        }));
+    await daemon.status();
+
+    await expect(daemon.search({ q: "match", mode: "lexical" })).rejects.toMatchObject({
+      code: "invalid_response",
+      stage: "protocol",
+    });
+  });
+
+  it("requires a beta.27 daemon for control-bearing queries without policy headers", async () => {
+    const daemon = backend(jsonTransport((url) => url.endsWith("/v0/status")
+      ? { status: 200, body: STATUS }
+      : { status: 200, body: { hits: [HIT], next_cursor: null } }));
+    await daemon.status();
+
+    await expect(daemon.search({ q: "in:name match", mode: "lexical" }))
+      .rejects.toMatchObject({
+        code: "daemon_upgrade_required",
+        safeMessage: "Field controls require a beta.27-compatible daemon.",
+      });
+  });
+
   it("does not infer exhaustion or a total from an exact-limit response with next_cursor null", async () => {
     const exactLimitHits = Array.from({ length: 100 }, (_, index) => ({
       ...HIT,
@@ -175,6 +296,7 @@ describe("DaemonBackend", () => {
 
     const execution = await daemon.search({ q: "match", mode: "lexical", limit: 100 });
     expect(execution.response.hits).toHaveLength(100);
+    expect(execution.lexicalMatchQuality).toEqual({ availability: "unavailable" });
     expect(execution.candidateWindow).toEqual({
       state: "unknown",
       candidateCount: null,

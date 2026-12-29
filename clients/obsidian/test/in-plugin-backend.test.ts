@@ -32,6 +32,7 @@ import {
   type ExportGenerationResult,
   type InitialBuildCheckpointCursor,
   type InitialBuildCheckpointExportResult,
+  type WorkerLexicalExecution,
 } from "../src/worker/protocol";
 import { WorkerRpcError } from "../src/worker/rpc-client";
 import type { InPluginWorkerSession } from "../src/worker/session";
@@ -113,6 +114,79 @@ class FakeSource implements ActiveVaultSource {
 const CACHE_IDENTITY = "0123456789abcdef".repeat(4);
 const SOURCE_POLICY_HASH = "e".repeat(64);
 
+function oneMarkdownSourceFormatCounts() {
+  const counts = emptySourceFormatCounts();
+  counts.markdown["indexed-complete"] = 1;
+  return counts;
+}
+
+function lexicalExecution(
+  candidateCount: number,
+  returnedCount: number,
+  resultLimit: number,
+): WorkerLexicalExecution {
+  const aggregate = <K extends "lexical_all_terms_v3" | "body">(key: K) => ({
+    key,
+    planned_lane_count: 1,
+    executed_lane_count: 1,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: candidateCount,
+    added_unique_count: candidateCount,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+  });
+  return {
+    schema_version: 1,
+    disposition: "ready",
+    evidence_probe_count: 1,
+    matched_evidence_probe_count: 1,
+    prefix_probe_count: 0,
+    prefix_expansion_count: 0,
+    planned_lane_count: 1,
+    executed_lane_count: 1,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: candidateCount,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+    unique_candidate_count: candidateCount,
+    returned_count: returnedCount,
+    result_limit: resultLimit,
+    retained_candidate_truncation_count: candidateCount - returnedCount,
+    candidate_limit: 512,
+    unique_candidate_limit_reached: false,
+    lane_kinds: [aggregate("lexical_all_terms_v3")],
+    proof_fields: [aggregate("body")],
+  };
+}
+
+function emptyLexicalExecution(): WorkerLexicalExecution {
+  return {
+    schema_version: 1,
+    disposition: "empty_no_evidence",
+    evidence_probe_count: 0,
+    matched_evidence_probe_count: 0,
+    prefix_probe_count: 0,
+    prefix_expansion_count: 0,
+    planned_lane_count: 0,
+    executed_lane_count: 0,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: 0,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+    unique_candidate_count: 0,
+    returned_count: 0,
+    result_limit: 20,
+    retained_candidate_truncation_count: 0,
+    candidate_limit: 512,
+    unique_candidate_limit_reached: false,
+    lane_kinds: [],
+    proof_fields: [],
+  };
+}
+
 function cacheHit(generationId = "cached-generation"): Extract<CacheLoad, { kind: "hit" }> {
   return {
     kind: "hit",
@@ -167,6 +241,7 @@ function checkpointExportResult(
     generation,
     documents: cursor.acknowledged_prefix_sources,
     chunks: cursor.acknowledged_prefix_sources,
+    zero_chunk_sources: 0,
     database_bytes: 1,
     database_byte_limit: 1_000_000,
     quarantined_sources: 0,
@@ -337,7 +412,7 @@ function fakeSession(options: {
       : checkpointExportResult(generation, cursor)),
     restoreInitialBuildCheckpoint: vi.fn(),
     planInitialBuildCheckpointReconciliation: vi.fn(),
-    search: vi.fn(async () => {
+    search: vi.fn(async (query: string) => {
       const result = await (options.search ?? (async () => ({
         generation: "generation-1",
         hits: [{
@@ -360,6 +435,22 @@ function fakeSession(options: {
           candidate_count: 0,
           candidate_limit: 512,
         },
+        lexical_match_quality: (result as { hits: unknown[] }).hits.length > 0
+          ? "standard_only"
+          : "none",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: query,
+          scope: null,
+          emphasis: null,
+        },
+        source_generation: {
+          documents: 0,
+          chunks: 0,
+          zero_chunk_sources: 0,
+          source_format_counts: emptySourceFormatCounts(),
+        },
+        lexical_execution: emptyLexicalExecution(),
       };
     }),
     dispose: vi.fn(async () => ({ closed: true as const })),
@@ -372,6 +463,7 @@ function backend(
   sessions: InPluginWorkerSession[],
   cache?: ConstructorParameters<typeof InPluginLexicalBackend>[0]["cache"],
   onStartupObservation?: ConstructorParameters<typeof InPluginLexicalBackend>[0]["onStartupObservation"],
+  recoveryDelaysMs?: readonly number[],
 ): InPluginLexicalBackend {
   let generation = 0;
   return new InPluginLexicalBackend({
@@ -388,6 +480,7 @@ function backend(
     yieldControl: () => Promise.resolve(),
     ...(cache ? { cache: { ...cache, sourcePolicyHash: SOURCE_POLICY_HASH } } : {}),
     ...(onStartupObservation ? { onStartupObservation } : {}),
+    ...(recoveryDelaysMs ? { recoveryDelaysMs } : {}),
   });
 }
 
@@ -471,7 +564,7 @@ describe("InPluginLexicalBackend", () => {
     expect(session.beginBuild).toHaveBeenCalledTimes(1);
   });
 
-  it("publishes a path-free timeout stall while pre-ready search stays index_building", async () => {
+  it("publishes a path-free timeout stall and search reports that terminal failure", async () => {
     const source = new FakeSource();
     source.set("private-looking-name.md", "body");
     source.readSource = vi.fn(async () => ({
@@ -499,10 +592,18 @@ describe("InPluginLexicalBackend", () => {
     });
     const status = await inPlugin.status();
     expect(JSON.stringify(status)).not.toContain("private-looking-name.md");
-    await expect(inPlugin.search({ q: "query", mode: "lexical" })).rejects.toMatchObject({
-      code: "index_building",
-      safeMessage: "In-plugin lexical index is still building.",
+    // Nothing will retry a failed build on its own, so "still building" would be
+    // a false promise. The search states the failure and the way out of it.
+    const rejected = await inPlugin.search({ q: "query", mode: "lexical" })
+      .catch((error: unknown) => error);
+    expect(rejected).toMatchObject({
+      code: "vault_read_failed",
+      stage: "index",
+      retryable: false,
+      safeMessage: "The active vault could not be read completely. "
+        + "Run \u201cRebuild in-plugin lexical index\u201d from the command palette to try again.",
     });
+    expect(JSON.stringify(rejected)).not.toContain("private-looking-name.md");
   });
 
   it("publishes quarantined counts and validator fields as a degraded searchable status", async () => {
@@ -876,6 +977,53 @@ describe("InPluginLexicalBackend", () => {
     },
   );
 
+  it("rejects a schema-11 cache envelope and performs one honest whole-vault build", async () => {
+    const source = new FakeSource();
+    source.set("vault-note.md", "<title>Portal</title><p>body</p>");
+    const loaded = cacheHit();
+    (loaded.record.identity as { cache_schema_version: number }).cache_schema_version = 11;
+    const refusal = Object.assign(new Error("cache schema mismatch"), {
+      code: "cache_version_mismatch",
+    });
+    const session = fakeSession({
+      restore: async (hit) => {
+        expect(hit.record.identity.cache_schema_version).toBe(11);
+        throw refusal;
+      },
+    });
+    const store = new FakeCacheStore(loaded);
+    const inPlugin = backend(source, [session], {
+      openStore: async () => ({ kind: "available", store }),
+    });
+
+    await inPlugin.initialize();
+    await vi.waitFor(async () => {
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        phase: "ready",
+        searchable: true,
+        generation: "generation-1",
+        documents: 0,
+        dirty: false,
+        issue: {
+          code: "cache_incompatible",
+          safeMessage: "Fresh index is current; replacing the incompatible cache…",
+        },
+      });
+    });
+    expect(store.discards).toEqual(["incompatible"]);
+    expect(session.restoreGeneration).toHaveBeenCalledTimes(1);
+    expect(session.beginBuild).toHaveBeenCalledTimes(1);
+    expect(session.addSourceBatch).toHaveBeenCalledTimes(1);
+    expect(session.addSourceBatch).toHaveBeenCalledWith(
+      "generation-1",
+      [expect.objectContaining({
+        descriptor: expect.objectContaining({ path: "vault-note.md" }),
+      })],
+    );
+    expect(session.commitBuild).toHaveBeenCalledTimes(1);
+    expect(session.planReconciliation).not.toHaveBeenCalled();
+  });
+
   it.each(["internal_error", "invalid_state"] as const)(
     "reports a %s restore failure as cache-restore-unavailable and builds clean",
     async (code) => {
@@ -968,7 +1116,7 @@ describe("InPluginLexicalBackend", () => {
     }
   });
 
-  it("replaces the Worker once for uncertain final export failure and stops after a repeat", async () => {
+  it("replaces the Worker for uncertain final export failure and stops once retries are spent", async () => {
     vi.useFakeTimers();
     try {
       const source = new FakeSource();
@@ -985,7 +1133,7 @@ describe("InPluginLexicalBackend", () => {
       const inPlugin = backend(source, [failed, repeated], {
         openStore: async () => ({ kind: "available", store }),
         idleExportMs: 10_000,
-      });
+      }, undefined, [0]);
 
       await inPlugin.initialize();
       await vi.waitFor(() => expect(failed.commitBuild).toHaveBeenCalledTimes(1));
@@ -1008,7 +1156,8 @@ describe("InPluginLexicalBackend", () => {
           searchable: false,
           issue: {
             code: "worker_failed",
-            safeMessage: "In-plugin search Worker failed.",
+            safeMessage: "In-plugin search Worker stopped responding after 2 attempts. "
+              + "Run \u201cRebuild in-plugin lexical index\u201d from the command palette to try again.",
           },
         });
       });
@@ -1122,6 +1271,20 @@ describe("InPluginLexicalBackend", () => {
           candidate_count: 11,
           candidate_limit: 512,
         },
+        lexical_match_quality: "standard_only",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: "match",
+          scope: "name",
+          emphasis: null,
+        },
+        source_generation: {
+          documents: 1,
+          chunks: 1,
+          zero_chunk_sources: 0,
+          source_format_counts: oneMarkdownSourceFormatCounts(),
+        },
+        lexical_execution: lexicalExecution(11, 1, 10),
       }),
     })]);
     await inPlugin.initialize();
@@ -1129,15 +1292,44 @@ describe("InPluginLexicalBackend", () => {
       await expect(inPlugin.status()).resolves.toMatchObject({ searchable: true });
     });
 
-    const execution = await inPlugin.search({ q: "match", mode: "lexical", limit: 10 });
+    const execution = await inPlugin.search({ q: "in:name match", mode: "lexical", limit: 10 });
     expect(execution).toMatchObject({
       requestedMode: "lexical",
       effectiveMode: "lexical",
+      queryPolicy: {
+        lexical_profile: "lexical-v2",
+        scope: "name",
+        emphasis: null,
+      },
+      lexicalMatchQuality: {
+        availability: "available",
+        value: "standard_only",
+      },
       generation: "generation-1",
       candidateWindow: {
         state: "more_available",
         candidateCount: 11,
         candidateLimit: 512,
+      },
+      diagnostics: {
+        sourceGeneration: {
+          availability: "available",
+          value: {
+            documents: 1,
+            chunks: 1,
+            zero_chunk_sources: 0,
+          },
+        },
+        lexicalExecution: {
+          availability: "available",
+          value: {
+            disposition: "ready",
+            observation_count: 11,
+            unique_candidate_count: 11,
+            returned_count: 1,
+            retained_candidate_truncation_count: 10,
+          },
+        },
       },
       response: {
         hits: [{
@@ -1503,6 +1695,12 @@ describe("InPluginLexicalBackend", () => {
       "This explicit query is unavailable in the in-plugin backend.",
     ],
     [
+      "invalid_field_control",
+      "query",
+      false,
+      "The query contains an invalid field control.",
+    ],
+    [
       "invalid_query",
       "query",
       false,
@@ -1741,5 +1939,228 @@ describe("InPluginLexicalBackend", () => {
     expect(source.unsubscriptions).toBe(1);
     expect(session.forceDispose).toHaveBeenCalledTimes(1);
     await expect(inPlugin.status()).resolves.toMatchObject({ phase: "disposed" });
+  });
+});
+
+/// A Worker whose cold boot never answers in time: the shape of the field
+/// failure, where a contended desktop timed out `initialize` on every attempt.
+function stalledBootSession(): InPluginWorkerSession {
+  return fakeSession({
+    initialize: async () => {
+      throw new WorkerRpcError({
+        code: "timeout",
+        stage: "lifecycle",
+        message: "In-plugin search Worker timed out.",
+        retryable: true,
+      });
+    },
+  });
+}
+
+async function flushTimers(): Promise<void> {
+  for (let turn = 0; turn < 20; turn += 1) await vi.advanceTimersByTimeAsync(0);
+}
+
+const REBUILD_ACTION = "Run \u201cRebuild in-plugin lexical index\u201d from the command palette to try again.";
+
+describe("InPluginLexicalBackend bounded Worker recovery", () => {
+  it("retries a stalled Worker with backoff, then stops in an explicit terminal state", async () => {
+    vi.useFakeTimers();
+    try {
+      const source = new FakeSource();
+      source.set("note.md", "body");
+      const sessions = [
+        stalledBootSession(),
+        stalledBootSession(),
+        stalledBootSession(),
+        stalledBootSession(),
+      ];
+      const created = [...sessions];
+      const inPlugin = backend(source, sessions);
+
+      await inPlugin.initialize();
+      await flushTimers();
+      // The immediate retry also failed; the second retry waits instead of
+      // hammering a machine that is still overloaded.
+      expect(created[1]!.initialize).toHaveBeenCalledTimes(1);
+      expect(created[2]!.initialize).not.toHaveBeenCalled();
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        phase: "building",
+        searchable: false,
+        issue: {
+          code: "worker_recovering",
+          safeMessage: "In-plugin search Worker stopped responding; retrying in 15 s (retry 2 of 3).",
+        },
+      });
+      await expect(inPlugin.search({ q: "query", mode: "lexical" })).rejects.toMatchObject({
+        code: "worker_recovering",
+        retryable: true,
+      });
+
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(created[2]!.initialize).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await flushTimers();
+      expect(created[2]!.initialize).toHaveBeenCalledTimes(1);
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        issue: {
+          code: "worker_recovering",
+          safeMessage: "In-plugin search Worker stopped responding; retrying in 60 s (retry 3 of 3).",
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushTimers();
+      expect(created[3]!.initialize).toHaveBeenCalledTimes(1);
+      for (const session of created) expect(session.forceDispose).toHaveBeenCalled();
+
+      const terminal = await inPlugin.status();
+      expect(terminal).toMatchObject({
+        phase: "unavailable",
+        liveness: "terminated",
+        searchable: false,
+        issue: {
+          code: "worker_failed",
+          safeMessage: `In-plugin search Worker stopped responding after 4 attempts. ${REBUILD_ACTION}`,
+          recoverable: true,
+        },
+      });
+
+      // The field symptom: hours of "index_building, retryable" after the
+      // Worker had already been given up on. Search must say what happened.
+      const rejected = await inPlugin.search({ q: "query", mode: "lexical" })
+        .catch((error: unknown) => error);
+      expect(rejected).toMatchObject({
+        code: "worker_failed",
+        stage: "lifecycle",
+        retryable: false,
+        safeMessage: `In-plugin search Worker stopped responding after 4 attempts. ${REBUILD_ACTION}`,
+      });
+
+      // Nothing restarts on its own after the terminal state.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await expect(inPlugin.status()).resolves.toMatchObject({ phase: "unavailable" });
+      await inPlugin.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("becomes searchable when a backed-off retry finds the machine settled", async () => {
+    vi.useFakeTimers();
+    try {
+      const source = new FakeSource();
+      source.set("note.md", "body");
+      const inPlugin = backend(source, [stalledBootSession(), stalledBootSession(), fakeSession()]);
+
+      await inPlugin.initialize();
+      await flushTimers();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flushTimers();
+
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        phase: "ready",
+        searchable: true,
+      });
+      await expect(inPlugin.search({ q: "query", mode: "lexical" })).resolves.toMatchObject({
+        effectiveMode: "lexical",
+      });
+      await inPlugin.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a manual rebuild leave the terminal state", async () => {
+    vi.useFakeTimers();
+    try {
+      const source = new FakeSource();
+      source.set("note.md", "body");
+      const inPlugin = backend(
+        source,
+        [stalledBootSession(), stalledBootSession(), fakeSession()],
+        undefined,
+        undefined,
+        [0],
+      );
+
+      await inPlugin.initialize();
+      await flushTimers();
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        phase: "unavailable",
+        issue: { code: "worker_failed" },
+      });
+
+      await expect(inPlugin.rebuild()).resolves.toBe("scheduled");
+      await flushTimers();
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        phase: "ready",
+        searchable: true,
+      });
+      await inPlugin.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts a manual rebuild at once instead of waiting out a pending backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      const source = new FakeSource();
+      source.set("note.md", "body");
+      const replacement = fakeSession();
+      const inPlugin = backend(
+        source,
+        [stalledBootSession(), stalledBootSession(), replacement],
+        undefined,
+        undefined,
+        [0, 60_000],
+      );
+
+      await inPlugin.initialize();
+      await flushTimers();
+      await expect(inPlugin.status()).resolves.toMatchObject({
+        issue: { code: "worker_recovering" },
+      });
+
+      await expect(inPlugin.rebuild()).resolves.toBe("scheduled");
+      await flushTimers();
+      expect(replacement.initialize).toHaveBeenCalledTimes(1);
+      await expect(inPlugin.status()).resolves.toMatchObject({ phase: "ready", searchable: true });
+
+      // The cancelled backoff must not later replace the healthy Worker.
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flushTimers();
+      expect(replacement.forceDispose).not.toHaveBeenCalled();
+      await inPlugin.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending backoff on dispose", async () => {
+    vi.useFakeTimers();
+    try {
+      const source = new FakeSource();
+      const unused = fakeSession();
+      const inPlugin = backend(
+        source,
+        [stalledBootSession(), stalledBootSession(), unused],
+        undefined,
+        undefined,
+        [0, 15_000],
+      );
+
+      await inPlugin.initialize();
+      await flushTimers();
+      await inPlugin.dispose();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await flushTimers();
+
+      expect(unused.initialize).not.toHaveBeenCalled();
+      await expect(inPlugin.status()).resolves.toMatchObject({ phase: "disposed" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

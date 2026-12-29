@@ -67,7 +67,9 @@ The Gate 4 production baseline has explicit daemon/in-plugin selection, hardened
 
 ### Checkpoint B5 — active-vault lifecycle and package — Published in beta.15; owner acceptance pending
 
-Beta.15 publishes an atomic initial index and reconciles create, modify, delete, and rename events with bounded reads/queues and no partial-corpus publication. It supports the published multi-format extractor set, with Excel disabled by default. Deterministic corpora, strict aggregate evidence, lifecycle and exact-Worker tests, disposable-vault smoke, and separated candidate/publication workflows supported publication. The generated Node Worker capture meets the provisional build, warm-search, update-visibility, and event-loop targets but misses the provisional 300 MiB added-memory target; declared-reference-hardware, private real-vault, and owner field acceptance remain separate.
+Beta.15 publishes an atomic initial index and reconciles create, modify, delete, and rename events with bounded reads/queues and no partial-corpus publication. Deterministic corpora, strict aggregate evidence, lifecycle and exact-Worker tests, disposable-vault smoke, and separated candidate/publication workflows supported publication. The generated Node Worker capture meets the provisional build, warm-search, update-visibility, and event-loop targets but misses the provisional 300 MiB added-memory target; declared-reference-hardware, private real-vault, and owner field acceptance remain separate.
+
+The current extractor baseline supports Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`). HTML is enabled by default; PDF and Excel remain the only default-off formats. HTML canonical title metadata is searchable and returned without becoming an authored property or body copy; latent HTML description/chrome/hidden text remains searchable without heading or identifier boosts, and HTML carries no locator or section-link support.
 
 ### Checkpoint B6 — durable differential warm start — Published in beta.15; owner acceptance pending
 
@@ -77,15 +79,17 @@ The feasibility gate ran before protocol integration and passed: the exact offic
 
 ## D5C — relevance signals and configuration
 
-State: the open-property projection foundation is published in beta.15. Properties remain excluded from ordinary lexical eligibility, scoring, and ranking; ranking semantics and changed ordering remain separately owner-reviewed.
+State: the open-property projection foundation is published in beta.15. The owner-approved 2026-08-24 amendment accepts the bounded `lexical-v2` text-evidence profile and simple field controls for beta.27; properties remain excluded from ordinary lexical eligibility, scoring, and ranking.
 
 ### C1 — recency
 
 Choose a testable decay model and protect canonical older notes from disappearing merely because they are old. No recency source, decay, default, or ranking effect is accepted yet.
 
-### C2 — properties
+### C2 — properties and field controls
 
-Preserve the complete recursive typed property bag and durable Tantivy/SQLite projections by default as disposable derived state. Ordinary lexical search does not yet read the bag for eligibility or scoring. Open-default projection does not authorize unrestricted search or ranking exposure of private metadata. Separately resolve bounded field scopes, exact/range/text rules, policy ownership, field weights, privacy exclusions, validation, disclosure, degradation, and rebuild semantics. No grammar, default profile, evidence contract, degradation behavior, or changed ordering is accepted yet.
+Preserve the complete recursive typed property bag and durable Tantivy/SQLite projections by default as disposable derived state. Ordinary lexical search does not read that bag for eligibility or scoring. Open-default projection does not authorize unrestricted search or ranking exposure of private metadata.
+
+Beta.27 accepts one strict leading `in:<field>` scope and one fixed leading `><field>` emphasis for `name`, `filename`, `title`, `alias`, `heading`, `tag`, and `body`. Shared Rust owns parsing, validation, closed field meanings, fixed weighting, work bounds, and ordering. Arbitrary numbers, recursive-property scope, path scope, and source-authored ranking instructions remain excluded. Lexical supports both controls; hybrid supports emphasis only on its lexical leg; semantic-only rejects them.
 
 ### C3 — folder hierarchy
 
@@ -93,9 +97,11 @@ Represent ancestor segments and depth; test root/deep priors, archive penalties,
 
 ### C4 — relevance profiles
 
-Evaluate named, versioned, judged profiles before exposing arbitrary sliders. Profile fields, weights, defaults, effective-profile disclosure, reset, migration, evidence, and deterministic fixtures remain separately owner-reviewed.
+`lexical-v2` is accepted as the default desktop, in-plugin, and OpenClast lexical profile, while `lexical-v1` remains an explicit compatibility identity. The profile uses bounded cross-lane collection and a fixed shared-Rust scorecard so strong source-identity text evidence can outrank body-only evidence. Native and portable hosts must satisfy the same judged partial orders without comparing raw engine scores. Further named profiles, arbitrary sliders, metadata signals crossing text-evidence bands, and broader configuration remain separately owner-reviewed.
 
-Query-assistance status is split: zero-result copy is implemented; field scopes remain conditionally authorized and design-gated rather than accepted as a final grammar/default; typo assistance remains prototype-only pending performance and visible-limitation evidence.
+For a fully supported ordinary query with at least two useful optional-context terms, shared Rust may declare one bounded exploratory partial-coverage pass; one optional term remains unchanged because the fallback would duplicate the standard requirement. Every identifier anchor stays mandatory. Each useful optional term contributes either the same canonical bounded prefix-expansion group used by standard lanes or, when no expansion exists, its analyzed exact form, and at least one optional alternative must match. The pass activates only when prior authorized standard lanes reach fewer than 20 distinct qualified sources and is suppressed at exactly 20. Native, in-plugin, and OpenClast execution consume the same condition, fixed threshold, and exact/prefix term partition. Later retrieval lanes stop once the fixed 512-unique-candidate window fills, without reducing the filling lane's fixed 256-row raw bound. Interactive typeahead uses a 100 ms trailing-edge scheduler with at most one active request and one replaceable latest pending request. No combinatorial subset search, explicit-syntax relaxation, authorization widening, silent mode fallback, or claimed cancellation of active synchronous Worker execution is permitted.
+
+Query-assistance status is split: zero-result copy, beta.27 field controls, and mandatory best-attempt/mixed lexical result disclosure are accepted; typo assistance remains prototype-only pending performance and visible-limitation evidence. Search status also discloses, query-free, when the fixed 100-section source-discovery response window itself comes back full — a closed fact kept independent of both the source-row limit's exact omission count and candidate-window completeness.
 
 ## D5D — daily drive and distribution
 

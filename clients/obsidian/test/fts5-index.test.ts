@@ -20,6 +20,10 @@ import {
 } from "../src/worker/fts5-index";
 import {
   CACHE_SCHEMA_VERSION,
+  LEXICAL_CANDIDATE_LIMIT,
+  MAX_LEXICAL_CANDIDATES_PER_LANE,
+  MAX_LEXICAL_OBSERVATION_COUNT,
+  MIN_STANDARD_SOURCES,
   SOURCE_FORMATS,
   type PropertyBag,
   type SourceFormat,
@@ -29,6 +33,26 @@ import type {
   PreparedPropertyValue,
   SourcePreparation,
 } from "../src/worker/rust-adapter";
+
+vi.mock("../src/worker/rust-adapter", () => ({
+  LEXICAL_V2_RANK_SCHEMA_VERSION: 2,
+  finalizeLexicalV2RankWithRust: (input: {
+    schema_version: number;
+    candidates: Array<{
+      proofs: Array<{ engine_score: number; kind: string }>;
+    }>;
+  }) => {
+    if (input.schema_version !== 2) {
+      throw new Error("unexpected lexical-v2 rank schema");
+    }
+    return {
+      ordered_candidate_ordinals: input.candidates.map((_, index) => index),
+      selected_scores: input.candidates.map((candidate) => candidate.proofs[0]?.engine_score ?? 0),
+      selected_proof_kinds: input.candidates.map((candidate) =>
+        candidate.proofs[0]?.kind ?? "all_terms"),
+    };
+  },
+}));
 
 /**
  * Opens an exported image as a real database. Nothing about the export is
@@ -157,7 +181,7 @@ function sourceAt(
   frontmatter: PropertyBag = { title, tags: ["test"] },
 ): SourcePreparation {
   return {
-    schema_version: 9,
+    schema_version: 11,
     source_key: sourceKey,
     vault_id: "active",
     path,
@@ -207,13 +231,23 @@ const matchPlan = (
     | "lexical_partial_coverage_v3" | "lexical_prefix_v3",
   matchValue: string,
 ) => ({
-  schema_version: 6 as const,
-  profile_id: "lexical-v1" as const,
+  schema_version: 11 as const,
+  profile_id: planId === "lexical_explicit_v3" ? "lexical-v1" as const : "lexical-v2" as const,
   disposition: planId === "lexical_explicit_v3" ? "explicit_bypass" as const : "ready" as const,
   max_total_candidates: 512 as const,
+  min_standard_sources: 20 as const,
   stages: [{
     ordinal: 0,
     plan_id: planId,
+    condition: "always" as const,
+    proof_field: "cross_field" as const,
+    proof_kind: planId === "lexical_exact_phrase_v3"
+      ? "phrase" as const
+      : planId === "lexical_partial_coverage_v3"
+        ? "partial_coverage" as const
+        : planId === "lexical_prefix_v3"
+          ? "prefix_assisted" as const
+          : "cross_field_all_terms" as const,
     match_value: matchValue,
     max_candidates: 256,
   }],
@@ -227,7 +261,7 @@ describe("Fts5GenerationIndex", () => {
     expect(index.documents).toBe(1);
     expect(index.chunks).toBe(1);
     expect(index.observeQuery([{
-      schema_version: 6,
+      schema_version: 11,
       plan_id: "identifier_metadata_v3",
       match_value: "{filename stem aliases title heading_text} : (\"quasar\")",
     }]).identifier_probe_matched).toBe(true);
@@ -249,6 +283,94 @@ describe("Fts5GenerationIndex", () => {
       coverage: "indexed-complete",
       locator: null,
     });
+  });
+
+  it("keeps structurally valid heading paths durable and bounds only published navigation", () => {
+    const cases = [
+      {
+        sourceKey: "bounded-component",
+        chunkId: "chunk-bounded-component",
+        term: "amberwave",
+        headingPath: ["h".repeat(1_024)],
+        expectedPath: ["h".repeat(1_024)],
+      },
+      {
+        sourceKey: "bounded-depth",
+        chunkId: "chunk-bounded-depth",
+        term: "briskfern",
+        headingPath: Array.from({ length: 64 }, (_, ordinal) => `h${ordinal}`),
+        expectedPath: Array.from({ length: 64 }, (_, ordinal) => `h${ordinal}`),
+      },
+      {
+        sourceKey: "long-component",
+        chunkId: "chunk-long-component",
+        term: "cinderleaf",
+        headingPath: ["h".repeat(1_025)],
+        expectedPath: [],
+      },
+      {
+        sourceKey: "deep-path",
+        chunkId: "chunk-deep-path",
+        term: "dawnmoss",
+        headingPath: Array.from({ length: 65 }, (_, ordinal) => `h${ordinal}`),
+        expectedPath: [],
+      },
+      {
+        sourceKey: "empty-component",
+        chunkId: "chunk-empty-component",
+        term: "emberroot",
+        headingPath: [""],
+        expectedPath: [],
+      },
+    ];
+
+    for (const fixture of cases) {
+      const prepared = source(
+        fixture.sourceKey,
+        fixture.chunkId,
+        `${fixture.term} body`,
+      );
+      prepared.chunks[0]!.chunk.heading_path = fixture.headingPath;
+      prepared.chunks[0]!.heading_text = fixture.headingPath.join(" ");
+      prepared.chunks[0]!.normalized_heading = normalizedFixtureExact(
+        prepared.chunks[0]!.heading_text,
+      );
+      index.replaceSource(prepared);
+
+      expect(index.search(anyPlan(fixture.term), 20)).toEqual([
+        expect.objectContaining({
+          chunk_id: fixture.chunkId,
+          heading_path: fixture.expectedPath,
+        }),
+      ]);
+    }
+
+    const image = index.exportImage(sqlite);
+    const durable = deserialize(sqlite, image);
+    try {
+      for (const fixture of cases) {
+        expect(durable.selectValue(
+          "SELECT heading_path_json FROM chunks WHERE source_key = ?",
+          [fixture.sourceKey],
+        )).toBe(JSON.stringify(fixture.headingPath));
+      }
+    } finally {
+      durable.close();
+    }
+
+    const restored = openRestoredFts5Generation(sqlite, image, cases.length);
+    try {
+      for (const fixture of cases) {
+        expect(restored.search(anyPlan(fixture.term), 20)).toEqual([
+          expect.objectContaining({
+            chunk_id: fixture.chunkId,
+            heading_path: fixture.expectedPath,
+          }),
+        ]);
+      }
+    } finally {
+      restored.close();
+    }
   });
 
   it("ranks Excel formula text by the same text-evidence rules as every format", () => {
@@ -292,6 +414,105 @@ describe("Fts5GenerationIndex", () => {
     expect(hits.slice(0, -1).map((hit) => hit.chunk_id)).toEqual(latentChunkIds);
     // Primary is searchable and scored by the same rules, just weaker here.
     expect(hits[hits.length - 1]!.score).toBeLessThan(latentScores[0]!);
+  });
+
+  it("projects a title-only HTML carrier through canonical title lanes without authored properties", () => {
+    const db = new sqlite.oo1.DB(":memory:", "c");
+    const scoped = new Fts5GenerationIndex(db);
+    try {
+      const html = sourceAt(
+        "portal",
+        "site/index.html",
+        `00${"a".repeat(62)}`,
+        "",
+        "Canonical Portal",
+        {},
+      );
+      html.format = "html";
+      html.retrieval = { filename: "index.html", stem: "index", aliases: [] };
+      html.normalized_exact = {
+        filename: "index.html",
+        stem: "index",
+        aliases: [],
+        title: "canonical portal",
+      };
+      html.canonical_frontmatter = { title: "Canonical Portal" };
+      html.chunks[0]!.chunk.heading_path = [];
+      html.chunks[0]!.heading_text = "";
+      html.chunks[0]!.normalized_heading = null;
+      html.chunks[0]!.chunk.frontmatter = {};
+      scoped.replaceSource(html);
+
+      const hits = scoped.search(anyPlan("canonical"), 20);
+      expect(hits).toEqual([expect.objectContaining({
+        path: "site/index.html",
+        format: "html",
+        locator: null,
+        excerpt: "",
+        frontmatter: { title: "Canonical Portal" },
+      })]);
+      expect(db.selectValue("SELECT title_text FROM sources WHERE source_key = 'portal'"))
+        .toBe("Canonical Portal");
+      expect(db.selectValue("SELECT frontmatter_json FROM chunks WHERE source_key = 'portal'"))
+        .toBe('{"title":"Canonical Portal"}');
+      expect(db.selectValue("SELECT content FROM chunks WHERE source_key = 'portal'"))
+        .toBe("");
+      expect(db.selectValue("SELECT count(*) FROM source_properties WHERE source_key = 'portal'"))
+        .toBe(0);
+
+      const restored = openRestoredFts5Generation(sqlite, scoped.exportImage(sqlite), 1);
+      try {
+        expect(restored.search(anyPlan("portal"), 20)).toEqual([expect.objectContaining({
+          format: "html",
+          frontmatter: { title: "Canonical Portal" },
+          excerpt: "",
+        })]);
+        restored.assertIntegrity();
+      } finally {
+        restored.close();
+      }
+    } finally {
+      scoped.close();
+    }
+  });
+
+  it("restores HTML canonical titles whose exact projection is intentionally absent", () => {
+    const title = "x".repeat(4_097);
+    const html = sourceAt(
+      "long-title",
+      "site/long-title.html",
+      `00${"b".repeat(62)}`,
+      "",
+      title,
+      {},
+    );
+    html.format = "html";
+    html.retrieval = { filename: "long-title.html", stem: "long-title", aliases: [] };
+    html.normalized_exact = {
+      filename: "long-title.html",
+      stem: "long-title",
+      aliases: [],
+      title: null,
+    };
+    html.canonical_frontmatter = { title };
+    html.chunks[0]!.chunk.heading_path = [];
+    html.chunks[0]!.heading_text = "";
+    html.chunks[0]!.normalized_heading = null;
+    html.chunks[0]!.chunk.frontmatter = {};
+    index.replaceSource(html);
+
+    const restored = openRestoredFts5Generation(sqlite, index.exportImage(sqlite), 1);
+    try {
+      expect(restored.search(anyPlan("long-title"), 20)).toEqual([
+        expect.objectContaining({
+          format: "html",
+          frontmatter: { title },
+        }),
+      ]);
+      expect(() => restored.assertIntegrity()).not.toThrow();
+    } finally {
+      restored.close();
+    }
   });
 
   it("hydrates Base format, coverage, locator, excerpt, and status counts after ranking", () => {
@@ -423,12 +644,13 @@ describe("Fts5GenerationIndex", () => {
     index.applySourceChanges([gamma, beta, alpha], []);
 
     expect(index.observeQuery([{
-      schema_version: 6,
+      schema_version: 11,
       plan_id: "term_support_v3",
       probe_id: 0,
       term_index: 0,
       exact_identifier: "rfc 9110",
       prefix_pattern: null,
+      prefix_fields: [],
       prefix_stem: null,
       max_prefix_expansions: 16,
       max_prefix_expansion_scan: 256,
@@ -436,13 +658,17 @@ describe("Fts5GenerationIndex", () => {
     }]).term_support[0]?.document_frequency).toBe(1);
 
     const combined = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_all_terms_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "cross_field_all_terms",
         match_value: "{content} : (\"cache\")",
         required_identifiers: ["rfc 9110", "cve-2026-1234"],
         max_candidates: 256,
@@ -451,13 +677,17 @@ describe("Fts5GenerationIndex", () => {
     expect(combined.map((hit) => hit.chunk_id)).toEqual(["chunk-beta"]);
 
     const identifierOnly = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_partial_coverage_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "partial_coverage",
         required_identifiers: ["rfc 9110", "cve-2026-1234"],
         max_candidates: 256,
       }],
@@ -548,13 +778,17 @@ describe("Fts5GenerationIndex", () => {
 
     for (const exactValue of prepared.chunks[0]!.technical_identifiers) {
       const hits = index.search({
-        schema_version: 6,
-        profile_id: "lexical-v1",
+        schema_version: 11,
+        profile_id: "lexical-v2",
         disposition: "ready",
         max_total_candidates: 512,
+        min_standard_sources: 20,
         stages: [{
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
           exact_value: exactValue,
           max_candidates: 256,
         }],
@@ -567,20 +801,27 @@ describe("Fts5GenerationIndex", () => {
     index.replaceSource(source("exact", "chunk-exact", "ordinary body", "Quasar Guide"));
     index.replaceSource(source("phrase", "chunk-phrase", "quasar guide quasar guide quasar guide"));
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [
         {
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
           exact_value: "quasar guide",
           max_candidates: 256,
         },
         {
           ordinal: 1,
           plan_id: "lexical_exact_phrase_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "phrase",
           match_value: "{filename stem aliases title heading_text content} : \"quasar guide\"",
           max_candidates: 256,
         },
@@ -623,13 +864,17 @@ describe("Fts5GenerationIndex", () => {
     ));
 
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
         exact_value: "résumé cache",
         max_candidates: 256,
       }],
@@ -649,13 +894,17 @@ describe("Fts5GenerationIndex", () => {
     ));
 
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
         exact_value: `${prefix}y`,
         max_candidates: 256,
       }],
@@ -684,13 +933,17 @@ describe("Fts5GenerationIndex", () => {
       expect(db.selectValue("SELECT count(*) FROM source_exact_aliases")).toBe(1);
       expect(db.selectValue("SELECT count(*) FROM chunk_exact_identifier_fts_docsize")).toBe(1);
       const exactPlan = (value: string) => ({
-        schema_version: 6 as const,
-        profile_id: "lexical-v1" as const,
+        schema_version: 11 as const,
+        profile_id: "lexical-v2" as const,
         disposition: "ready" as const,
         max_total_candidates: 512 as const,
+        min_standard_sources: 20 as const,
         stages: [{
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3" as const,
+          condition: "always" as const,
+          proof_field: "cross_field" as const,
+          proof_kind: "exact" as const,
           exact_value: value,
           max_candidates: 256,
         }],
@@ -788,13 +1041,17 @@ describe("Fts5GenerationIndex", () => {
     index.replaceSource(source("needle-exact", "chunk-needle-exact", "ordinary body", "Needle Signal"));
 
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
         exact_value: "needle signal",
         max_candidates: 256,
       }],
@@ -822,23 +1079,33 @@ describe("Fts5GenerationIndex", () => {
     }
 
     const plan = {
-      schema_version: 6 as const,
-      profile_id: "lexical-v1" as const,
+      schema_version: 11 as const,
+      profile_id: "lexical-v2" as const,
       disposition: "ready" as const,
       max_total_candidates: 512 as const,
+      min_standard_sources: 20 as const,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_prefix_metadata_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "prefix_assisted" as const,
         match_value: "{filename stem aliases title} : (\"orchard\" AND \"adoption\")",
         max_candidates: 256,
       }, {
         ordinal: 1,
         plan_id: "lexical_prefix_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "prefix_assisted" as const,
         match_value: "\"orchard\" AND \"adoption\"",
         max_candidates: 256,
       }, {
         ordinal: 2,
         plan_id: "lexical_partial_coverage_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "partial_coverage" as const,
         match_value: "\"orchard\"",
         max_candidates: 256,
       }],
@@ -848,12 +1115,13 @@ describe("Fts5GenerationIndex", () => {
     const summary = index.finishInternalLexicalTrace(trace);
 
     expect(result.hits).toHaveLength(8);
+    expect(result.lexical_match_quality).toBe("mixed");
     expect(result.hits[0]?.chunk_id).toBe("chunk-orchard-adoption");
     expect(result.hits.slice(1).every((hit) => hit.chunk_id.startsWith("chunk-orchard-decoy-")))
       .toBe(true);
     expect(result.candidate_window).toEqual({
       state: "more_available",
-      candidate_count: 27,
+      candidate_count: 25,
       candidate_limit: 512,
     });
     expect(summary.stages.map((stage) => stage.kind)).toEqual([
@@ -864,7 +1132,225 @@ describe("Fts5GenerationIndex", () => {
     // The title-scoped half reaches the target first; the text half then
     // re-finds it and contributes nothing new before partial coverage runs.
     expect(summary.stages.map((stage) => stage.candidate_count)).toEqual([1, 1, 25]);
+    expect(summary).toMatchObject({
+      planned_lane_count: 3,
+      executed_lane_count: 3,
+      observation_count: 27,
+      duplicate_observation_count: 2,
+      collection_cap_discarded_observation_count: 0,
+      unique_candidate_count: 25,
+      returned_count: 8,
+      retained_candidate_truncation_count: 17,
+    });
     expect(summary.stages.every((stage) => stage.mandatory)).toBe(false);
+  });
+
+  it("supplements a standard hit with the exploratory partial lane while standard sources are sparse", () => {
+    index.replaceSource(sourceAt(
+      "complete",
+      "complete.md",
+      "chunk-complete",
+      "amberstone birchwood",
+      "Complete",
+    ));
+    index.replaceSource(sourceAt(
+      "partial",
+      "partial.md",
+      "chunk-partial",
+      "birchwood",
+      "Partial",
+    ));
+    const plan = {
+      schema_version: 11 as const,
+      profile_id: "lexical-v2" as const,
+      disposition: "ready" as const,
+      max_total_candidates: 512 as const,
+      min_standard_sources: 20 as const,
+      stages: [{
+        ordinal: 0,
+        plan_id: "lexical_all_terms_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "cross_field_all_terms" as const,
+        match_value: "\"amberstone\"",
+        max_candidates: 256,
+      }, {
+        ordinal: 1,
+        plan_id: "lexical_partial_coverage_v3" as const,
+        condition: "if_fewer_than_minimum_standard_sources" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "partial_coverage" as const,
+        match_value: "\"birchwood\"",
+        max_candidates: 256,
+      }],
+    };
+    const trace = index.beginInternalLexicalTrace(() => 0);
+    const result = index.searchWithCandidateWindow(plan, 20, trace);
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    // A single standard source is far below the fixed 20-source threshold,
+    // so the exploratory lane stays active rather than being suppressed by
+    // the first standard hit: `chunk-partial` still surfaces alongside
+    // `chunk-complete`, and the mix of standard and partial proofs makes
+    // the overall match quality `mixed`.
+    expect(result.hits.map((hit) => hit.chunk_id)).toEqual(["chunk-complete", "chunk-partial"]);
+    expect(result.lexical_match_quality).toBe("mixed");
+    expect(summary).toMatchObject({
+      planned_lane_count: 2,
+      executed_lane_count: 2,
+      unique_candidate_count: 2,
+    });
+    expect(summary.stages).toEqual([
+      expect.objectContaining({
+        kind: "lexical_all_terms_v3",
+        status: "completed",
+        output_count: 1,
+        candidate_count: 1,
+      }),
+      expect.objectContaining({
+        kind: "lexical_partial_coverage_v3",
+        status: "completed",
+        duration_ms: 0,
+        output_count: 1,
+        candidate_count: 2,
+      }),
+    ]);
+  });
+
+  it("suppresses the exploratory partial lane once standard sources reach the fixed threshold", () => {
+    for (let value = 0; value < 20; value += 1) {
+      const suffix = String(value).padStart(2, "0");
+      index.replaceSource(sourceAt(
+        `standard-${suffix}`,
+        `standard-${suffix}.md`,
+        `chunk-standard-${suffix}`,
+        "amberstone birchwood",
+        `Standard ${suffix}`,
+      ));
+    }
+    index.replaceSource(sourceAt(
+      "partial",
+      "partial.md",
+      "chunk-partial",
+      "birchwood",
+      "Partial",
+    ));
+    const plan = {
+      schema_version: 11 as const,
+      profile_id: "lexical-v2" as const,
+      disposition: "ready" as const,
+      max_total_candidates: 512 as const,
+      min_standard_sources: 20 as const,
+      stages: [{
+        ordinal: 0,
+        plan_id: "lexical_all_terms_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "cross_field_all_terms" as const,
+        match_value: "\"amberstone\"",
+        max_candidates: 256,
+      }, {
+        ordinal: 1,
+        plan_id: "lexical_partial_coverage_v3" as const,
+        condition: "if_fewer_than_minimum_standard_sources" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "partial_coverage" as const,
+        match_value: "\"birchwood\"",
+        max_candidates: 256,
+      }],
+    };
+    const trace = index.beginInternalLexicalTrace(() => 0);
+    const result = index.searchWithCandidateWindow(plan, 30, trace);
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    // Exactly 20 distinct standard sources meets the fixed threshold, so the
+    // exploratory lane is latched off: `chunk-partial` never surfaces.
+    expect(result.hits.map((hit) => hit.chunk_id)).not.toContain("chunk-partial");
+    expect(result.hits).toHaveLength(20);
+    expect(result.lexical_match_quality).toBe("standard_only");
+    expect(summary).toMatchObject({
+      planned_lane_count: 2,
+      executed_lane_count: 1,
+      unique_candidate_count: 20,
+    });
+    expect(summary.stages).toEqual([
+      expect.objectContaining({ kind: "lexical_all_terms_v3", status: "completed" }),
+      expect.objectContaining({
+        kind: "lexical_partial_coverage_v3",
+        status: "skipped",
+        duration_ms: 0,
+        output_count: 0,
+        candidate_count: 0,
+      }),
+    ]);
+  });
+
+  it("executes every fallback-only partial lane after standard lanes return zero", () => {
+    index.replaceSource(sourceAt(
+      "body-partial",
+      "body-partial.md",
+      "chunk-body-partial",
+      "amberstone",
+      "Body Partial",
+    ));
+    index.replaceSource(sourceAt(
+      "title-partial",
+      "title-partial.md",
+      "chunk-title-partial",
+      "ordinary body",
+      "Birchwood",
+    ));
+    const plan = {
+      schema_version: 11 as const,
+      profile_id: "lexical-v2" as const,
+      disposition: "ready" as const,
+      max_total_candidates: 512 as const,
+      min_standard_sources: 20 as const,
+      stages: [{
+        ordinal: 0,
+        plan_id: "lexical_all_terms_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "cross_field_all_terms" as const,
+        match_value: "\"unrepresentedword\"",
+        max_candidates: 256,
+      }, {
+        ordinal: 1,
+        plan_id: "lexical_partial_coverage_v3" as const,
+        condition: "if_fewer_than_minimum_standard_sources" as const,
+        proof_field: "body" as const,
+        proof_kind: "partial_coverage" as const,
+        match_value: "{content} : \"amberstone\"",
+        max_candidates: 256,
+      }, {
+        ordinal: 2,
+        plan_id: "lexical_partial_coverage_v3" as const,
+        condition: "if_fewer_than_minimum_standard_sources" as const,
+        proof_field: "title" as const,
+        proof_kind: "partial_coverage" as const,
+        match_value: "{title} : \"birchwood\"",
+        max_candidates: 256,
+      }],
+    };
+    const trace = index.beginInternalLexicalTrace(() => 0);
+    const result = index.searchWithCandidateWindow(plan, 20, trace);
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    expect(result.hits.map((hit) => hit.chunk_id).sort()).toEqual([
+      "chunk-body-partial",
+      "chunk-title-partial",
+    ]);
+    expect(result.lexical_match_quality).toBe("partial_only");
+    expect(summary).toMatchObject({
+      planned_lane_count: 3,
+      executed_lane_count: 3,
+      unique_candidate_count: 2,
+    });
+    expect(summary.lane_kinds).toContainEqual(expect.objectContaining({
+      key: "lexical_partial_coverage_v3",
+      planned_lane_count: 2,
+      executed_lane_count: 2,
+    }));
   });
 
   it("keeps a title prefix hit ahead of body-text prefix hits", () => {
@@ -887,18 +1373,25 @@ describe("Fts5GenerationIndex", () => {
     }
 
     const plan = {
-      schema_version: 6 as const,
-      profile_id: "lexical-v1" as const,
+      schema_version: 11 as const,
+      profile_id: "lexical-v2" as const,
       disposition: "ready" as const,
       max_total_candidates: 512 as const,
+      min_standard_sources: 20 as const,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_prefix_metadata_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "prefix_assisted" as const,
         match_value: "{filename stem aliases title} : (\"quarry\" AND \"zorbification\")",
         max_candidates: 256,
       }, {
         ordinal: 1,
         plan_id: "lexical_prefix_v3" as const,
+        condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "prefix_assisted" as const,
         match_value: "\"quarry\" AND \"zorbification\"",
         max_candidates: 256,
       }],
@@ -911,7 +1404,7 @@ describe("Fts5GenerationIndex", () => {
     // the metadata-scoped half of the prefix block runs first.
     expect(result.hits[0]?.chunk_id).toBe("chunk-titled-zorb");
     expect(summary.stages.map((stage) => stage.candidate_count)).toEqual([1, 25]);
-    expect(summary.stages.map((stage) => stage.output_count)).toEqual([1, 7]);
+    expect(summary.stages.map((stage) => stage.output_count)).toEqual([1, 24]);
   });
 
   it("proves an exact result limit exhausted only when the searched stage itself exhausted", () => {
@@ -954,7 +1447,7 @@ describe("Fts5GenerationIndex", () => {
     });
   });
 
-  it("closes at the unchanged 256-per-stage and 512-total candidate ceilings", () => {
+  it("reports an unknown window when a lane saturates its per-stage cap below the 512-total ceiling", () => {
     for (let value = 0; value < 256; value += 1) {
       const suffix = String(value).padStart(3, "0");
       index.replaceSource(sourceAt(
@@ -966,26 +1459,224 @@ describe("Fts5GenerationIndex", () => {
     }
     const stage = {
       plan_id: "lexical_all_terms_v3" as const,
+      condition: "always" as const,
+      proof_field: "cross_field" as const,
+      proof_kind: "cross_field_all_terms" as const,
       match_value: "\"windowcap\"",
       max_candidates: 256,
     };
 
     const result = index.searchWithCandidateWindow({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [
         { ...stage, ordinal: 0 },
         { ...stage, ordinal: 1 },
       ],
     }, 512);
     expect(result.hits).toHaveLength(256);
+    // Both identical lanes saturate their own 256-row per-stage cap, but the
+    // second lane rediscovers only duplicates, so the unique-candidate
+    // window closes at 256, well below the 512-total ceiling. A saturated
+    // lane below the total cap cannot claim the window is full (it might
+    // simply be exhausted), so the state is `unknown` rather than a false
+    // `candidate_limit_reached`.
+    expect(result.candidate_window).toEqual({
+      state: "unknown",
+      candidate_count: 256,
+      candidate_limit: 512,
+    });
+  });
+
+  it("finishes a same-kind trace, skipping a later same-kind lane once the candidate window is already full", () => {
+    const lanes = [
+      { term: "lanternstone", count: MAX_LEXICAL_CANDIDATES_PER_LANE },
+      { term: "meadowglass", count: MAX_LEXICAL_CANDIDATES_PER_LANE },
+      { term: "riverchalk", count: 1 },
+    ];
+    const sources = lanes.flatMap(({ term, count }, laneOrdinal) =>
+      Array.from({ length: count }, (_, sourceOrdinal) => {
+        const suffix = `${laneOrdinal}-${String(sourceOrdinal).padStart(3, "0")}`;
+        return sourceAt(
+          `trace-observation-${suffix}`,
+          `trace-observation-${suffix}.md`,
+          `chunk-trace-observation-${suffix}`,
+          term,
+        );
+      }));
+    index.applySourceChanges(sources, []);
+    const trace = index.beginInternalLexicalTrace(() => 0);
+
+    const result = index.searchWithCandidateWindow({
+      schema_version: 11,
+      profile_id: "lexical-v2",
+      disposition: "ready",
+      max_total_candidates: LEXICAL_CANDIDATE_LIMIT,
+      min_standard_sources: MIN_STANDARD_SOURCES,
+      stages: lanes.map(({ term }, ordinal) => ({
+        ordinal,
+        plan_id: "lexical_all_terms_v3" as const,
+      condition: "always" as const,
+        proof_field: "cross_field" as const,
+        proof_kind: "cross_field_all_terms" as const,
+        match_value: `"${term}"`,
+        max_candidates: MAX_LEXICAL_CANDIDATES_PER_LANE,
+      })),
+    }, 100, trace);
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    expect(result.hits).toHaveLength(100);
     expect(result.candidate_window).toEqual({
       state: "candidate_limit_reached",
       candidate_count: 512,
       candidate_limit: 512,
     });
+    // The first two lanes (lanternstone, meadowglass) already fill the
+    // 512-unique window exactly. The third lane (riverchalk) shares the
+    // same kind, but its SQL must never run: the window-full check now
+    // skips a later lane's retrieval entirely rather than executing it and
+    // discarding every row, so `riverchalk`'s single candidate is never
+    // observed at all.
+    expect(summary).toMatchObject({
+      observation_count: 512,
+      unique_candidate_count: 512,
+      collection_cap_discarded_observation_count: 0,
+      returned_count: 100,
+      retained_candidate_truncation_count: 412,
+      candidate_count: 512,
+      result_count: 100,
+      stage_count: 1,
+      stages: [{
+        kind: "lexical_all_terms_v3",
+        input_count: 512,
+        output_count: 512,
+        candidate_count: 512,
+      }],
+    });
+    expect(isInternalLexicalTrace(summary)).toBe(true);
+  });
+
+  it("records a later, differently-kinded lane as skipped once the candidate window is already full", () => {
+    const lanes = [
+      { term: "lanternstone", count: MAX_LEXICAL_CANDIDATES_PER_LANE },
+      { term: "meadowglass", count: MAX_LEXICAL_CANDIDATES_PER_LANE },
+    ];
+    const sources = lanes.flatMap(({ term, count }, laneOrdinal) =>
+      Array.from({ length: count }, (_, sourceOrdinal) => {
+        const suffix = `${laneOrdinal}-${String(sourceOrdinal).padStart(3, "0")}`;
+        return sourceAt(
+          `window-full-${suffix}`,
+          `window-full-${suffix}.md`,
+          `chunk-window-full-${suffix}`,
+          term,
+        );
+      }));
+    // An unrelated document reachable only through the trailing prefix
+    // lane: it must never surface, because that lane's SQL must never run
+    // once the 512-unique window is already full.
+    sources.push(sourceAt(
+      "should-never-surface",
+      "should-never-surface.md",
+      "chunk-should-never-surface",
+      "cedarcrest",
+    ));
+    index.applySourceChanges(sources, []);
+    const trace = index.beginInternalLexicalTrace(() => 0);
+
+    const result = index.searchWithCandidateWindow({
+      schema_version: 11,
+      profile_id: "lexical-v2",
+      disposition: "ready",
+      max_total_candidates: LEXICAL_CANDIDATE_LIMIT,
+      min_standard_sources: MIN_STANDARD_SOURCES,
+      stages: [
+        ...lanes.map(({ term }, ordinal) => ({
+          ordinal,
+          plan_id: "lexical_all_terms_v3" as const,
+          condition: "always" as const,
+          proof_field: "cross_field" as const,
+          proof_kind: "cross_field_all_terms" as const,
+          match_value: `"${term}"`,
+          max_candidates: MAX_LEXICAL_CANDIDATES_PER_LANE,
+        })),
+        {
+          ordinal: 2,
+          plan_id: "lexical_prefix_v3" as const,
+          condition: "always" as const,
+          proof_field: "cross_field" as const,
+          proof_kind: "prefix_assisted" as const,
+          match_value: "\"cedarcrest\"",
+          max_candidates: MAX_LEXICAL_CANDIDATES_PER_LANE,
+        },
+      ],
+    }, 100, trace);
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    expect(result.hits.map((hit) => hit.chunk_id))
+      .not.toContain("chunk-should-never-surface");
+    expect(result.hits).toHaveLength(100);
+    expect(result.candidate_window).toEqual({
+      state: "candidate_limit_reached",
+      candidate_count: 512,
+      candidate_limit: 512,
+    });
+    // The third lane is a genuinely different kind from the first two, so
+    // it gets its own trace entry: `planned` still counts it, but `executed`
+    // does not, and its retrieval SQL never ran (observed/candidate counts
+    // stay at zero) rather than running only to discard every row.
+    expect(summary).toMatchObject({
+      planned_lane_count: 3,
+      executed_lane_count: 2,
+      unique_candidate_count: 512,
+      collection_cap_discarded_observation_count: 0,
+      returned_count: 100,
+      retained_candidate_truncation_count: 412,
+      stage_count: 2,
+    });
+    expect(summary.stages).toEqual([
+      expect.objectContaining({
+        kind: "lexical_all_terms_v3",
+        status: "completed",
+        output_count: 512,
+        candidate_count: 512,
+      }),
+      expect.objectContaining({
+        kind: "lexical_prefix_v3",
+        mandatory: false,
+        status: "skipped",
+        duration_ms: 0,
+        output_count: 0,
+        candidate_count: 0,
+      }),
+    ]);
+    expect(isInternalLexicalTrace(summary)).toBe(true);
+  });
+
+  it("elides invalid private stages without changing valid public execution", () => {
+    index.replaceSource(source("trace-fallback", "chunk-trace-fallback", "stagefallback"));
+    const trace = index.beginInternalLexicalTrace(() => 0);
+    const hits = index.search(anyPlan("stagefallback"), 20, trace);
+    const firstStage = trace.stages[0];
+    expect(firstStage).toBeDefined();
+    firstStage!.candidate_count = MAX_LEXICAL_OBSERVATION_COUNT + 1;
+
+    const summary = index.finishInternalLexicalTrace(trace);
+
+    expect(hits).toHaveLength(1);
+    expect(summary).toMatchObject({
+      observation_count: 1,
+      unique_candidate_count: 1,
+      returned_count: 1,
+      candidate_count: 1,
+      result_count: 1,
+      stage_count: 0,
+      stages: [],
+    });
+    expect(isInternalLexicalTrace(summary)).toBe(true);
+    expect(index.latestInternalLexicalTrace()).toEqual(summary);
   });
 
   it("keeps exact filename and title candidates in the same metadata score tier at cutoff", () => {
@@ -1009,13 +1700,17 @@ describe("Fts5GenerationIndex", () => {
 
     const trace = index.beginInternalLexicalTrace(() => 0);
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
         exact_value: "needle.md",
         max_candidates: 256,
       }],
@@ -1073,10 +1768,11 @@ describe("Fts5GenerationIndex", () => {
   it("returns no rows for a typed no-evidence execution plan", () => {
     index.replaceSource(source("alpha", "chunk-a", "popular common document"));
     expect(index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "empty_no_evidence",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [],
     }, 20)).toEqual([]);
   });
@@ -1092,12 +1788,13 @@ describe("Fts5GenerationIndex", () => {
       { tags: ["tag-only-nebula"] },
     ));
     const observed = index.observeQuery([{
-      schema_version: 6,
+      schema_version: 11,
       plan_id: "term_support_v3",
       probe_id: 0,
       term_index: 0,
       match_value: "{filename stem aliases title heading_text content} : (\"nebula\")",
       prefix_pattern: "quasar%",
+      prefix_fields: ["filename", "stem", "aliases", "title", "heading", "tags", "content"],
       prefix_stem: "quasar",
       max_prefix_expansions: 16,
       max_prefix_expansion_scan: 256,
@@ -1117,12 +1814,13 @@ describe("Fts5GenerationIndex", () => {
     const values = [0, 1, 2, 3, 4, 5, 6, 7];
     const trace = index.beginInternalLexicalTrace(() => values.shift() ?? 7);
     index.observeQuery([{
-      schema_version: 6,
+      schema_version: 11,
       plan_id: "term_support_v3",
       probe_id: 0,
       term_index: 0,
       match_value: "{content} : (\"missing\")",
       prefix_pattern: "tracepre%",
+      prefix_fields: ["content"],
       prefix_stem: "tracepre",
       max_prefix_expansions: 16,
       max_prefix_expansion_scan: 256,
@@ -1170,25 +1868,30 @@ describe("Fts5GenerationIndex", () => {
     const values = [0, 0, 10_000, 10_000, 20_000, 20_000];
     const trace = index.beginInternalLexicalTrace(() => values.shift() ?? 20_000);
     const evidence = index.observeQuery([{
-      schema_version: 6,
+      schema_version: 11,
       plan_id: "term_support_v3",
       probe_id: 0,
       term_index: 0,
       match_value: "{content} : (\"missing\")",
       prefix_pattern: "durationpre%",
+      prefix_fields: ["content"],
       prefix_stem: "durationpre",
       max_prefix_expansions: 16,
       max_prefix_expansion_scan: 256,
       max_prefix_term_bytes: 96,
     }], trace);
     const hits = index.search({
-      schema_version: 6,
-      profile_id: "lexical-v1",
+      schema_version: 11,
+      profile_id: "lexical-v2",
       disposition: "ready",
       max_total_candidates: 512,
+      min_standard_sources: 20,
       stages: [{
         ordinal: 0,
         plan_id: "lexical_prefix_v3",
+        condition: "always",
+        proof_field: "cross_field",
+        proof_kind: "prefix_assisted",
         match_value: "{content} : (\"durationprefix00\")",
         max_candidates: 256,
       }],
@@ -1840,6 +2543,71 @@ describe("Fts5GenerationIndex", () => {
     }
   });
 
+  it("reports an indexed zero-chunk source that cannot enter filename lanes", () => {
+    const db = new sqlite.oo1.DB(":memory:", "c");
+    const scoped = new Fts5GenerationIndex(db);
+    try {
+      const empty = sourceAt(
+        "sample-briefings",
+        "Sample-Briefings.md",
+        "unused",
+        "",
+        "",
+        {},
+      );
+      empty.chunks = [];
+      empty.retrieval.stem = "Sample-Briefings";
+      scoped.replaceSource(empty);
+
+      expect(scoped.sourceGeneration).toMatchObject({
+        documents: 1,
+        chunks: 0,
+        zero_chunk_sources: 1,
+      });
+      const restored = openRestoredFts5Generation(sqlite, scoped.exportImage(sqlite), 1);
+      try {
+        expect(restored.sourceGeneration).toMatchObject({
+          documents: 1,
+          chunks: 0,
+          zero_chunk_sources: 1,
+        });
+      } finally {
+        restored.close();
+      }
+      expect(scoped.search({
+        schema_version: 11,
+        profile_id: "lexical-v2",
+        disposition: "ready",
+        max_total_candidates: 512,
+        min_standard_sources: 20,
+        stages: [{
+          ordinal: 0,
+          plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "filename",
+          proof_kind: "exact",
+          exact_value: "sample-briefings",
+          max_candidates: 256,
+        }],
+      }, 20)).toEqual([]);
+
+      scoped.replaceSource(sourceAt(
+        "sample-briefings",
+        "Sample-Briefings.md",
+        "chunk-sample",
+        "meeting notes",
+      ));
+      expect(scoped.zeroChunkSources).toBe(0);
+      scoped.replaceSource(empty);
+      expect(scoped.zeroChunkSources).toBe(1);
+
+      scoped.applySourceChanges([], [{ vault_id: "active", path: "Sample-Briefings.md" }]);
+      expect(scoped.zeroChunkSources).toBe(0);
+    } finally {
+      scoped.close();
+    }
+  });
+
   // The one skip outcome that genuinely has no hash: a source over the file
   // ceiling is refused before it is ever read.
   it("records an oversized skip with a null hash and stays counter-stable when repeated", () => {
@@ -2252,40 +3020,14 @@ describe("Fts5GenerationIndex", () => {
     }
   });
 
-  it("migrates schema 10 in place without reindexing another format", () => {
+  it("rejects an internal schema-11 image instead of migrating it in place", () => {
     index.replaceSource(source("alpha", "chunk-a", "legacyterm"));
     const legacy = mutateExportedImage(index.exportImage(sqlite), (db) => {
-      db.exec("PRAGMA writable_schema = ON");
-      db.exec(
-        "UPDATE sqlite_schema SET sql = replace(sql, ?, '') WHERE name = 'sources'",
-        { bind: [",'excel'"] },
-      );
-      db.exec("PRAGMA writable_schema = OFF");
-      db.exec("PRAGMA user_version = 10");
+      db.exec("PRAGMA user_version = 11");
     });
 
-    const restored = openRestoredFts5Generation(sqlite, legacy, 1);
-    try {
-      expect(restored.sources).toBe(1);
-      expect(restored.documents).toBe(1);
-      expect(restored.chunks).toBe(1);
-      expect(restored.search(anyPlan("legacyterm"), 20).map((hit) => hit.chunk_id))
-        .toEqual(["chunk-a"]);
-      for (const format of SOURCE_FORMATS) {
-        expect(restored.evictions.stale_identity[format]).toBe(0);
-      }
-      const migrated = deserialize(sqlite, restored.exportImage(sqlite));
-      try {
-        expect(Number(migrated.selectValue("PRAGMA user_version"))).toBe(11);
-        expect(String(migrated.selectValue(
-          "SELECT sql FROM sqlite_schema WHERE name = 'sources'",
-        ))).toContain("'excel'");
-      } finally {
-        migrated.close();
-      }
-    } finally {
-      restored.close();
-    }
+    expect(() => openRestoredFts5Generation(sqlite, legacy, 1))
+      .toThrow(CacheVersionMismatchError);
   });
 
   it("requires the durable database budget to fit inside the transport ceiling", () => {
@@ -2509,13 +3251,17 @@ describe("Fts5GenerationIndex", () => {
     const restored = openRestoredFts5Generation(sqlite, index.exportImage(sqlite), 1);
     try {
       const hits = restored.search({
-        schema_version: 6,
-        profile_id: "lexical-v1",
+        schema_version: 11,
+        profile_id: "lexical-v2",
         disposition: "ready",
         max_total_candidates: 512,
+        min_standard_sources: 20,
         stages: [{
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
           exact_value: "résumé cache",
           max_candidates: 256,
         }],
@@ -2542,13 +3288,17 @@ describe("Fts5GenerationIndex", () => {
     const restored = openRestoredFts5Generation(sqlite, index.exportImage(sqlite), 1);
     try {
       const hits = restored.search({
-        schema_version: 6,
-        profile_id: "lexical-v1",
+        schema_version: 11,
+        profile_id: "lexical-v2",
         disposition: "ready",
         max_total_candidates: 512,
+        min_standard_sources: 20,
         stages: [{
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
           exact_value: "cve-2026-1234",
           max_candidates: 256,
         }],
@@ -2738,13 +3488,17 @@ describe("Fts5GenerationIndex", () => {
     const restored = openRestoredFts5Generation(sqlite, authored, 1);
     try {
       expect(restored.search({
-        schema_version: 6,
-        profile_id: "lexical-v1",
+        schema_version: 11,
+        profile_id: "lexical-v2",
         disposition: "ready",
         max_total_candidates: 512,
+        min_standard_sources: 20,
         stages: [{
           ordinal: 0,
           plan_id: "lexical_exact_metadata_v3",
+        condition: "always",
+          proof_field: "cross_field",
+          proof_kind: "exact",
           exact_value: "rust-authored-title",
           max_candidates: 256,
         }],
@@ -2779,6 +3533,9 @@ describe("Fts5GenerationIndex", () => {
   it.each([
     ["malformed heading JSON", (db: SQLiteDatabase) => {
       db.exec("UPDATE chunks SET heading_path_json = 'not-json'");
+    }],
+    ["non-string heading component", (db: SQLiteDatabase) => {
+      db.exec("UPDATE chunks SET heading_path_json = '[\"Heading\",42]'");
     }],
     ["property JSON disagreeing with its typed projection", (db: SQLiteDatabase) => {
       db.exec("UPDATE source_properties SET value_json = '42' WHERE property_name = 'title'");

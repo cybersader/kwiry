@@ -66,8 +66,21 @@ function execution(
     },
     requestedMode: "lexical",
     effectiveMode: "lexical",
+    queryPolicy: {
+      lexical_profile: "lexical-v2",
+      scope: null,
+      emphasis: null,
+    },
+    lexicalMatchQuality: {
+      availability: "available",
+      value: hits.length === 0 ? "none" : "standard_only",
+    },
     generation: "generation-1",
     candidateWindow,
+    diagnostics: {
+      sourceGeneration: { availability: "unavailable" },
+      lexicalExecution: { availability: "unavailable" },
+    },
     response: { hits, next_cursor: null },
   };
 }
@@ -262,8 +275,9 @@ describe("groupSearchExecution", () => {
     expect(grouped.groups).toHaveLength(1);
     const group = grouped.groups[0]!;
     expect(group.source.path).toBe("papers/report.pdf");
-    // The representative is the highest-ranked hit, so opening the source row
-    // lands on the best-matching page rather than page one.
+    // The representative remains the highest-ranked preview hit. Navigation
+    // intent is decided later: source rows open generally and drilled rows use
+    // their exact page locators.
     expect(group.representative).toBe(page19);
     expect(group.sections).toEqual([page19, page4]);
     expect(group.sections.map((section) => section.locator)).toEqual([
@@ -343,6 +357,7 @@ describe("groupSearchExecution", () => {
         omittedObservedSourceCount: 0,
         sourceLimit: 1,
         candidateWindow,
+        sourceWindowSaturated: false,
       },
     });
 
@@ -360,4 +375,61 @@ describe("groupSearchExecution", () => {
       expect(() => groupSearchExecution(execution([]), sourceLimit)).toThrow(RangeError);
     },
   );
+
+  describe("sourceWindowSaturated", () => {
+    it("stays closed at 99 returned sections, one short of the fixed discovery window", () => {
+      const hits = Array.from({ length: 99 }, (_, index) =>
+        hit(`A${index + 1}`, `note-${index}.md`, { score: 99 - index }));
+
+      const grouped = groupSearchExecution(execution(hits), 100);
+
+      expect(grouped.facts.returnedSectionCount).toBe(99);
+      expect(grouped.facts.sourceWindowSaturated).toBe(false);
+    });
+
+    it("opens at exactly 100 returned sections, the fixed discovery window boundary", () => {
+      const hits = Array.from({ length: 100 }, (_, index) =>
+        hit(`A${index + 1}`, `note-${index}.md`, { score: 100 - index }));
+
+      const grouped = groupSearchExecution(execution(hits), 100);
+
+      expect(grouped.facts.returnedSectionCount).toBe(100);
+      expect(grouped.facts.sourceWindowSaturated).toBe(true);
+    });
+
+    it("stays independent of exact source-row omission and candidate-window state", () => {
+      const saturatedHits = Array.from({ length: 100 }, (_, index) =>
+        hit(`A${index + 1}`, `note-${index}.md`, { score: 100 - index }));
+      const candidateWindow: CandidateWindowFacts = {
+        state: "exhausted",
+        candidateCount: 100,
+        candidateLimit: 512,
+      };
+
+      // A tight source-row limit still reports its own exact omission count,
+      // unaffected by window saturation, and vice versa.
+      const truncated = groupSearchExecution(execution(saturatedHits, candidateWindow), 2);
+      expect(truncated.facts).toMatchObject({
+        sourceWindowSaturated: true,
+        omittedObservedSourceCount: 98,
+      });
+
+      const untruncated = groupSearchExecution(execution(saturatedHits, candidateWindow), 100);
+      expect(untruncated.facts).toMatchObject({
+        sourceWindowSaturated: true,
+        omittedObservedSourceCount: 0,
+      });
+
+      // Candidate-window completeness is passed through unchanged by
+      // whichever backend signal produced it, independent of saturation.
+      for (const state of ["exhausted", "more_available", "candidate_limit_reached", "unknown"] as const) {
+        const notSaturated = groupSearchExecution(
+          execution([hit("only", "single.md")], { state, candidateCount: 1, candidateLimit: 512 }),
+          100,
+        );
+        expect(notSaturated.facts.sourceWindowSaturated).toBe(false);
+        expect(notSaturated.facts.candidateWindow.state).toBe(state);
+      }
+    });
+  });
 });

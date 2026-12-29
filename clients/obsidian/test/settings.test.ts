@@ -7,6 +7,7 @@ import {
   SOURCE_ROW_LIMIT_SETTING_DESCRIPTION,
   SOURCE_ROW_LIMIT_SETTING_NAME,
   loadSettings,
+  storedBackendProfileChosen,
 } from "../src/settings";
 import {
   identityAfterBump,
@@ -40,6 +41,10 @@ describe("loadSettings", () => {
     expect(classifySourcePath("board.canvas")).toBe("canvas");
     expect(classifySourcePath("report.docx")).toBe("docx");
     expect(classifySourcePath("paper.PDF")).toBe("pdf");
+    expect(classifySourcePath("site/Page.HTML")).toBe("html");
+    expect(classifySourcePath("site/legacy.htm")).toBe("html");
+    expect(classifySourcePath("site/archive.html.md")).toBe("markdown");
+    expect(classifySourcePath("site/page.xhtml")).toBeNull();
     expect(classifySourcePath("../escape.md")).toBeNull();
     expect(classifySourcePath("image.png")).toBeNull();
   });
@@ -50,6 +55,41 @@ describe("loadSettings", () => {
     expect(loadSettings("garbage")).toEqual(DEFAULT_SETTINGS);
     expect(loadSettings({ backendProfile: "unknown" }).backendProfile).toBe("daemon");
   });
+
+  it("keeps the exact fresh-install defaults when the host supports the daemon", () => {
+    expect(loadSettings(null, true)).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("defaults a fresh install to in-plugin lexical when the host cannot run the daemon", () => {
+    for (const stored of [null, undefined]) {
+      expect(loadSettings(stored, false)).toEqual({ ...DEFAULT_SETTINGS, backendProfile: "in_plugin" });
+    }
+  });
+
+  it.each([true, false])("keeps saved backend choices when daemon host support is %s", (supported) => {
+    for (const backendProfile of ["daemon", "in_plugin"] as const) {
+      const stored = { backendProfile, daemonUrl: "http://127.0.0.1:9999", resultLimit: 42 };
+      expect(loadSettings(stored, supported)).toEqual({ ...DEFAULT_SETTINGS, ...stored });
+    }
+    expect(loadSettings({ resultLimit: 42 }, supported)).toEqual({ ...DEFAULT_SETTINGS, resultLimit: 42 });
+  });
+
+  it.each([
+    [null, false], [undefined, false], [{ backendProfile: "automatic", resultLimit: 7 }, false],
+    [{ backendProfile: "host" }, false], [{ backendProfile: "host", resultLimit: 20 }, true],
+    [{ backendProfile: "in_plugin" }, true], [{ resultLimit: 42 }, true],
+  ])("only an explicit choice counts as a chosen backend: %j -> %s", (stored, chosen) => {
+    expect(storedBackendProfileChosen(stored)).toBe(chosen);
+  });
+
+  it.each([[true, true, "host"], [true, false, "daemon"], [false, false, "in_plugin"], [false, true, "host"]] as const)(
+    "chooses an automatic backend from the current situation (daemon=%s, host search=%s)", (daemon, host, profile) => {
+      for (const stored of [null, { backendProfile: "automatic", resultLimit: 7 }, { backendProfile: "host" }]) {
+        expect(loadSettings(stored, daemon, host).backendProfile).toBe(profile);
+      }
+      expect(loadSettings({ backendProfile: "in_plugin", resultLimit: 7 }, daemon, host).backendProfile).toBe("in_plugin");
+    },
+  );
 
   it("migrates existing daemon settings and drops unknown keys", () => {
     const loaded = loadSettings({
@@ -133,6 +173,7 @@ describe("loadSettings", () => {
       pdf: false,
       excalidraw: true,
       excel: false,
+      html: true,
     });
     const loaded = loadSettings({
       enabledSourceFormats: {
@@ -144,6 +185,7 @@ describe("loadSettings", () => {
         pdf: true,
         excalidraw: true,
         excel: true,
+        html: false,
         unknown: false,
       },
     });
@@ -166,6 +208,7 @@ describe("loadSettings", () => {
       pdf: true,
       excalidraw: true,
       excel: true,
+      html: false,
     });
     expect(loaded.enabledSourceFormats).not.toBe(DEFAULT_SETTINGS.enabledSourceFormats);
     expect(isSourceFormatExtractable("canvas")).toBe(true);
@@ -176,17 +219,24 @@ describe("loadSettings", () => {
     expect(DEFAULT_ENABLED_SOURCE_FORMATS.pdf).toBe(false);
     expect(DEFAULT_ENABLED_SOURCE_FORMATS.excel).toBe(false);
     expect(isSourceFormatExtractable("excel")).toBe(true);
+    expect(isSourceFormatExtractable("html")).toBe(true);
+    expect(DEFAULT_ENABLED_SOURCE_FORMATS.html).toBe(true);
     expect(isSourceFormatEnabled("pdf", { ...loaded.enabledSourceFormats, pdf: false }))
       .toBe(false);
     expect(isSourceFormatEnabled("pdf", { ...loaded.enabledSourceFormats, pdf: true }))
       .toBe(true);
+    // Existing installations did not store an HTML key. Loading from defaults
+    // intentionally enables the newly admitted, low-cost format on upgrade.
+    expect(loadSettings({ enabledSourceFormats: { markdown: false } })
+      .enabledSourceFormats.html).toBe(true);
   });
 
-  it("describes every admitted format including PDF and Excel costs", () => {
+  it("describes every admitted format including HTML and default costs", () => {
     expect(IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION).toContain(
-      "DOCX, Excalidraw, PDF, and Excel are available",
+      "DOCX, Excalidraw, PDF, Excel, and standalone HTML are available",
     );
     expect(IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION).toContain("PDF and Excel are off by default");
+    expect(IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION).toContain("HTML is on by default");
     expect(IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION).not.toContain("remains unavailable");
     expect(sourceFormatDescription("canvas")).toContain("without reading referenced files");
     // Latent content is extracted but labelled, so the description must not
@@ -202,6 +252,12 @@ describe("loadSettings", () => {
     expect(sourceFormatDescription("pdf")).toContain("Encrypted documents are refused");
     expect(sourceFormatDescription("pdf")).toContain("no text at all rather than a partial");
     expect(sourceFormatDescription("pdf")).not.toContain("Unavailable");
+    expect(sourceFormatDescription("html")).toContain("standalone UTF-8 HTML reader text");
+    expect(sourceFormatDescription("html")).toContain("canonical title");
+    expect(sourceFormatDescription("html")).toContain("searchable latent text");
+    expect(sourceFormatDescription("html")).toContain("never dereferenced");
+    expect(sourceFormatDescription("html")).toContain("never read");
+    expect(sourceFormatDescription("html")).toContain("Section-link navigation is not supported");
   });
 
   it("digests only core facts, so a Settings toggle no longer moves the identity", async () => {
@@ -211,7 +267,8 @@ describe("loadSettings", () => {
     // The whole point of the split. Under the old single fingerprint the
     // enabled set was digest material, so every one of these was a different
     // identity and every one of them discarded a complete cache.
-    expect(first).toBe("ed64b7acaeaa182997208b295449aa71ba8f436f382554612347d86fb55de7e9");
+    expect(first).toBe("3b931c61a075477592d03713c283d7eca9691044e6cab8cfca512ed0012b8fff");
+    expect(first).not.toBe("ed64b7acaeaa182997208b295449aa71ba8f436f382554612347d86fb55de7e9");
     // The `-v2` digest of the shipped default set, and of that set with PDF
     // turned on. Pinned as negatives: the material changed, so a cache written
     // under either must be refused rather than silently reused.
@@ -233,14 +290,15 @@ describe("loadSettings", () => {
     // cached rows survive a restore, and main.ts needs them before the adapter
     // exists.
     expect(FORMAT_IDENTITIES).toEqual({
-      markdown: "b678d0ea2d77d7a79ccc79f4f8a3a1d96aed9bb98757afb1381e5661a1fb96f7",
+      markdown: "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
       text: "c89bb1c6cb87c1e6371d7d03956f1c6bf8bff605c847441c2c72d7599bbd464b",
-      base: "d3eeb5a8e3246a07f0c1e41782a7f61628921f43f7afdd722f3a060104e7e079",
+      base: "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
       canvas: "01eae3d6859de3287237e366b7fcd9f346dbab395453ef9422bcd67dc527858c",
       docx: "b4f9cff615a917e09d800c2784e17c836ef79cc767c49091818a7b1f8598a38e",
       pdf: "980924c70d64fc5de65ddc2141d043e9188f8856ec6196d30c0d5c11d363c3bc",
       excalidraw: "e1f6868bd320172f6b8d9afc3ac716e309499b065c62fa1b17ae4c2c09d98348",
       excel: "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
+      html: "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
     });
     // Total over the compiled set: a format with no identity has no way to
     // prove a cached row of it is reusable.
@@ -302,9 +360,9 @@ describe("loadSettings", () => {
 
   it("reports the enabled set as configuration, sorted and never digested", () => {
     expect(enabledSourceFormatList(DEFAULT_ENABLED_SOURCE_FORMATS))
-      .toEqual(["base", "canvas", "docx", "excalidraw", "markdown", "text"]);
+      .toEqual(["base", "canvas", "docx", "excalidraw", "html", "markdown", "text"]);
     expect(enabledSourceFormatList({ ...DEFAULT_ENABLED_SOURCE_FORMATS, pdf: true }))
-      .toEqual(["base", "canvas", "docx", "excalidraw", "markdown", "pdf", "text"]);
+      .toEqual(["base", "canvas", "docx", "excalidraw", "html", "markdown", "pdf", "text"]);
     expect(enabledSourceFormatList({
       markdown: false,
       text: false,
@@ -314,6 +372,7 @@ describe("loadSettings", () => {
       pdf: false,
       excalidraw: false,
       excel: false,
+      html: false,
     })).toEqual([]);
   });
 
@@ -324,14 +383,14 @@ describe("loadSettings", () => {
     // policy hash during onload(), before the adapter exists — so a drifted
     // mirror would restore a cache the adapter could never have produced.
     expect(EXTRACTION_POLICY_FINGERPRINT)
-      .toBe("15c0642d97954a127fc6cb7a929dd4e2361a679cf6f251c47b4e99668cb26b8a");
+      .toBe("a8c00357bd4da3a9b7f2b76a46605e2e3eef275f1220cd500916687709989061");
     // The pre-admission digest, when the adapter compiled no PDF extractor at
     // all and reported `pdf=none`. Pinned as a negative because the source
     // preparation schema is still 9 and the default enabled set is unchanged,
     // so this fingerprint is the only thing that refuses a pre-PDF cache image.
     expect(EXTRACTION_POLICY_FINGERPRINT)
       .not.toBe("1b393b155b0af728b1ec9c9131573c105c9e7aba41ff31a4d12c824d4c73adef");
-    expect(SOURCE_PREPARATION_SCHEMA_VERSION).toBe(9);
+    expect(SOURCE_PREPARATION_SCHEMA_VERSION).toBe(11);
   });
 
   it("keeps normal settings unaware of private-build namespaces", () => {
@@ -345,6 +404,18 @@ describe("loadSettings", () => {
     expect(loaded.backendProfile).toBe("in_plugin");
     expect(loaded).not.toHaveProperty("__kwiry_internal_d5c_playground");
     expect(DEFAULT_SETTINGS).not.toHaveProperty("__kwiry_internal_d5c_playground");
+  });
+
+  it("keeps only a well-formed, non-identifying record of a policy deletion", () => {
+    const at = "2026-11-23T12:00:00.000Z";
+    expect(loadSettings({ derivedDataDeleted: { at, reason: "policy_refuse" } }).derivedDataDeleted)
+      .toEqual({ at, reason: "policy_refuse" });
+    expect(loadSettings({ derivedDataDeleted: { at, reason: "policy_memory_only", path: "/x" } })
+      .derivedDataDeleted).toEqual({ at, reason: "policy_memory_only" });
+    for (const record of [null, "yes", [], { at: "soon", reason: "policy_refuse" }, { at, reason: "other" }]) {
+      expect(loadSettings({ derivedDataDeleted: record }).derivedDataDeleted).toBeNull();
+    }
+    expect(DEFAULT_SETTINGS.derivedDataDeleted).toBeNull();
   });
 
   it("never contains a token value field", () => {

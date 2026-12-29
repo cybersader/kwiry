@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -17,58 +21,156 @@ jobs:
   daemon:
     name: Daemon (fmt, clippy, tests)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KWIRY_REQUIRE_LIVE_BARRIER: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: daemon
-      - name: Format
-        run: cargo fmt --all --check
+      - name: Test provider benchmark cancellation
+        run: python3 -IB bench/provider-helper/test_drive_meaning.py -v && python3 -IB scripts/test_serve_docs.py -v
+      - name: Ensure GDB is available for the reader barrier
+        run: command -v gdb || (sudo apt-get update && sudo apt-get install -y gdb)
+      - name: Local daemon quality gate
+        run: make check COMPONENT=daemon
+      - name: Verify r10 FR9–FR12 in the core API
+        if: ${{ !cancelled() }}
         working-directory: daemon
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: |
+          status=0
+          for vector in fr9_ fr10_ fr11_ fr12_; do
+            cargo test --locked -p kwiry-core --lib "$vector" || status=1
+          done
+          exit "$status"
+      - name: Test all workspace features (component harnesses force Holdings on)
         working-directory: daemon
-      - name: Tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace --all-features
+      - name: Verify N30, N31, FR1–FR3, FR7, FR11 and FR12 against the release binary
+        if: ${{ !cancelled() }}
         working-directory: daemon
+        env:
+          KWIRY_FR1_STRACE: "1"
+        run: |
+          command -v strace || (sudo apt-get update && sudo apt-get install -y strace)
+          cargo test --release --locked -p kwiry --test daemon format_release_
 
-  daemon-windows:
-    name: Daemon Windows (fmt, clippy, tests)
-    runs-on: windows-latest
+  daemon-openclast-platform:
+    name: OpenClast platform refusal (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: daemon
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: daemon
+      - name: Verify N33 on a non-Linux target
+        run: cargo test --locked -p kwiry --no-default-features --test daemon n33_non_linux_rejects_openclast_before_data_root_but_serves_desktop
+
+  daemon-room-rollback:
+    name: Room identity rollback (4ba5ba94)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 4ba5ba943d1f15e61b7dce5a2f72fcb73301d352
+          path: rollback-base
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            daemon
+            rollback-base/daemon
+      - name: Build pre-spec binary
+        run: cargo build --locked --manifest-path rollback-base/daemon/Cargo.toml -p kwiry
+      - name: Exercise RB1 and RB2 against the pre-spec binary
+        working-directory: daemon
+        env:
+          KWIRY_ROLLBACK_BINARY: ${{ github.workspace }}/rollback-base/daemon/target/debug/kwiry
+        run: cargo test --locked -p kwiry --test room_rollback
+
+      - name: Exercise N24 and FR4 in a private Linux mount namespace
+        working-directory: daemon
+        run: |
+          test_bin=$(cargo test --locked -p kwiry-core --lib --no-run --message-format=json |
+            jq -er 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "kwiry_core") | .executable')
+          parent_ns=$(readlink /proc/self/ns/mnt)
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          chmod 755 "$scratch"
+          install -m 755 "$test_bin" "$scratch/n24"
+          sudo unshare -rm env KWIRY_N24_PARENT_NS="$parent_ns" "$scratch/n24" --ignored --exact room_walk::tests::room_walk_n24_does_not_cross_a_bind_mount
+
+      - name: Exercise N26 with the actual build constant off
+        working-directory: daemon
+        run: |
+          sed -i 's/pub const ROOM_INCLUSIVE_IDS: bool = true;/pub const ROOM_INCLUSIVE_IDS: bool = false;/' crates/kwiry-core/src/source.rs
+          cargo test --locked -p kwiry-core --lib multi_room_registration_vectors_n19_n21_n26_n27_n29
+
+  daemon-windows:
+    name: Daemon Windows (fmt, clippy, tests)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: daemon
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Tests
-        run: cargo test --workspace --all-features
+        run: cargo test --locked --workspace --all-features
 
   portable-core:
     name: Portable core (native and WASM parity)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 24
-      - uses: dtolnay/rust-toolchain@1.95.0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
+          node-version: "24.22.3"
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             daemon
@@ -77,25 +179,32 @@ jobs:
         run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
       - name: Format standalone adapter
         run: cargo fmt --manifest-path bench/portable-core-wasm/Cargo.toml --all -- --check
+      - name: Clippy standalone adapter
+        run: cargo clippy --locked --manifest-path bench/portable-core-wasm/Cargo.toml --all-targets --all-features -- -D warnings
       - name: Check and test portable-only core
         run: |
-          cargo clippy --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable --all-targets -- -D warnings
-          cargo test --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable
-          cargo check --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable --target wasm32-unknown-unknown
+          cargo clippy --locked --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable --all-targets -- -D warnings
+          cargo test --locked --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable
+          cargo check --locked --manifest-path daemon/Cargo.toml -p kwiry-core --no-default-features --features portable --target wasm32-unknown-unknown
       - name: Compare native and Node-loaded WASM output
         run: npm test --prefix bench/portable-core-wasm
 
   rebuild-determinism:
     name: Rebuild-from-nothing determinism
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
+        with:
+          toolchain: 1.95.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: daemon
       - name: Build
-        run: cargo build -p kwiry
+        run: cargo build --locked -p kwiry
         working-directory: daemon
       - name: Index, record, destroy, rebuild, compare
         run: |
@@ -116,27 +225,33 @@ jobs:
           echo "lexical results identical across rebuild-from-nothing"
 
   obsidian-plugin:
-    name: Obsidian plugin Gate 5 lifecycle (Node ${{ matrix.node }})
+    name: Obsidian plugin Gate 5 lifecycle (Node ${{ matrix.major }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
+        include:
+          - { major: "22", node: "22.23.1" }
+          - { major: "24", node: "24.22.3" }
     defaults:
       run:
         working-directory: clients/obsidian
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: clients/obsidian/package-lock.json
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1961bfc0c4a8bf07e0a0c98e1e2459c642ea70a0 # v1.95.0
         with:
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: clients/obsidian/rust/kwiry-obsidian-wasm
           # Shared with publish-plugin-release.yml so a tag dispatch can
@@ -150,12 +265,14 @@ jobs:
       - name: Verify production Rust adapter
         run: |
           cargo fmt --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml --all -- --check
-          cargo clippy --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml
-          cargo check --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml --target wasm32-unknown-unknown
+          cargo clippy --locked --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml
+          cargo check --locked --manifest-path rust/kwiry-obsidian-wasm/Cargo.toml --target wasm32-unknown-unknown
           npm test --prefix rust/kwiry-obsidian-wasm
-      - name: Lifecycle, protocol, and exact-Worker tests
-        run: npm test
+      - name: Local plugin quality gate (lint, typecheck, tests, versions)
+        run: make -C ../.. check COMPONENT=obsidian
+        env:
+          NODE_OPTIONS: --max-old-space-size=1536
       - name: Moderate deterministic corpus smoke
         run: npm run corpus:smoke
       - name: Build two-WASM one-file artifact
@@ -187,11 +304,11 @@ jobs:
       - name: Validate first-party privacy and Worker authority
         run: npm run validate:privacy
       - name: Prepare exact Gate 5 field package
-        if: matrix.node == 22
+        if: matrix.node == '22.23.1'
         run: npm run package:release -- .tmp/gate5-field-package gate5.evidence.json
       - name: Upload sanitized Gate 5 evidence and field package
-        if: matrix.node == 22
-        uses: actions/upload-artifact@v4
+        if: matrix.node == '22.23.1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kwiry-gate5-field-package
           path: clients/obsidian/.tmp/gate5-field-package/
@@ -199,15 +316,20 @@ jobs:
           if-no-files-found: error
 
   obsidian-fts5-gate2:
-    name: Obsidian FTS5 Gate 2 (Node ${{ matrix.node }})
+    name: Obsidian FTS5 Gate 2 (Node ${{ matrix.major }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
+        include:
+          - { major: "22", node: "22.23.1" }
+          - { major: "24", node: "24.22.3" }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -249,15 +371,15 @@ jobs:
           test "$(find bench/fts5-wasm-obsidian-probe -maxdepth 1 -type f \
             \( -name '*.wasm' -o -name '*worker*.js' -o -name '*.map' -o -name '*.db' -o -name '*.sqlite' \) | wc -l)" -eq 0
       - name: Prepare short-retention field-test artifact
-        if: matrix.node == 22
+        if: matrix.node == '22.23.1'
         working-directory: bench/fts5-wasm-obsidian-probe
         run: |
           mkdir -p .tmp/sideload
           cp main.js manifest.json styles.css LICENSE THIRD_PARTY_NOTICES.md .tmp/sideload/
           sha256sum .tmp/sideload/* > .tmp/sideload/SHA256SUMS
       - name: Upload sanitized evidence and sideload package
-        if: matrix.node == 22
-        uses: actions/upload-artifact@v4
+        if: matrix.node == '22.23.1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kwiry-fts5-gate2-field-test
           path: |

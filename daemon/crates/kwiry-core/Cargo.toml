@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"], optional = true }
+
 [dependencies]
 arc-swap = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
@@ -18,6 +21,7 @@ pulldown-cmark = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
+serde_path_to_error = { version = "0.1", optional = true }
 serde-saphyr = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -47,6 +51,12 @@ required-features = ["internal-d5c-preview", "native"]
 
 [features]
 default = ["native"]
+# Lets daemon tests share the storage-probe fault injection.
+internal-storage-probe-test = ["native"]
+# Test-only reader stall point for the stalled-reader live-check case. Compiled
+# only together with debug assertions, and inert unless
+# KWIRY_TEST_STALL_READER_DIR names a directory. Never enable in a release.
+internal-stall-hook-test = ["native"]
 portable = [
   "dep:encoding_rs",
   "dep:flate2",
@@ -72,6 +82,8 @@ native = [
   "dep:ignore",
   "dep:libc",
   "dep:rusqlite",
+  "dep:serde_path_to_error",
+  "dep:rustix",
   "dep:sqlite-vec",
   "dep:subtle",
   "dep:tantivy",

@@ -1,14 +1,25 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import type { SearchMode, SearchRequest, SearchResponse } from "./api";
+import type {
+  LexicalMatchQuality,
+  SearchMode,
+  SearchQueryPolicyFacts,
+  SearchRequest,
+  SearchResponse,
+} from "./api";
+import type { HostBackendIdentity, HostBackendStatus, HostSearchAccess } from "./backends/host-search-backend";
 import type { ExcerptSegment } from "./excerpt";
 import type {
+  SourceFormat,
   SourceFormatCounts,
   SourcePreparationDefectField,
+  WorkerLexicalExecution,
+  WorkerSourceGeneration,
 } from "./worker/protocol";
 
 export type BackendProfile = "daemon" | "in_plugin";
+export type SearchProfile = BackendProfile | "host";
 export type BackendPhase =
   | "connecting"
   | "starting"
@@ -23,6 +34,14 @@ export type BackendIndexStallCategory =
   | "source_read_timeout"
   | "source_read_capacity"
   | "worker_timeout";
+export type UnreadableVaultSourceCause =
+  | "source_inspect_failed"
+  | "source_read_rejected"
+  | "source_snapshot_unstable";
+export interface UnreadableVaultSourceCauseCount {
+  cause: UnreadableVaultSourceCause;
+  count: number;
+}
 export type BackendRebuildResult = "scheduled" | "already_building";
 
 export interface BackendIdentity {
@@ -44,6 +63,15 @@ export interface BackendIssue {
   recoverable: boolean;
 }
 
+export const DAEMON_HOST_UNAVAILABLE = {
+  code: "daemon_host_unavailable",
+  safeMessage: "The daemon backend is not available in this host.",
+  recoverable: false,
+} as const satisfies BackendIssue;
+
+export const DAEMON_HOST_UNAVAILABLE_GUIDANCE =
+  `${DAEMON_HOST_UNAVAILABLE.safeMessage} Choose In-plugin · Lexical to search without a daemon.`;
+
 export interface BackendStatus {
   identity: BackendIdentity;
   phase: BackendPhase;
@@ -53,9 +81,12 @@ export interface BackendStatus {
   capabilities: BackendCapabilities;
   documents: number;
   chunks: number;
+  zeroChunkSources?: number;
   sourceFormatCounts?: SourceFormatCounts;
+  enabledSourceFormats?: readonly SourceFormat[];
   quarantinedSources?: number;
   unreadableSources?: number;
+  unreadableSourceCauses?: readonly UnreadableVaultSourceCauseCount[];
   quarantineValidatorFields?: readonly SourcePreparationDefectField[];
   dirty: boolean;
   rebuilding: boolean;
@@ -104,24 +135,50 @@ export interface CandidateWindowFacts {
   candidateLimit: number | null;
 }
 
+export type BackendDiagnosticEvidence<T> =
+  | { availability: "available"; value: T }
+  | { availability: "unavailable" | "not_applicable" };
+
+export type LexicalMatchQualityFacts =
+  | { availability: "available"; value: LexicalMatchQuality }
+  | { availability: "unavailable" | "not_applicable" };
+
+export interface BackendSourceGenerationFacts extends WorkerSourceGeneration {
+  enabledSourceFormats: readonly SourceFormat[] | null;
+}
+
+export interface SearchDiagnosticFacts {
+  sourceGeneration: BackendDiagnosticEvidence<BackendSourceGenerationFacts>;
+  lexicalExecution: BackendDiagnosticEvidence<WorkerLexicalExecution>;
+}
+
 export interface SearchExecution {
   backend: BackendIdentity;
   requestedMode: SearchMode;
   effectiveMode: SearchMode;
+  queryPolicy: SearchQueryPolicyFacts | null;
+  lexicalMatchQuality: LexicalMatchQualityFacts;
   generation: string | null;
   candidateWindow: CandidateWindowFacts;
+  diagnostics: SearchDiagnosticFacts;
   response: BackendSearchResponse;
 }
 
-export interface SearchBackend {
-  readonly identity: BackendIdentity;
+export interface BackendLifecycle<Identity, Status> {
+  readonly identity: Identity;
   initialize(): Promise<void>;
-  status(): Promise<BackendStatus>;
+  status(): Promise<Status>;
+  dispose(): Promise<void>;
+}
+
+export interface SearchBackend extends BackendLifecycle<BackendIdentity, BackendStatus> {
   subscribeStatus?(listener: (status: BackendStatus) => void): () => void;
   rebuild?(): Promise<BackendRebuildResult>;
   search(request: SearchRequest): Promise<SearchExecution>;
-  dispose(): Promise<void>;
 }
+
+export type HostBackend = BackendLifecycle<HostBackendIdentity, HostBackendStatus> & HostSearchAccess;
+export type ManagedBackend = SearchBackend | HostBackend;
 
 export class KwiryBackendError extends Error {
   constructor(

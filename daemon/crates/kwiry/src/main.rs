@@ -1,6 +1,12 @@
 mod auth;
 mod capability;
+mod checkroom;
+mod engine;
+mod holdings;
 mod logging;
+#[cfg(unix)]
+mod provider_helper;
+mod replay;
 mod runtime;
 mod server;
 mod service;
@@ -15,7 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kwiry_core::{
     DaemonState, DataRoot, HostProfile, IndexFreshnessBasis, LexicalSearchRequest, Paths,
-    acquire_setup_lock, add_vault, build_index, load_config, search_index, update_config,
+    acquire_setup_lock, build_index, load_config, load_config_for_paths, register_vault,
+    search_index, update_config,
 };
 use serde::Serialize;
 
@@ -70,6 +77,44 @@ enum Command {
         #[arg(long)]
         semantic: bool,
     },
+    /// Operate the resource-lifecycle holder configured in `[holder]`.
+    Holder {
+        #[command(subcommand)]
+        command: holdings::cli::HolderCommand,
+    },
+    /// Check, without serving, that this host and config can run the
+    /// governed profile. Read-only apart from a removed write probe in the
+    /// data directory; no network access. Exits 0 only if every check passes.
+    Selfcheck {
+        /// Print the human lines on stderr and one JSON summary on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check, offline and read-only, whether a room directory would receive
+    /// its publication label, and which files prevent it. Exits 0 if it
+    /// would, 1 if not, 2 on a usage or setup error.
+    Checkroom(CheckroomArgs),
+    /// EXPERIMENTAL (trial): serve the push-fed search provider contract on a
+    /// local Unix socket. Desktop, non-governed, no TCP listener, no network,
+    /// no workspace reads; indexes only what a host sends. Requires
+    /// `--data-dir`, which holds disposable indexes and is cleared at start.
+    /// See docs/provider-helper-trial.md.
+    #[cfg(unix)]
+    ProviderHelper {
+        /// Socket file to create (mode 0600). Its directory must be owned by
+        /// this user and not group- or world-writable.
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        /// Directory holding the pinned embedding model files (see
+        /// docs/provider-helper-trial.md). With it, `semantic` and `hybrid`
+        /// are offered; a missing or different file refuses to start. The
+        /// model is never downloaded.
+        #[arg(long, value_name = "DIR")]
+        model_dir: Option<PathBuf>,
+        /// ONNX threads for background embedding (default: all CPUs).
+        #[arg(long, value_name = "N", requires = "model_dir")]
+        embed_threads: Option<usize>,
+    },
     /// Search the lexical index.
     Search {
         query: String,
@@ -103,6 +148,20 @@ struct SetupArgs {
     json: bool,
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct CheckroomArgs {
+    /// The room directory to check.
+    #[arg(value_name = "DIRECTORY")]
+    room: PathBuf,
+    /// Check the room as if this registration in `--config` pointed at it:
+    /// other registered rooms and Kwiry state are then checked for overlap.
+    #[arg(long, value_name = "VAULT_ID")]
+    vault: Option<String>,
+    /// Print one JSON object on stdout instead of human lines.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -246,9 +305,35 @@ impl SetupServiceManager for SetupServiceAdapter<'_> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let command = match cli.command {
+        Command::Checkroom(args) => {
+            std::process::exit(checkroom::run(cli.config, cli.data_dir, &args))
+        }
+        #[cfg(unix)]
+        Command::ProviderHelper {
+            socket,
+            model_dir,
+            embed_threads,
+        } => {
+            // Independent of the daemon's config and data root on purpose.
+            let data_dir = cli
+                .data_dir
+                .ok_or_else(|| anyhow!("provider-helper requires --data-dir"))?;
+            return provider_helper::run(
+                socket,
+                data_dir,
+                provider_helper::ModelOptions {
+                    model_dir,
+                    embed_threads,
+                },
+            )
+            .await;
+        }
+        command => command,
+    };
     let paths = Paths::resolve(cli.config, cli.data_dir)?;
 
-    match cli.command {
+    match command {
         Command::Setup(args) => {
             require_desktop_profile(&paths)?;
             run_setup(&paths, args)?;
@@ -260,8 +345,13 @@ async fn main() -> Result<()> {
         Command::Vault {
             command: VaultCommand::Add { id, path, room },
         } => {
-            let registration =
-                update_config(&paths.config, |config| add_vault(config, id, path, room))?;
+            if private_cli(&paths)? {
+                register_vault(&paths, id, path, room)
+                    .map_err(|_| anyhow!("registration_failed"))?;
+                println!("room registered");
+                return Ok(());
+            }
+            let registration = register_vault(&paths, id, path, room)?;
             println!(
                 "Registered vault '{}' at {}",
                 registration.id,
@@ -270,12 +360,18 @@ async fn main() -> Result<()> {
         }
         Command::Config { command } => run_config(&paths, command)?,
         Command::Index => {
-            let config = load_config(&paths.config).with_context(|| {
+            let config = load_config_for_paths(&paths).with_context(|| {
                 format!(
                     "failed to load configuration from {}",
                     paths.config.display()
                 )
             })?;
+            if config.server.profile_required {
+                private_panic_hook();
+                build_index(&config, &paths.data_dir).map_err(|_| anyhow!("index_failed"))?;
+                println!("generation published; rooms={}", config.vaults.len());
+                return Ok(());
+            }
             let stats = build_index(&config, &paths.data_dir)?;
             for warning in &stats.warnings {
                 eprintln!("warning: {}: {}", warning.path.display(), warning.message);
@@ -289,12 +385,30 @@ async fn main() -> Result<()> {
             );
         }
         Command::Serve { bind, semantic } => server::serve(paths, bind, semantic).await?,
+        Command::Holder { command } => {
+            tokio::task::spawn_blocking(move || holdings::cli::run(&paths, command))
+                .await
+                .context("holder command failed")??;
+        }
+        Command::Checkroom(_) => unreachable!("checkroom returns before path resolution"),
+        #[cfg(unix)]
+        Command::ProviderHelper { .. } => {
+            unreachable!("provider-helper returns before path resolution")
+        }
+        Command::Selfcheck { json } => {
+            if !run_selfcheck(&paths, json) {
+                std::process::exit(1);
+            }
+        }
         Command::Search {
             query,
             limit,
             vault,
             json,
         } => {
+            if private_cli(&paths)? {
+                bail!("profile_required");
+            }
             let hits = search_index(
                 &paths.data_dir,
                 &LexicalSearchRequest {
@@ -334,8 +448,10 @@ async fn main() -> Result<()> {
 fn run_config(paths: &Paths, command: ConfigCommand) -> Result<()> {
     match command {
         ConfigCommand::Show { json } => {
-            let config = load_config(&paths.config)?;
-            if json {
+            let config = load_config_for_paths(paths)?;
+            if config.server.profile_required {
+                println!("profile required; rooms={}", config.vaults.len());
+            } else if json {
                 println!("{}", serde_json::to_string_pretty(&config)?);
             } else {
                 print!("{}", toml::to_string_pretty(&config)?);
@@ -356,6 +472,7 @@ fn run_config(paths: &Paths, command: ConfigCommand) -> Result<()> {
                     "nothing to change; pass --basis, --audit-sources, --audit-bytes, or --racy-window-ms"
                 );
             }
+            let private = private_cli(paths)?;
             let indexing = update_config(&paths.config, |config| {
                 if let Some(basis) = basis {
                     config.indexing.basis = basis.into();
@@ -370,7 +487,13 @@ fn run_config(paths: &Paths, command: ConfigCommand) -> Result<()> {
                     config.indexing.racy_window_millis = value;
                 }
                 Ok(config.indexing.clone())
-            })?;
+            });
+            if private {
+                indexing.map_err(|_| anyhow!("config_update_failed"))?;
+                println!("indexing configured");
+                return Ok(());
+            }
+            let indexing = indexing?;
             println!(
                 "Indexing configured: basis={}, audit {} sources / {} bytes per pass, racy window {} ms. A running daemon applies this on its next reconcile.",
                 match indexing.basis {
@@ -385,6 +508,100 @@ fn run_config(paths: &Paths, command: ConfigCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Serialize)]
+struct SelfcheckReport<'a> {
+    schema_version: u32,
+    ok: bool,
+    checks: &'a [kwiry_core::HostCheck],
+    engine: engine::Engine,
+}
+
+/// Core checks, then the signing key set (parsed by the verifier startup
+/// uses, without opening replay state) and the build's room format. Returns
+/// whether every check passed.
+fn run_selfcheck(paths: &Paths, json: bool) -> bool {
+    // Same rule as the private service: no dependency panic text.
+    private_panic_hook();
+    let mut report = kwiry_core::governed_host_checks(paths);
+    match report
+        .config
+        .as_ref()
+        .map(|config| config.auth.openclast.as_ref())
+    {
+        None => report.skip("jwks_readable", "config did not parse"),
+        Some(None) => report.push(
+            "jwks_readable",
+            Err("auth.openclast is not configured".into()),
+        ),
+        Some(Some(auth)) => report.push(
+            "jwks_readable",
+            capability::CapabilityVerifier::check_jwks(auth),
+        ),
+    }
+    // A property of this build, required by profile-required startup.
+    report.push(
+        "room_format",
+        if matches!(
+            capability::ROOM_FORMAT,
+            kwiry_core::OpenClastRoomFormat::Closed
+        ) {
+            Ok(())
+        } else {
+            Err("this build does not use the closed room-v1 format".into())
+        },
+    );
+    let config = report.config.take();
+    kwiry_core::redact_paths(&mut report, config.as_ref(), paths);
+    let ok = report.passed();
+    let mut lines = String::new();
+    for check in &report.checks {
+        let status = match check.status {
+            kwiry_core::HostCheckStatus::Pass => "pass",
+            kwiry_core::HostCheckStatus::Fail => "FAIL",
+            kwiry_core::HostCheckStatus::Skipped => "skip",
+        };
+        match &check.detail {
+            Some(detail) => lines.push_str(&format!("{status} {}: {detail}\n", check.name)),
+            None => lines.push_str(&format!("{status} {}\n", check.name)),
+        }
+    }
+    lines.push_str(if ok {
+        "selfcheck: ok\n"
+    } else {
+        "selfcheck: failed\n"
+    });
+    if json {
+        eprint!("{lines}");
+        let summary = SelfcheckReport {
+            schema_version: 1,
+            ok,
+            checks: &report.checks,
+            engine: engine::engine(),
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&summary).expect("selfcheck summary serializes")
+        );
+    } else {
+        print!("{lines}");
+    }
+    ok
+}
+
+fn private_cli(paths: &Paths) -> Result<bool> {
+    let private = load_config_for_paths(paths)?.server.profile_required;
+    if private {
+        private_panic_hook();
+    }
+    Ok(private)
+}
+
+fn private_panic_hook() {
+    std::panic::set_hook(Box::new(|_| {
+        eprintln!("kwiry: private service task failed")
+    }));
 }
 
 fn require_desktop_profile(paths: &Paths) -> Result<()> {

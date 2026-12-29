@@ -1,11 +1,23 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import type { BackendStatus } from "./backend";
-import { formatIndexProgress } from "./index-progress-format";
+import {
+  DAEMON_HOST_UNAVAILABLE,
+  DAEMON_HOST_UNAVAILABLE_GUIDANCE,
+  type BackendStatus,
+} from "./backend";
+import type { HostBackendStatus } from "./backends/host-search-backend";
+import { hostSearchSituationMessage } from "./host-search";
+import { formatIndexProgressSummary } from "./index-progress-format";
 
-export function formatStatus(status: BackendStatus): string {
-  if (status.progress) return `Kwiry: ${formatIndexProgress(status.progress)}`;
+export function formatStatus(status: BackendStatus | HostBackendStatus): string {
+  if ("kind" in status) {
+    return `Kwiry: ${hostSearchSituationMessage(status.situation)}`;
+  }
+  if (status.issue?.code === DAEMON_HOST_UNAVAILABLE.code) {
+    return `Kwiry: ${DAEMON_HOST_UNAVAILABLE_GUIDANCE}`;
+  }
+  if (status.progress) return `Kwiry: ${formatIndexProgressSummary(status.progress)}`;
 
   const partial = status.sourceFormatCounts === undefined
     ? 0
@@ -14,7 +26,9 @@ export function formatStatus(status: BackendStatus): string {
   const omitted = (status.quarantinedSources ?? 0) + (status.unreadableSources ?? 0);
   if (status.searchable) {
     const details: string[] = [];
-    if (partial > 0) details.push(`${partial} source${partial === 1 ? "" : "s"} partial`);
+    if (partial > 0) {
+      details.push(`${partial} partial-extraction source${partial === 1 ? "" : "s"}`);
+    }
     if (omitted > 0) details.push(`${omitted} source${omitted === 1 ? "" : "s"} incomplete`);
     if (details.length > 0) return `Kwiry: Ready · ${details.join(" · ")}`;
     return status.dirty ? "Kwiry: Ready · Updating" : "Kwiry: Ready";

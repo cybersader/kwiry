@@ -66,10 +66,10 @@ describe("Obsidian release workflow policy", () => {
 
   it("pins release-lane actions and prevents checkout credential persistence", async () => {
     const source = await workflow("release-plugin.yml");
-    expect(source).toContain("actions/checkout@11d5960a326750d5838078e36cf38b85af677262");
-    expect(source).toContain("actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020");
-    expect(source).toContain("Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6");
-    expect(source).toContain("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02");
+    expect(source).toContain("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1");
+    expect(source).toContain("actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1");
+    expect(source).toContain("Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0");
+    expect(source).toContain("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9");
     expect(source).toContain("persist-credentials: false");
     expect(source).not.toMatch(/actions\/(?:checkout|setup-node|upload-artifact)@v\d/u);
   });

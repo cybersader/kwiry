@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::SearchHit;
+use crate::query::{QueryPublicField, prepare_lexical_query};
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
@@ -44,6 +45,20 @@ pub struct ApiSearchRequest {
     pub limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchQueryPolicy {
+    pub profile_id: String,
+    pub scope: Option<QueryPublicField>,
+    pub emphasis: Option<QueryPublicField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedSearchQuery {
+    pub lexical_query: String,
+    pub semantic_query: String,
+    pub policy: SearchQueryPolicy,
 }
 
 impl ApiSearchRequest {
@@ -94,13 +109,50 @@ impl ApiSearchRequest {
         }
         for key in self.filters.frontmatter_equals.keys() {
             if !FRONTMATTER_FILTERS.contains(&key.as_str()) {
-                return Err(ApiRequestError::new(
-                    "invalid_filter",
-                    format!("unsupported frontmatter filter: {key}"),
-                ));
+                return Err(ApiRequestError {
+                    code: "invalid_filter",
+                    message: format!("unsupported frontmatter filter: {key}"),
+                    caller_text: true,
+                });
             }
         }
         Ok(())
+    }
+
+    pub fn prepare_query(&self) -> std::result::Result<PreparedSearchQuery, ApiRequestError> {
+        let plan = prepare_lexical_query(&self.q).map_err(|error| {
+            let code = if error.code == "invalid_field_control" {
+                "invalid_field_control"
+            } else {
+                "invalid_query"
+            };
+            ApiRequestError::new(code, error.message)
+        })?;
+        match self.mode {
+            SearchMode::Lexical => {}
+            SearchMode::Hybrid if plan.scope.is_some() => {
+                return Err(ApiRequestError::new(
+                    "invalid_field_control",
+                    "hybrid mode does not support strict field scope; remove in:<field> or use lexical mode",
+                ));
+            }
+            SearchMode::Semantic if plan.scope.is_some() || plan.emphasis.is_some() => {
+                return Err(ApiRequestError::new(
+                    "invalid_field_control",
+                    "semantic mode does not support lexical field controls; remove in:<field> and ><field>",
+                ));
+            }
+            SearchMode::Hybrid | SearchMode::Semantic => {}
+        }
+        Ok(PreparedSearchQuery {
+            lexical_query: self.q.clone(),
+            semantic_query: plan.query_text.clone(),
+            policy: SearchQueryPolicy {
+                profile_id: plan.profile_id,
+                scope: plan.scope,
+                emphasis: plan.emphasis,
+            },
+        })
     }
 }
 
@@ -162,6 +214,7 @@ impl ApiErrorEnvelope {
             error: ApiErrorBody {
                 code: code.into(),
                 message: message.into(),
+                resource_indexes: None,
             },
         }
     }
@@ -171,12 +224,15 @@ impl ApiErrorEnvelope {
 pub struct ApiErrorBody {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_indexes: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiRequestError {
     pub code: &'static str,
     pub message: String,
+    caller_text: bool,
 }
 
 impl ApiRequestError {
@@ -184,7 +240,13 @@ impl ApiRequestError {
         Self {
             code,
             message: message.into(),
+            caller_text: false,
         }
+    }
+
+    /// Whether the diagnostic quotes caller-supplied text.
+    pub fn contains_caller_text(&self) -> bool {
+        self.caller_text
     }
 }
 
@@ -223,6 +285,37 @@ mod tests {
     }
 
     #[test]
+    fn field_controls_route_by_mode_without_reaching_semantic_text() {
+        let lexical: ApiSearchRequest =
+            serde_json::from_str(r#"{"q":"in:name >title Vendor7 meeting","mode":"lexical"}"#)
+                .unwrap();
+        let prepared = lexical.prepare_query().unwrap();
+        assert_eq!(prepared.lexical_query, "in:name >title Vendor7 meeting");
+        assert_eq!(prepared.semantic_query, "Vendor7 meeting");
+        assert_eq!(prepared.policy.profile_id, "lexical-v2");
+        assert_eq!(prepared.policy.scope, Some(QueryPublicField::Name));
+        assert_eq!(prepared.policy.emphasis, Some(QueryPublicField::Title));
+
+        let hybrid: ApiSearchRequest =
+            serde_json::from_str(r#"{"q":">body Vendor7 meeting","mode":"hybrid"}"#).unwrap();
+        let prepared = hybrid.prepare_query().unwrap();
+        assert_eq!(prepared.semantic_query, "Vendor7 meeting");
+        assert_eq!(prepared.policy.scope, None);
+        assert_eq!(prepared.policy.emphasis, Some(QueryPublicField::Body));
+
+        for request in [
+            r#"{"q":"in:title Vendor7 meeting","mode":"hybrid"}"#,
+            r#"{"q":">body Vendor7 meeting","mode":"semantic"}"#,
+        ] {
+            let request: ApiSearchRequest = serde_json::from_str(request).unwrap();
+            assert_eq!(
+                request.prepare_query().unwrap_err().code,
+                "invalid_field_control"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_prefix_and_frontmatter_filter_are_rejected() {
         let prefix: ApiSearchRequest = serde_json::from_str(
             r#"{"q":"notes","mode":"lexical","filters":{"path_prefix":"../secret"}}"#,
@@ -256,8 +349,10 @@ mod tests {
     fn search_response_shape_excludes_internal_retrieval_metadata() {
         let response = ApiSearchResponse {
             hits: vec![SearchHit {
+                content_sha256: None,
                 chunk_id: "chunk-1".into(),
                 vault_id: "notes".into(),
+                room_id: None,
                 path: "folder/note.md".into(),
                 heading_path: vec!["Heading".into()],
                 format: crate::format::SourceFormat::Markdown,

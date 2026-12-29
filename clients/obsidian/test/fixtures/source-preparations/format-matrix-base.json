@@ -1,0 +1,103 @@
+{
+  "schema_version": 11,
+  "source_key": "cd3bb797bdc2430e6b464e1052db70a33ed052b1d0c39149258b77ff4f3e00af",
+  "vault_id": "golden-vault",
+  "room": "fixture-room",
+  "path": "Format Matrix/cobaltview-elmbridge.base",
+  "format": "base",
+  "extraction_profile": "portable",
+  "coverage": "indexed-complete",
+  "content_hash": "0f3ffc57c3f207fbdab8091433ab56f150c7c241dc224e20e7abdf8b9a9ca304",
+  "byte_length": 63,
+  "mtime": 1785253671659,
+  "mtime_nanos": "1785253671659123456",
+  "retrieval": {
+    "filename": "cobaltview-elmbridge.base",
+    "stem": "cobaltview-elmbridge",
+    "aliases": []
+  },
+  "normalized_exact": {
+    "filename": "cobaltview-elmbridge.base",
+    "stem": "cobaltview-elmbridge",
+    "aliases": [],
+    "title": "compact base"
+  },
+  "frontmatter": {
+    "base": {
+      "type": "map",
+      "value": {
+        "title": {
+          "type": "string",
+          "value": "Compact Base"
+        },
+        "views": {
+          "type": "sequence",
+          "value": [
+            {
+              "type": "map",
+              "value": {
+                "name": {
+                  "type": "string",
+                  "value": "Inventory"
+                },
+                "type": {
+                  "type": "string",
+                  "value": "table"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "title": {
+      "type": "string",
+      "value": "Compact Base"
+    }
+  },
+  "chunks": [
+    {
+      "chunk": {
+        "chunk_id": "7572140903a7b456b46b385ed8f382cef9235473caf7c417e701230d8c6eb8dc",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/cobaltview-elmbridge.base",
+        "heading_path": [],
+        "content": "title: Compact Base",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "0f3ffc57c3f207fbdab8091433ab56f150c7c241dc224e20e7abdf8b9a9ca304",
+        "chunking_version": 2
+      },
+      "heading_text": "",
+      "normalized_heading": null,
+      "technical_identifiers": []
+    },
+    {
+      "chunk": {
+        "chunk_id": "91a9f9dca78cc2f5cf697069f7abf3072fd3be803cba377a13e868e0f9a89d40",
+        "vault_id": "golden-vault",
+        "room": "fixture-room",
+        "path": "Format Matrix/cobaltview-elmbridge.base",
+        "heading_path": [
+          "Inventory"
+        ],
+        "content": "name: Inventory\ntype: table",
+        "frontmatter": {},
+        "links_out": [],
+        "mtime": 1785253671659,
+        "content_hash": "0f3ffc57c3f207fbdab8091433ab56f150c7c241dc224e20e7abdf8b9a9ca304",
+        "chunking_version": 2
+      },
+      "heading_text": "Inventory",
+      "normalized_heading": "inventory",
+      "technical_identifiers": [],
+      "source_locator": {
+        "kind": "base_view",
+        "view": "Inventory"
+      }
+    }
+  ],
+  "kind": "indexed"
+}

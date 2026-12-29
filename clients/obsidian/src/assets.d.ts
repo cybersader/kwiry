@@ -54,6 +54,7 @@ declare module "virtual:kwiry-rust-wasm-bindings" {
   export function prepare_oversized_source(requestJson: string): string;
   export function prepare_query(requestJson: string): string;
   export function finalize_query(requestJson: string): string;
+  export function finalize_lexical_v2_rank(requestJson: string): string;
   export function prepare_typo_suggestion_probe(requestJson: string): string;
   export function finalize_typo_suggestion_probe(requestJson: string): string;
   export function prepare_d5c_preview(requestJson: string): string;
@@ -64,6 +65,16 @@ declare module "virtual:kwiry-rust-wasm-bindings" {
 declare module "virtual:kwiry-rust-wasm-bytes" {
   const bytes: Uint8Array;
   export default bytes;
+}
+
+declare module "virtual:kwiry-rust-wasm-artifact" {
+  const artifact: Uint8Array | {
+    readonly packed: Uint8Array;
+    readonly packedSize: number;
+    readonly packedSha256: string;
+    readonly decode: () => Uint8Array;
+  };
+  export default artifact;
 }
 
 declare module "virtual:kwiry-artifact-identities" {

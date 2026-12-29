@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashSet;
-use std::ops::Range;
 use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
 use crate::extract::{
@@ -13,16 +13,31 @@ use crate::extract::{
 };
 use crate::format::SourceFormat;
 use crate::formats::extract_source;
+use crate::frontmatter::fit_passage_metadata;
 use crate::lexical::{normalize_raw, technical_identifiers};
 use crate::model::{
     CHUNK_OVERLAP_CHARS, CHUNKING_VERSION, Chunk, Frontmatter, MAX_CHUNK_CHARS, MAX_FILE_BYTES,
-    PreparedChunk, PropertyBag, RetrievalMetadata,
+    PreparedChunk, PropertyBag, RetrievalMetadata, SharedList,
 };
 use crate::policy::{ExtractionProfile, extraction_profile_for};
 
-pub const SOURCE_PREPARATION_SCHEMA_VERSION: u32 = 9;
+#[cfg(feature = "native")]
+const ROOM_INCLUSIVE_INDEX_FORMAT: u32 = 13;
+/// The identity scheme and every native capability/registration gate must
+/// agree. A legacy build uses format 12 and preserves v1 identity.
+pub const ROOM_INCLUSIVE_IDS: bool = true;
+#[cfg(feature = "native")]
+pub(crate) const NATIVE_INDEX_FORMAT: u32 = if ROOM_INCLUSIVE_IDS {
+    ROOM_INCLUSIVE_INDEX_FORMAT
+} else {
+    12
+};
+pub const SOURCE_PREPARATION_SCHEMA_VERSION: u32 = if ROOM_INCLUSIVE_IDS { 11 } else { 10 };
 pub const MAX_PREPARED_CHUNKS_PER_SOURCE: usize = MAX_EXTRACTED_SECTIONS_PER_SOURCE;
 pub const MAX_PREPARED_HEADING_BYTES_PER_SOURCE: usize = MAX_EXTRACTED_HEADING_BYTES_PER_SOURCE;
+/// Titles, aliases and tags rank every passage, so each passage carries them
+/// all. This bounds one note's total: that text times its passages.
+pub const MAX_PASSAGE_METADATA_BYTES_PER_SOURCE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -81,6 +96,14 @@ pub struct SourcePreparation {
     /// or reclassify integral floats before the durable projection is built.
     #[serde(with = "frontmatter_abi")]
     pub frontmatter: PropertyBag,
+    /// Compact canonical metadata that is not representable as an authored
+    /// property bag. Omitted for every pre-HTML format so their preparation
+    /// bytes remain unchanged; HTML uses it only for its canonical title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_frontmatter: Option<Frontmatter>,
+    /// The note's links are written with its first passage only. Reading a
+    /// preparation back gives every passage the same shared list again.
+    #[serde(serialize_with = "serialize_chunks")]
     pub chunks: Vec<PreparedChunk>,
     pub kind: SourcePreparationKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +130,8 @@ struct SourcePreparationWire {
     normalized_exact: SourceExactMetadata,
     #[serde(with = "frontmatter_abi")]
     frontmatter: PropertyBag,
+    #[serde(default)]
+    canonical_frontmatter: Option<Frontmatter>,
     chunks: Vec<PreparedChunk>,
     kind: SourcePreparationKind,
     #[serde(default)]
@@ -119,13 +144,24 @@ impl<'de> Deserialize<'de> for SourcePreparation {
         D: Deserializer<'de>,
     {
         let mut wire = SourcePreparationWire::deserialize(deserializer)?;
-        let source_frontmatter = Arc::new(Frontmatter::from_properties(&wire.frontmatter));
-        for chunk in &mut wire.chunks {
-            chunk.source_format = Some(wire.format);
-            chunk.extraction_coverage = Some(wire.coverage);
-            chunk.source_properties = wire.frontmatter.clone();
-            chunk.source_frontmatter = Arc::clone(&source_frontmatter);
-        }
+        let source_frontmatter = Arc::new(
+            wire.canonical_frontmatter
+                .clone()
+                .unwrap_or_else(|| Frontmatter::from_properties(&wire.frontmatter)),
+        );
+        let links_out = wire
+            .chunks
+            .first()
+            .map(|chunk| chunk.chunk.links_out.clone())
+            .unwrap_or_default();
+        share_source_metadata(
+            &mut wire.chunks,
+            wire.format,
+            wire.coverage,
+            &wire.frontmatter,
+            &source_frontmatter,
+            &links_out,
+        );
         Ok(Self {
             schema_version: wire.schema_version,
             source_key: wire.source_key,
@@ -142,11 +178,47 @@ impl<'de> Deserialize<'de> for SourcePreparation {
             retrieval: wire.retrieval,
             normalized_exact: wire.normalized_exact,
             frontmatter: wire.frontmatter,
+            canonical_frontmatter: wire.canonical_frontmatter,
             chunks: wire.chunks,
             kind: wire.kind,
             warning: wire.warning,
         })
     }
+}
+
+/// Points every passage at the note's own metadata without copying it.
+fn share_source_metadata(
+    chunks: &mut [PreparedChunk],
+    format: SourceFormat,
+    coverage: ExtractionCoverage,
+    properties: &PropertyBag,
+    frontmatter: &Arc<Frontmatter>,
+    links_out: &SharedList,
+) {
+    for chunk in chunks {
+        chunk.source_format = Some(format);
+        chunk.extraction_coverage = Some(coverage);
+        chunk.source_properties = properties.clone();
+        chunk.source_frontmatter = Arc::clone(frontmatter);
+        chunk.chunk.links_out = links_out.clone();
+    }
+}
+
+fn serialize_chunks<S>(chunks: &[PreparedChunk], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut sequence = serializer.serialize_seq(Some(chunks.len()))?;
+    for (index, chunk) in chunks.iter().enumerate() {
+        if index == 0 || chunk.links_out.is_empty() {
+            sequence.serialize_element(chunk)?;
+        } else {
+            let mut chunk = chunk.clone();
+            chunk.chunk.links_out = SharedList::default();
+            sequence.serialize_element(&chunk)?;
+        }
+    }
+    sequence.end()
 }
 
 impl SourcePreparation {
@@ -209,13 +281,21 @@ pub fn prepare_oversized_source(
     let retrieval = retrieval_metadata(&descriptor.path, Vec::new());
     Ok(SourcePreparation {
         schema_version: SOURCE_PREPARATION_SCHEMA_VERSION,
-        source_key: source_key(&descriptor.vault_id, &descriptor.path),
+        source_key: room_source_key(
+            &descriptor.vault_id,
+            descriptor.room.as_deref(),
+            &descriptor.path,
+        ),
         vault_id: descriptor.vault_id.clone(),
         room: descriptor.room.clone(),
         path: descriptor.path.clone(),
         format: descriptor.format,
         extraction_profile: extraction_profile_for(descriptor.format),
-        coverage: ExtractionCoverage::Unreadable,
+        coverage: if descriptor.format == SourceFormat::Html {
+            ExtractionCoverage::Quarantined
+        } else {
+            ExtractionCoverage::Unreadable
+        },
         content_hash: None,
         byte_length: descriptor.byte_length,
         mtime: descriptor.mtime,
@@ -223,12 +303,17 @@ pub fn prepare_oversized_source(
         normalized_exact: source_exact_metadata(&retrieval, &Frontmatter::default()),
         retrieval,
         frontmatter: Default::default(),
+        canonical_frontmatter: None,
         chunks: Vec::new(),
         kind: SourcePreparationKind::Skipped,
-        warning: Some(format!(
-            "skipped file larger than {MAX_FILE_BYTES} bytes ({})",
-            descriptor.byte_length
-        )),
+        warning: Some(if descriptor.format == SourceFormat::Html {
+            "HTML extraction exceeded a mandatory budget".to_owned()
+        } else {
+            format!(
+                "skipped file larger than {MAX_FILE_BYTES} bytes ({})",
+                descriptor.byte_length
+            )
+        }),
     })
 }
 
@@ -248,7 +333,11 @@ pub fn prepare_source_buffer(
         return prepare_oversized_source(descriptor);
     }
 
-    let source_key = source_key(&descriptor.vault_id, &descriptor.path);
+    let source_key = room_source_key(
+        &descriptor.vault_id,
+        descriptor.room.as_deref(),
+        &descriptor.path,
+    );
     let empty_retrieval = retrieval_metadata(&descriptor.path, Vec::new());
     let content_hash = hex_digest(bytes);
     // An extractor that hits its own budget describes one source, never the
@@ -269,7 +358,7 @@ pub fn prepare_source_buffer(
             ));
         }
     };
-    let warning = extracted.warning();
+    let mut warning = extracted.warning();
     if !extracted.coverage.is_indexed() {
         return Ok(skipped_preparation(
             descriptor,
@@ -281,120 +370,165 @@ pub fn prepare_source_buffer(
         ));
     }
 
-    let retrieval = retrieval_metadata(&descriptor.path, extracted.aliases);
-    let normalized_exact = source_exact_metadata(&retrieval, &extracted.frontmatter);
-    let source_frontmatter = Arc::new(extracted.frontmatter);
-    let properties = extracted.properties;
-    let links_out = extracted.links_out;
-    let coverage = extracted.coverage;
+    let mut aliases = extracted.aliases;
+    let mut frontmatter = extracted.frontmatter;
+    let mut properties = extracted.properties;
+    let mut coverage = extracted.coverage;
 
-    let mut chunks = Vec::new();
-    let mut chunk_ix = 0_u64;
-    let mut prepared_heading_bytes = 0_usize;
-    for section in extracted.sections {
-        for part in split_oversized(&section.content) {
-            if part.trim().is_empty() {
-                continue;
+    let format_policy = descriptor.format.spec().policy;
+    let metadata_only_carrier =
+        format_policy.metadata_only_carrier && frontmatter.title().is_some();
+    let chunks_result = (|| -> Result<Vec<PreparedChunk>, SourcePreparationError> {
+        let mut chunks = Vec::new();
+        let mut chunk_ix = 0_u64;
+        let mut prepared_heading_bytes = 0_usize;
+        for section in extracted.sections {
+            for part in split_oversized(&section.content) {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                if chunks.len() == MAX_PREPARED_CHUNKS_PER_SOURCE {
+                    return Err(chunk_inventory_error());
+                }
+                let heading_text = section.heading_path.join(" ");
+                let normalized_heading = normalize_raw(&heading_text);
+                let heading_cost = heading_path_bytes(&section.heading_path)
+                    .saturating_add(heading_text.len())
+                    .saturating_add(normalized_heading.as_ref().map_or(0, String::len));
+                prepared_heading_bytes = prepared_heading_bytes
+                    .checked_add(heading_cost)
+                    .filter(|total| *total <= MAX_PREPARED_HEADING_BYTES_PER_SOURCE)
+                    .ok_or_else(heading_inventory_error)?;
+                let content = part.trim().to_owned();
+                let chunk = Chunk {
+                    chunk_id: chunk_id(
+                        &descriptor.vault_id,
+                        descriptor.room.as_deref(),
+                        &descriptor.path,
+                        &section.heading_path,
+                        chunk_ix,
+                        format_policy.role_tagged_chunk_ids.then_some(section.role),
+                    ),
+                    vault_id: descriptor.vault_id.clone(),
+                    room: descriptor.room.clone(),
+                    path: descriptor.path.clone(),
+                    heading_path: section.heading_path.clone(),
+                    content,
+                    frontmatter: Frontmatter::default(),
+                    links_out: SharedList::default(),
+                    mtime: descriptor.mtime,
+                    content_hash: content_hash.clone(),
+                    chunking_version: CHUNKING_VERSION,
+                };
+                let boosted_fields =
+                    !format_policy.suppress_non_primary_boosts || section.role.is_primary();
+                chunks.push(PreparedChunk {
+                    normalized_heading: boosted_fields.then_some(normalized_heading).flatten(),
+                    heading_text: if boosted_fields {
+                        heading_text
+                    } else {
+                        String::new()
+                    },
+                    technical_identifiers: if boosted_fields {
+                        technical_identifiers(&chunk.content)
+                    } else {
+                        Vec::new()
+                    },
+                    content_role: section.role,
+                    source_locator: section.locator.clone(),
+                    source_format: None,
+                    extraction_coverage: None,
+                    source_properties: PropertyBag::default(),
+                    source_frontmatter: Arc::default(),
+                    chunk,
+                });
+                chunk_ix += 1;
             }
-            if chunks.len() == MAX_PREPARED_CHUNKS_PER_SOURCE {
-                return Err(chunk_inventory_error());
-            }
-            let heading_text = section.heading_path.join(" ");
-            let normalized_heading = normalize_raw(&heading_text);
-            let heading_cost = heading_path_bytes(&section.heading_path)
-                .saturating_add(heading_text.len())
-                .saturating_add(normalized_heading.as_ref().map_or(0, String::len));
-            prepared_heading_bytes = prepared_heading_bytes
-                .checked_add(heading_cost)
-                .filter(|total| *total <= MAX_PREPARED_HEADING_BYTES_PER_SOURCE)
-                .ok_or_else(heading_inventory_error)?;
-            let content = part.trim().to_owned();
+        }
+
+        // Source-owned metadata may need a deterministic empty carrier without
+        // copying canonical metadata into body content. HTML uses this for a
+        // title-only document; existing property-only sources retain their
+        // current behavior.
+        if chunks.is_empty() && (!properties.is_empty() || metadata_only_carrier) {
             let chunk = Chunk {
                 chunk_id: chunk_id(
                     &descriptor.vault_id,
+                    descriptor.room.as_deref(),
                     &descriptor.path,
-                    &section.heading_path,
-                    chunk_ix,
-                    (descriptor.format == SourceFormat::Excel).then_some(section.role),
+                    &[],
+                    0,
+                    format_policy
+                        .role_tagged_chunk_ids
+                        .then_some(ContentRole::Primary),
                 ),
                 vault_id: descriptor.vault_id.clone(),
                 room: descriptor.room.clone(),
                 path: descriptor.path.clone(),
-                heading_path: section.heading_path.clone(),
-                content,
+                heading_path: Vec::new(),
+                content: String::new(),
                 frontmatter: Frontmatter::default(),
-                links_out: links_out.clone(),
+                links_out: SharedList::default(),
                 mtime: descriptor.mtime,
                 content_hash: content_hash.clone(),
                 chunking_version: CHUNKING_VERSION,
             };
-            // Amendment 10b: non-primary Excel content is "searchable, never
-            // boosted". Its text still lands in the plain content field, but
-            // it must not feed the boosted heading or technical-identifier
-            // lanes — formula text in particular parses as identifiers, which
-            // would hand latent content the largest boost in the schema.
-            let boosted_fields =
-                descriptor.format != SourceFormat::Excel || section.role.is_primary();
             chunks.push(PreparedChunk {
-                normalized_heading: boosted_fields.then_some(normalized_heading).flatten(),
-                heading_text: if boosted_fields {
-                    heading_text
-                } else {
-                    String::new()
-                },
-                technical_identifiers: if boosted_fields {
-                    technical_identifiers(&chunk.content)
-                } else {
-                    Vec::new()
-                },
-                content_role: section.role,
-                source_locator: section.locator.clone(),
-                source_format: Some(descriptor.format),
-                extraction_coverage: Some(coverage),
-                source_properties: properties.clone(),
-                source_frontmatter: Arc::clone(&source_frontmatter),
+                heading_text: String::new(),
+                normalized_heading: None,
+                technical_identifiers: Vec::new(),
+                content_role: ContentRole::Primary,
+                source_locator: None,
+                source_format: None,
+                extraction_coverage: None,
+                source_properties: PropertyBag::default(),
+                source_frontmatter: Arc::default(),
                 chunk,
             });
-            chunk_ix += 1;
         }
-    }
+        Ok(chunks)
+    })();
+    let mut chunks = match chunks_result {
+        Ok(chunks) => chunks,
+        Err(error) => {
+            return Ok(skipped_preparation(
+                descriptor,
+                source_key,
+                empty_retrieval,
+                Some(content_hash),
+                ExtractionCoverage::Quarantined,
+                error.message,
+            ));
+        }
+    };
 
-    // A source with authored properties but no text still needs a deterministic searchable result.
-    // Its empty portable chunk carries no source-level projection; native indexing shares both
-    // source-owned views.
-    if chunks.is_empty() && !properties.is_empty() {
-        let chunk = Chunk {
-            chunk_id: chunk_id(
-                &descriptor.vault_id,
-                &descriptor.path,
-                &[],
-                0,
-                (descriptor.format == SourceFormat::Excel).then_some(ContentRole::Primary),
-            ),
-            vault_id: descriptor.vault_id.clone(),
-            room: descriptor.room.clone(),
-            path: descriptor.path.clone(),
-            heading_path: Vec::new(),
-            content: String::new(),
-            frontmatter: Frontmatter::default(),
-            links_out,
-            mtime: descriptor.mtime,
-            content_hash: content_hash.clone(),
-            chunking_version: CHUNKING_VERSION,
-        };
-        chunks.push(PreparedChunk {
-            heading_text: String::new(),
-            normalized_heading: None,
-            technical_identifiers: Vec::new(),
-            content_role: ContentRole::Primary,
-            source_locator: None,
-            source_format: Some(descriptor.format),
-            extraction_coverage: Some(coverage),
-            source_properties: properties.clone(),
-            source_frontmatter: Arc::clone(&source_frontmatter),
-            chunk,
-        });
+    if fit_passage_metadata(
+        &mut properties,
+        &mut frontmatter,
+        &mut aliases,
+        MAX_PASSAGE_METADATA_BYTES_PER_SOURCE / chunks.len().max(1),
+    ) {
+        coverage = ExtractionCoverage::IndexedPartial;
+        let notice = "some aliases, tags or other note details were left out because they are \
+                      too long to repeat for every section; all of the text is searchable";
+        warning = Some(warning.map_or_else(
+            || notice.to_owned(),
+            |warning| format!("{warning}; {notice}"),
+        ));
     }
+    let retrieval = retrieval_metadata(&descriptor.path, aliases);
+    let normalized_exact = source_exact_metadata(&retrieval, &frontmatter);
+    let canonical_frontmatter = (descriptor.format == SourceFormat::Html
+        && frontmatter != Frontmatter::from_properties(&properties))
+    .then(|| frontmatter.clone());
+    share_source_metadata(
+        &mut chunks,
+        descriptor.format,
+        coverage,
+        &properties,
+        &Arc::new(frontmatter),
+        &SharedList::from(extracted.links_out),
+    );
 
     Ok(SourcePreparation {
         schema_version: SOURCE_PREPARATION_SCHEMA_VERSION,
@@ -412,6 +546,7 @@ pub fn prepare_source_buffer(
         retrieval,
         normalized_exact,
         frontmatter: properties,
+        canonical_frontmatter,
         chunks,
         kind: SourcePreparationKind::Indexed,
         warning,
@@ -419,11 +554,38 @@ pub fn prepare_source_buffer(
 }
 
 pub fn source_key(vault_id: &str, path: &str) -> String {
+    room_source_key(vault_id, None, path)
+}
+
+pub fn room_source_key(vault_id: &str, room: Option<&str>, path: &str) -> String {
+    crate::encode_lower_hex(&identity_digest(vault_id, room, path, None).finalize())
+}
+
+fn identity_digest(
+    vault_id: &str,
+    room: Option<&str>,
+    path: &str,
+    chunk: Option<(&[String], u64)>,
+) -> Sha256 {
     let mut digest = Sha256::new();
-    digest.update(b"kwiry-source-v1\0");
+    let domain: &[u8] = match (ROOM_INCLUSIVE_IDS, chunk.is_some()) {
+        (true, true) => b"kwiry-chunk-v2\0",
+        (true, false) => b"kwiry-source-v2\0",
+        (false, true) => b"kwiry-chunk-v1\0",
+        (false, false) => b"kwiry-source-v1\0",
+    };
+    digest.update(domain);
     update_component(&mut digest, vault_id.as_bytes());
+    if ROOM_INCLUSIVE_IDS {
+        update_component(&mut digest, room.unwrap_or_default().as_bytes());
+    }
     update_component(&mut digest, path.as_bytes());
-    format!("{:x}", digest.finalize())
+    if let Some((heading, index)) = chunk {
+        let heading = serde_json::to_vec(heading).expect("heading paths serialize");
+        update_component(&mut digest, &heading);
+        digest.update(index.to_le_bytes());
+    }
+    digest
 }
 
 fn validate_descriptor(descriptor: &SourceDescriptor) -> Result<(), SourcePreparationError> {
@@ -497,6 +659,7 @@ fn skipped_preparation(
         normalized_exact: source_exact_metadata(&retrieval, &Frontmatter::default()),
         retrieval,
         frontmatter: Default::default(),
+        canonical_frontmatter: None,
         chunks: Vec::new(),
         kind: SourcePreparationKind::Skipped,
         warning: Some(warning),
@@ -512,7 +675,7 @@ pub(crate) fn retrieval_metadata(path: &str, aliases: Vec<String>) -> RetrievalM
     RetrievalMetadata {
         filename,
         stem,
-        aliases,
+        aliases: aliases.into(),
     }
 }
 
@@ -555,78 +718,90 @@ fn heading_path_bytes(path: &[String]) -> usize {
 }
 
 fn split_oversized(source: &str) -> Vec<&str> {
-    let boundaries = char_boundaries(source);
-    let char_count = boundaries.len().saturating_sub(1);
+    let char_count = source.chars().count();
     if char_count <= MAX_CHUNK_CHARS {
         return vec![source];
     }
 
+    // Keep preparation memory proportional to the emitted chunk inventory. The
+    // old implementation materialized one usize per source character, which
+    // alone consumed roughly 80 MiB for a maximum-size ASCII source. This scan
+    // preserves the same split preference without retaining whole-source
+    // boundary state.
     let mut parts = Vec::new();
-    let mut start = 0;
-    while start < char_count {
-        let target = (start + MAX_CHUNK_CHARS).min(char_count);
-        let end = if target == char_count {
-            target
+    let mut start_byte = 0_usize;
+    let mut start_char = 0_usize;
+    while start_char < char_count {
+        let remaining = char_count - start_char;
+        let target_chars = remaining.min(MAX_CHUNK_CHARS);
+        let target_byte = byte_after_chars(source, start_byte, target_chars);
+        let end_byte = if target_chars == remaining {
+            target_byte
         } else {
-            find_split(source, &boundaries, start, target)
+            find_split_byte(source, start_byte, target_byte)
         };
-        parts.push(&source[boundaries[start]..boundaries[end]]);
-        if end == char_count {
+        parts.push(&source[start_byte..end_byte]);
+        let emitted_chars = source[start_byte..end_byte].chars().count();
+        let end_char = start_char + emitted_chars;
+        if end_char == char_count {
             break;
         }
-        let next = end.saturating_sub(CHUNK_OVERLAP_CHARS);
-        start = if next > start { next } else { end };
+        if emitted_chars > CHUNK_OVERLAP_CHARS {
+            start_byte = byte_before_end_chars(source, end_byte, CHUNK_OVERLAP_CHARS);
+            start_char = end_char - CHUNK_OVERLAP_CHARS;
+        } else {
+            start_byte = end_byte;
+            start_char = end_char;
+        }
     }
     parts
 }
 
-fn char_boundaries(source: &str) -> Vec<usize> {
-    source
+fn byte_after_chars(source: &str, start_byte: usize, count: usize) -> usize {
+    source[start_byte..]
         .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(source.len()))
-        .collect()
+        .nth(count)
+        .map_or(source.len(), |(offset, _)| start_byte + offset)
 }
 
-fn find_split(source: &str, boundaries: &[usize], start: usize, target: usize) -> usize {
-    let floor = start + (MAX_CHUNK_CHARS * 3 / 4);
-    let search: Range<usize> = floor.min(target)..target;
+fn byte_before_end_chars(source: &str, end_byte: usize, count: usize) -> usize {
+    source[..end_byte]
+        .char_indices()
+        .rev()
+        .nth(count.saturating_sub(1))
+        .map_or(0, |(byte, _)| byte)
+}
 
-    for index in search.clone().rev() {
-        let byte = boundaries[index];
+fn find_split_byte(source: &str, start_byte: usize, target_byte: usize) -> usize {
+    let floor_chars = MAX_CHUNK_CHARS * 3 / 4;
+    let mut paragraph = None;
+    let mut whitespace = None;
+    for (index, (offset, character)) in source[start_byte..target_byte].char_indices().enumerate() {
+        if index < floor_chars {
+            continue;
+        }
+        let byte = start_byte + offset;
         if source[..byte].ends_with("\n\n") {
-            return index;
+            paragraph = Some(byte);
+        }
+        if character.is_whitespace() {
+            whitespace = Some(byte);
         }
     }
-    for index in search.rev() {
-        let byte = boundaries[index];
-        if source[byte..]
-            .chars()
-            .next()
-            .is_some_and(char::is_whitespace)
-        {
-            return index;
-        }
-    }
-    target
+    paragraph.or(whitespace).unwrap_or(target_byte)
 }
 
-fn chunk_id(
+pub(crate) fn chunk_id(
     vault_id: &str,
+    room: Option<&str>,
     path: &str,
     heading_path: &[String],
     chunk_ix: u64,
-    excel_role: Option<ContentRole>,
+    content_role_tag: Option<ContentRole>,
 ) -> String {
-    let heading_json = serde_json::to_vec(heading_path).expect("heading paths serialize");
-    let mut digest = Sha256::new();
-    digest.update(b"kwiry-chunk-v1\0");
-    update_component(&mut digest, vault_id.as_bytes());
-    update_component(&mut digest, path.as_bytes());
-    update_component(&mut digest, &heading_json);
-    digest.update(chunk_ix.to_le_bytes());
-    let mut digest = digest.finalize();
-    if let Some(role) = excel_role {
+    let mut digest =
+        identity_digest(vault_id, room, path, Some((heading_path, chunk_ix))).finalize();
+    if let Some(role) = content_role_tag {
         let tag = match role {
             ContentRole::Primary => 0x00,
             ContentRole::Supporting => 0x40,
@@ -634,11 +809,11 @@ fn chunk_id(
         };
         digest[0] = (digest[0] & 0x3f) | tag;
     }
-    format!("{digest:x}")
+    crate::encode_lower_hex(&digest)
 }
 
 #[cfg(feature = "native")]
-pub(crate) fn excel_content_role_from_chunk_id(chunk_id: &str) -> Option<ContentRole> {
+pub(crate) fn tagged_content_role_from_chunk_id(chunk_id: &str) -> Option<ContentRole> {
     let prefix = chunk_id.get(..2)?;
     let first = u8::from_str_radix(prefix, 16).ok()?;
     match first & 0xc0 {
@@ -654,8 +829,8 @@ fn update_component(digest: &mut Sha256, bytes: &[u8]) {
     digest.update(bytes);
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
+    crate::encode_lower_hex(&Sha256::digest(bytes))
 }
 
 mod frontmatter_abi {
@@ -921,14 +1096,23 @@ mod tests {
     }
 
     #[test]
-    fn excel_role_bytes_order_primary_before_supporting_before_latent() {
+    fn content_role_tag_bytes_order_primary_before_supporting_before_latent() {
         // The role byte leads the chunk ID, and both engines break score ties
         // by ascending chunk ID. This lexicographic property is therefore the
         // whole tie-break: at equal text evidence a primary cell outranks a
         // supporting one, which outranks a latent one. If the tag values or
         // their position ever change, ranking silently loses that guarantee,
         // so the ordering is pinned here rather than assumed.
-        let id = |role| chunk_id("vault", "sheet.xlsx", &["Sheet1".to_owned()], 0, Some(role));
+        let id = |role| {
+            chunk_id(
+                "vault",
+                None,
+                "sheet.xlsx",
+                &["Sheet1".to_owned()],
+                0,
+                Some(role),
+            )
+        };
         let primary = id(ContentRole::Primary);
         let supporting = id(ContentRole::Supporting);
         let latent = id(ContentRole::Latent);
@@ -952,7 +1136,7 @@ mod tests {
         assert_eq!(first.chunks[0].chunk_id, second.chunks[0].chunk_id);
         assert_eq!(
             first.chunks[0].chunk_id,
-            "a61e028408e29dd7c2e149c54d04780b797c7caed86a05550b9e395d65da6d99"
+            "d55eab3b9b7cfc214621a18e21f6cedf3d66df224b69d3a6f429353a5be40f3e"
         );
         assert_ne!(first.chunks[0].chunk_id, moved.chunks[0].chunk_id);
         let serialized = serde_json::to_value(&first).unwrap();
@@ -1348,8 +1532,8 @@ views:
 
     #[test]
     fn serializes_legacy_fields_once_without_chunk_count_amplification() {
-        let title = "legacy-title-marker-".repeat(7_000);
-        let first_tag = "legacy-tag-marker-".repeat(5_000);
+        let title = "legacy-title-marker-".repeat(1_000);
+        let first_tag = "legacy-tag-marker-".repeat(1_000);
         let body = "bodyword ".repeat(120_000);
         let source = format!("---\ntitle: {title}\ntags: [{first_tag}, second]\n---\n{body}");
         let prepared = prepare_source_buffer(
@@ -1378,6 +1562,130 @@ views:
             source.len(),
             encoded.len()
         );
+    }
+
+    #[test]
+    fn a_long_index_note_keeps_one_copy_of_its_links() {
+        let mut source = String::new();
+        for topic in 0..500 {
+            source.push_str(&format!("## Topic {topic}\n\n"));
+            for note in 0..20 {
+                source.push_str(&format!(
+                    "- [[Projects/Area/Meeting notes {topic}-{note}]]\n"
+                ));
+            }
+        }
+        let prepared = prepare_source_buffer(
+            &descriptor("index.md", SourceFormat::Markdown, source.as_bytes()),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedComplete);
+        assert_eq!(prepared.chunks.len(), 500);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.links_out.len() == 10_000
+                && chunk
+                    .links_out
+                    .shares_storage_with(&prepared.chunks[0].links_out)
+        }));
+
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert!(
+            encoded.len() < source.len() * 4,
+            "serialized links unexpectedly amplified from {} to {} bytes",
+            source.len(),
+            encoded.len()
+        );
+        let restored: SourcePreparation = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, prepared);
+        assert!(
+            restored.chunks[499]
+                .links_out
+                .shares_storage_with(&restored.chunks[0].links_out)
+        );
+    }
+
+    #[test]
+    fn a_note_over_the_metadata_limit_keeps_its_text_and_reports_partial_coverage() {
+        let aliases = (0..6_000)
+            .map(|index| format!("  - Name {index:04}\n"))
+            .collect::<String>();
+        let body = (0..5_000)
+            .map(|index| format!("# H{index}\n\nword{index}\n"))
+            .collect::<String>();
+        let source =
+            format!("---\ntitle: Everyone\naliases:\n{aliases}tags: [people]\n---\n{body}");
+        let prepared = prepare_source_buffer(
+            &descriptor("people.md", SourceFormat::Markdown, source.as_bytes()),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.kind, SourcePreparationKind::Indexed);
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedPartial);
+        assert!(
+            prepared
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("all of the text is searchable")
+        );
+        assert_eq!(prepared.chunks.len(), 5_000);
+        assert!(prepared.chunks[4_999].content.contains("word4999"));
+        assert_eq!(
+            prepared.chunks[0].extraction_coverage,
+            Some(ExtractionCoverage::IndexedPartial)
+        );
+
+        let kept = &prepared.retrieval.aliases;
+        assert!(
+            kept.len() > 100 && kept.len() < 6_000,
+            "kept {}",
+            kept.len()
+        );
+        assert_eq!(kept[0], "Name 0000");
+        assert_eq!(prepared.normalized_exact.aliases.len(), kept.len());
+        assert_eq!(prepared.normalized_exact.title.as_deref(), Some("everyone"));
+        let carried = kept.iter().map(String::len).sum::<usize>();
+        assert!(carried * prepared.chunks.len() <= MAX_PASSAGE_METADATA_BYTES_PER_SOURCE);
+
+        // The plugin derives tags and aliases from the property bag, so the bag
+        // has to agree with what the native index stores.
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        let restored: SourcePreparation = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, prepared);
+    }
+
+    #[test]
+    fn a_very_long_title_over_the_metadata_limit_is_left_out_as_partial() {
+        let title = "legacy-title-marker-".repeat(7_000);
+        let first_tag = "legacy-tag-marker-".repeat(5_000);
+        let body = "bodyword ".repeat(120_000);
+        let source = format!("---\ntitle: {title}\ntags: [{first_tag}, second]\n---\n{body}");
+        let prepared = prepare_source_buffer(
+            &descriptor(
+                "legacy-amplification.md",
+                SourceFormat::Markdown,
+                source.as_bytes(),
+            ),
+            source.as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(prepared.coverage, ExtractionCoverage::IndexedPartial);
+        assert!(prepared.warning.is_some());
+        assert!(prepared.chunks.len() > 250);
+        assert!(prepared.chunks.iter().all(|chunk| {
+            chunk.content.contains("bodyword")
+                && chunk.source_frontmatter.title().is_none()
+                && chunk.source_frontmatter.tags() == [first_tag.trim_end(), "second"]
+        }));
+        assert_eq!(prepared.normalized_exact.title, None);
+        assert_eq!(prepared.frontmatter.get("title"), None);
+        let encoded = serde_json::to_string(&prepared).unwrap();
+        assert_eq!(encoded.matches(&title).count(), 0);
+        assert_eq!(encoded.matches(&first_tag).count(), 1);
     }
 
     #[test]
@@ -1449,6 +1757,19 @@ views:
         assert_eq!(prepared.kind, SourcePreparationKind::Skipped);
         assert_eq!(prepared.byte_length, MAX_FILE_BYTES + 1);
         assert!(prepared.content_hash.is_none());
+
+        let html = prepare_source_buffer(
+            &descriptor("large.html", SourceFormat::Html, &oversized),
+            &oversized,
+        )
+        .unwrap();
+        assert_eq!(html.kind, SourcePreparationKind::Skipped);
+        assert_eq!(html.coverage, ExtractionCoverage::Quarantined);
+        assert_eq!(
+            html.warning.as_deref(),
+            Some("HTML extraction exceeded a mandatory budget")
+        );
+        assert!(html.content_hash.is_none());
     }
 
     #[test]
@@ -1467,6 +1788,98 @@ views:
         assert_eq!(
             serde_json::from_str::<SourceDescriptor>(&encoded).unwrap(),
             descriptor
+        );
+    }
+
+    #[test]
+    fn source_hashes_keys_and_chunk_ids_are_pinned() {
+        assert_eq!(
+            hex_digest(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_digest(b"286"),
+            "00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60"
+        );
+
+        let empty =
+            prepare_source_buffer(&descriptor("empty.md", SourceFormat::Markdown, b""), b"")
+                .unwrap();
+        assert_eq!(
+            empty.content_hash.as_deref(),
+            Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        );
+        let leading_zero = prepare_source_buffer(
+            &descriptor("zero.md", SourceFormat::Markdown, b"286"),
+            b"286",
+        )
+        .unwrap();
+        assert_eq!(
+            leading_zero.content_hash.as_deref(),
+            Some("00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60")
+        );
+
+        assert_eq!(
+            source_key("a", "note.md"),
+            "592000aef1aa6b5df19156a34feea7fd42edd28f240ee0ccaf538dd68ce26244"
+        );
+        assert_eq!(
+            room_source_key("a", Some("room-1"), "note.md"),
+            "0ac562aa8bfc8ec66d3a35f08ee2d4f8e958035f01d1fbd02bd8e7a57947da2a"
+        );
+
+        let heading = vec!["Heading".to_owned()];
+        assert_eq!(
+            chunk_id("vault", Some("room-1"), "a.md", &heading, 0, None),
+            "1970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Primary)
+            ),
+            "1970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Supporting)
+            ),
+            "5970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                Some("room-1"),
+                "a.md",
+                &heading,
+                0,
+                Some(ContentRole::Latent)
+            ),
+            "9970a4b063c6502f7b02a86f85a677567dc67be73da4fe17ff902cf2e3df21ab"
+        );
+        assert_eq!(
+            chunk_id(
+                "vault",
+                None,
+                "a.md",
+                &heading,
+                49,
+                Some(ContentRole::Primary)
+            ),
+            "00cdfb32be08e535ec165196c3fc47f29cc6a2f3fce5c64dad25919b550a559a"
         );
     }
 }

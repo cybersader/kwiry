@@ -8,8 +8,9 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import { MIN_STANDARD_SOURCES } from "../src/worker/protocol";
 import {
   openFts5Generation,
   type Fts5GenerationIndex,
@@ -17,13 +18,28 @@ import {
 } from "../src/worker/fts5-index";
 import type {
   ExecutionPlan,
+  FinalizedLexicalV2Rank,
   FinalizedQuery,
+  LexicalV2RankInput,
   PreparedQuery,
   QueryEvidenceObservation,
   QueryEvidenceStageKind,
   SourcePreparation,
   StagePlan,
 } from "../src/worker/rust-adapter";
+
+const rustRankBridge = vi.hoisted(() => ({
+  finalize: null as ((input: LexicalV2RankInput) => FinalizedLexicalV2Rank) | null,
+}));
+
+vi.mock("../src/worker/rust-adapter", () => ({
+  LEXICAL_V2_RANK_SCHEMA_VERSION: 2,
+  finalizeLexicalV2RankWithRust: (input: LexicalV2RankInput): FinalizedLexicalV2Rank => {
+    if (input.schema_version !== 2) throw new Error("unexpected lexical-v2 rank schema");
+    if (rustRankBridge.finalize === null) throw new Error("portable Rust rank bridge is not ready");
+    return rustRankBridge.finalize(input);
+  },
+}));
 
 interface CorpusDocument {
   scope: string;
@@ -52,6 +68,7 @@ interface CorpusCase {
   assistance: "explicit_syntax_bypass" | "eligible";
   execution: "explicit_bypass" | "ready" | "empty_no_evidence";
   stages: QueryEvidenceStageKind[];
+  partial_condition?: StagePlan["condition"];
   anchors: string[];
   expected_paths?: ExpectedPath[];
   excluded_paths?: string[];
@@ -91,6 +108,7 @@ interface RawRustAdapter {
   prepare_source(request: string, bytes: Uint8Array): string;
   prepare_query(request: string): string;
   finalize_query(request: string): string;
+  finalize_lexical_v2_rank(request: string): string;
 }
 let rustAdapter: RawRustAdapter;
 let adapterPackageDirectory: string | null = null;
@@ -144,7 +162,7 @@ function finalizeQueryWithRust(
     operation: "finalize_query",
     query,
     evidence_report: {
-      schema_version: 7,
+      schema_version: 12,
       identifier_probe_matched: evidence.identifier_probe_matched,
       term_support: evidence.term_support,
     },
@@ -176,6 +194,13 @@ beforeAll(async () => {
     "--out-name", "kwiry_obsidian_wasm",
   ], adapterRoot);
   rustAdapter = require(join(adapterPackageDirectory, "kwiry_obsidian_wasm.js")) as RawRustAdapter;
+  rustRankBridge.finalize = (input) => adapterResult<FinalizedLexicalV2Rank>(
+    rustAdapter.finalize_lexical_v2_rank(JSON.stringify({
+      abi_version: 3,
+      operation: "finalize_lexical_v2_rank",
+      input,
+    })),
+  );
 
   const initializeSqlite = sqlite3InitModule as unknown as (options: {
     print: () => void;
@@ -185,6 +210,7 @@ beforeAll(async () => {
 }, 120_000);
 
 afterAll(() => {
+  rustRankBridge.finalize = null;
   if (adapterPackageDirectory !== null) rmSync(adapterPackageDirectory, { recursive: true, force: true });
 });
 
@@ -240,10 +266,11 @@ function stageKind(stage: StagePlan): QueryEvidenceStageKind | "explicit" {
 
 function singleStagePlan(stage: StagePlan): ExecutionPlan {
   return {
-    schema_version: 6,
-    profile_id: "lexical-v1",
+    schema_version: 11,
+    profile_id: stage.plan_id === "lexical_explicit_v3" ? "lexical-v1" : "lexical-v2",
     disposition: stage.plan_id === "lexical_explicit_v3" ? "explicit_bypass" : "ready",
     max_total_candidates: 512,
+    min_standard_sources: MIN_STANDARD_SOURCES,
     stages: [{ ...stage, ordinal: 0 }],
   };
 }
@@ -265,17 +292,31 @@ describe("shared lexical-v1 conformance corpus", () => {
         const { observation, finalized } = execute(index, testCase.query);
         expect(finalized.plan.assistance, `${testCase.id} assistance`).toBe(testCase.assistance);
         expect(finalized.plan.execution, `${testCase.id} execution`).toBe(testCase.execution);
-        // The corpus lists the bounded stage envelope. Rust deliberately omits
-        // the partial-coverage relaxation when every probed term has direct
-        // support, because that tier would be redundant rather than broader.
-        const expectedStages = observation.term_support.every((support) =>
-          support.document_frequency > 0)
-          ? testCase.stages.filter((stage) => stage !== "partial_coverage")
-          : testCase.stages;
+        // Most corpus entries list the bounded stage envelope because backend
+        // token support can omit a redundant always-on partial stage. A declared
+        // condition is an exact expectation for the fully supported fallback.
+        const expectedStages = testCase.partial_condition !== undefined
+          ? testCase.stages
+          : observation.term_support.every((support) => support.document_frequency > 0)
+            ? testCase.stages.filter((stage) => stage !== "partial_coverage")
+            : testCase.stages;
         expect(
           finalized.plan.evidence_stages.map((stage) => stage.kind),
           `${testCase.id} stages`,
         ).toEqual(expectedStages);
+        if (testCase.partial_condition !== undefined) {
+          expect(
+            finalized.plan.evidence_stages.find((stage) =>
+              stage.kind === "partial_coverage")?.condition,
+            `${testCase.id} partial condition`,
+          ).toBe(testCase.partial_condition);
+          expect(
+            finalized.execution_plan.stages
+              .filter((stage) => stage.plan_id === "lexical_partial_coverage_v3")
+              .every((stage) => stage.condition === testCase.partial_condition),
+            `${testCase.id} partial lane conditions`,
+          ).toBe(true);
+        }
         expect(
           finalized.plan.term_intents
             .filter((intent) => intent.role === "required_identifier_anchor")
@@ -291,6 +332,10 @@ describe("shared lexical-v1 conformance corpus", () => {
 
         const hits = index.search(finalized.execution_plan, testCase.limit);
         const hitPaths = hits.map((hit) => hit.path);
+        if (testCase.id === "sparse-three-term-prefix-aware-partial") {
+          expect(index.searchWithCandidateWindow(finalized.execution_plan, testCase.limit)
+            .lexical_match_quality).toBe("mixed");
+        }
         for (const excluded of testCase.excluded_paths ?? []) {
           expect(hitPaths, `${testCase.id} excluded ${excluded}`).not.toContain(excluded);
         }
@@ -336,8 +381,10 @@ describe("shared lexical-v1 conformance corpus", () => {
         .map((hit) => hit.path)).toContain("scope-allowed.md");
 
       const combinedResult = execute(combined, testCase!.query);
-      expect(combinedResult.finalized.plan.evidence_stages.map((stage) => stage.kind))
-        .not.toContain("partial_coverage");
+      const combinedPartial = combinedResult.finalized.plan.evidence_stages.find((stage) =>
+        stage.kind === "partial_coverage");
+      expect(combinedPartial?.condition)
+        .toBe("if_fewer_than_minimum_standard_sources");
       expect(combined.search(combinedResult.finalized.execution_plan, testCase!.limit)
         .map((hit) => hit.path)).toContain("scope-forbidden.md");
 
@@ -409,6 +456,83 @@ describe("shared lexical-v1 conformance corpus", () => {
     } finally {
       index.close();
     }
+  });
+
+  it("keeps portable prefix vocabulary discovery inside the Rust-declared body scope", () => {
+    const index = openFts5Generation(sqlite, undefined, "active-vault");
+    try {
+      index.replaceSource(prepareDocument({
+        scope: "body-scope",
+        path: "standard.md",
+        markdown: "# Standard\nember cobalt marker",
+      }));
+      index.replaceSource(prepareDocument({
+        scope: "body-scope",
+        path: "target.md",
+        markdown: "# Target\nemberzz",
+      }));
+      for (let value = 0; value < 16; value += 1) {
+        index.replaceSource(prepareDocument({
+          scope: "body-scope",
+          path: `decoy-${String(value).padStart(2, "0")}.md`,
+          markdown: `---\ntitle: Embertitle${String(value).padStart(2, "0")}\n---\n# Decoy\nneutral body`,
+        }));
+      }
+
+      const { observation, finalized } = execute(index, "in:body ember cobalt marker");
+      expect(observation.prefix_expansions[0]?.terms).toEqual(["ember", "emberzz"]);
+      const result = index.searchWithCandidateWindow(finalized.execution_plan, 100);
+      expect(result.lexical_match_quality).toBe("mixed");
+      expect(result.hits[0]?.path).toBe("standard.md");
+      expect(result.hits.map((hit) => hit.path)).toContain("target.md");
+      expect(result.hits.every((hit) => !hit.path.startsWith("decoy-"))).toBe(true);
+    } finally {
+      index.close();
+    }
+  });
+
+  it("gates emphasized portable partial lanes on all distinct standard sources", () => {
+    const search = (standardSources: number) => {
+      const index = openFts5Generation(sqlite, undefined, "active-vault");
+      try {
+        for (let value = 0; value < standardSources; value += 1) {
+          index.replaceSource(prepareDocument({
+            scope: "emphasis-gate",
+            path: `standard-${String(value).padStart(2, "0")}.md`,
+            markdown: "---\ntitle: Cedar\n---\n# Marker\namber",
+          }));
+        }
+        index.replaceSource(prepareDocument({
+          scope: "emphasis-gate",
+          path: "partial-target.md",
+          markdown: "---\ntitle: Amberfield\n---\n# Target\nneutral body",
+        }));
+        const { finalized } = execute(index, ">title amber cedar marker");
+        const lanes = finalized.execution_plan.stages;
+        const firstPartial = lanes.findIndex((stage) =>
+          stage.plan_id === "lexical_partial_coverage_v3");
+        expect(firstPartial).toBeGreaterThan(0);
+        expect(lanes.slice(0, firstPartial).every((stage) =>
+          stage.plan_id !== "lexical_partial_coverage_v3")).toBe(true);
+        expect(lanes.slice(firstPartial).every((stage) =>
+          stage.plan_id === "lexical_partial_coverage_v3")).toBe(true);
+        return index.searchWithCandidateWindow(finalized.execution_plan, 100);
+      } finally {
+        index.close();
+      }
+    };
+
+    const sparse = search(19);
+    expect(sparse.lexical_match_quality).toBe("mixed");
+    expect(sparse.hits).toHaveLength(20);
+    expect(sparse.hits.at(-1)?.path).toBe("partial-target.md");
+    expect(sparse.hits.slice(0, 19).every((hit) => hit.path.startsWith("standard-")))
+      .toBe(true);
+
+    const threshold = search(20);
+    expect(threshold.lexical_match_quality).toBe("standard_only");
+    expect(threshold.hits).toHaveLength(20);
+    expect(threshold.hits.every((hit) => hit.path.startsWith("standard-"))).toBe(true);
   });
 
   it("enforces the shared byte, term, prefix, stage, and candidate bounds", () => {

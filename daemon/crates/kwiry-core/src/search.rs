@@ -35,18 +35,24 @@ use crate::model::{LexicalSearchRequest, ResourceKey, SearchHit};
 use crate::query::classify_query;
 use crate::query::{
     LEXICAL_QUERY_PLAN_SCHEMA_VERSION, LexicalQueryPlan, QueryAssistanceEligibility,
-    QueryEvidenceReport, QueryEvidenceStage, QueryEvidenceStageKind, QueryExecutionDisposition,
-    QueryField, QueryFieldGroup, QueryMatchOperator, QueryMetadataField, QueryMetadataProbe,
-    QueryPlanKind, QueryTermProjection, QueryTermRole, QueryTermSupportObservation,
-    prepare_lexical_query,
+    QueryEvidenceReport, QueryEvidenceStage, QueryEvidenceStageCondition, QueryEvidenceStageKind,
+    QueryExecutionDisposition, QueryField, QueryFieldGroup, QueryMatchOperator, QueryMetadataField,
+    QueryMetadataProbe, QueryPlanKind, QueryTermProjection, QueryTermRole,
+    QueryTermSupportObservation, explicit_engine_text, prepare_lexical_query,
 };
 #[cfg(feature = "internal-d5c-preview")]
 use crate::ranking::{
     D5cRelevanceProfile, LexicalEvidenceTier, MAX_RANKING_WORK_UNITS, PropertyPredicate,
-    PropertyRule, QualifiedSourceId, RERANK_INPUT_SCHEMA_VERSION, RankingScalar, RelevanceProfile,
-    RerankCandidate, RerankInput, SourceSignalObservation, rerank_candidates_with_initial_work,
+    PropertyRule, RERANK_INPUT_SCHEMA_VERSION, RankingScalar, RelevanceProfile, RerankCandidate,
+    RerankInput, SourceSignalObservation, rerank_candidates_with_initial_work,
 };
-use crate::source::excel_content_role_from_chunk_id;
+use crate::ranking::{
+    LEXICAL_V2_RANK_SCHEMA_VERSION, LexicalMatchQuality, LexicalV2Candidate, LexicalV2Proof,
+    LexicalV2ProofField, LexicalV2ProofKind, LexicalV2RankInput,
+    MAX_LEXICAL_V2_PROOFS_PER_CANDIDATE, QualifiedSourceId, lexical_match_quality,
+    lexical_v2_evidence_points, rank_lexical_v2,
+};
+use crate::source::tagged_content_role_from_chunk_id;
 
 const MAX_RESULTS: usize = 100;
 const BOOST_FILENAME: f32 = 5.0;
@@ -59,7 +65,6 @@ const BOOST_CONTENT: f32 = 1.0;
 const BOOST_EXACT_METADATA: f32 = 12.0;
 const BOOST_PHRASE: f32 = 4.0;
 const BOOST_CONTENT_IDENTIFIER: f32 = 5.0;
-#[cfg(feature = "internal-d5c-preview")]
 const DESKTOP_AUTHORIZATION_SCOPE: &str = "desktop";
 
 pub fn search_index(data_dir: &Path, request: &LexicalSearchRequest) -> Result<Vec<SearchHit>> {
@@ -89,26 +94,78 @@ pub(crate) fn search_reader(
     limit: usize,
     filters: &SearchFilters,
 ) -> Result<Vec<SearchHit>> {
+    Ok(search_reader_with_quality(index, fields, reader, query_text, limit, filters)?.hits)
+}
+
+pub(crate) fn search_reader_with_quality(
+    index: &Index,
+    fields: &Fields,
+    reader: &IndexReader,
+    query_text: &str,
+    limit: usize,
+    filters: &SearchFilters,
+) -> Result<LexicalSearchOutcome> {
+    let searcher = reader.searcher();
+    search_pinned_with_quality(
+        &[PinnedSearcher {
+            index,
+            fields,
+            searcher: &searcher,
+        }],
+        query_text,
+        limit.min(MAX_RESULTS),
+        filters,
+    )
+}
+
+/// One index of a pinned search set: a searcher the caller already took, so
+/// the caller can pair the hits with state captured at the same moment.
+pub(crate) struct PinnedSearcher<'a> {
+    pub index: &'a Index,
+    pub fields: &'a Fields,
+    pub searcher: &'a Searcher,
+}
+
+/// [`search_reader_with_quality`] over one or more pinned searchers. BM25
+/// statistics are summed over exactly this set. Every index must give its
+/// chunks distinct source keys (distinct owner ids), or identical paths in
+/// two indexes would be merged into one candidate. `limit` counts chunks and
+/// is not capped at `MAX_RESULTS`; the plan's own candidate bound
+/// (`MAX_TOTAL_CANDIDATES`) still applies.
+pub(crate) fn search_pinned_with_quality(
+    targets: &[PinnedSearcher<'_>],
+    query_text: &str,
+    limit: usize,
+    filters: &SearchFilters,
+) -> Result<LexicalSearchOutcome> {
     if query_text.trim().is_empty() {
         return Err(Error::Query("query must not be empty".into()));
     }
+    if targets.is_empty() {
+        return Ok(LexicalSearchOutcome {
+            hits: Vec::new(),
+            exact_names: Vec::new(),
+            match_quality: LexicalMatchQuality::None,
+        });
+    }
 
-    let searcher = reader.searcher();
-    let context = NativeSearchContext {
-        index,
-        fields,
-        searcher: &searcher,
-        resource: None,
-    };
-    let resolved = resolve_query_plan(std::slice::from_ref(&context), query_text)?;
-    let statistics = AuthorizedStatistics::new(vec![searcher.clone()]);
-    execute_lexical_plan(
-        std::slice::from_ref(&context),
-        &resolved,
-        limit.min(MAX_RESULTS),
-        filters,
-        &statistics,
-    )
+    let contexts: Vec<_> = targets
+        .iter()
+        .map(|target| NativeSearchContext {
+            index: target.index,
+            fields: target.fields,
+            searcher: target.searcher,
+            resource: None,
+        })
+        .collect();
+    let resolved = resolve_query_plan(&contexts, query_text)?;
+    let statistics = AuthorizedStatistics::new(
+        targets
+            .iter()
+            .map(|target| target.searcher.clone())
+            .collect(),
+    );
+    execute_lexical_plan(&contexts, &resolved, limit, filters, &statistics)
 }
 
 #[cfg(feature = "internal-d5c-preview")]
@@ -173,6 +230,14 @@ struct NativeSearchContext<'a> {
 struct ResolvedLexicalPlan {
     plan: LexicalQueryPlan,
     prefix_expansions: BTreeMap<u16, Vec<String>>,
+}
+
+pub(crate) struct LexicalSearchOutcome {
+    pub hits: Vec<SearchHit>,
+    /// Per hit, whether the note's file name, title or alias is exactly the
+    /// text searched for. Empty for explicit syntax, which is not ranked on it.
+    pub exact_names: Vec<bool>,
+    pub match_quality: LexicalMatchQuality,
 }
 
 /// The collection length BM25 divides by, summed from the live documents
@@ -248,13 +313,13 @@ fn live_collection_length(searchers: &[Searcher], field: Field) -> tantivy::Resu
 /// documents, and a single request builds a `Bm25Weight` for every term in
 /// every one of the seven boosted fields at every stage of the ladder, so
 /// without the cache one query would rescan the index dozens of times.
-struct AuthorizedStatistics {
+pub(crate) struct AuthorizedStatistics {
     searchers: Vec<Searcher>,
     collection_lengths: std::cell::RefCell<HashMap<Field, u64>>,
 }
 
 impl AuthorizedStatistics {
-    fn new(searchers: Vec<Searcher>) -> Self {
+    pub(crate) fn new(searchers: Vec<Searcher>) -> Self {
         Self {
             searchers,
             collection_lengths: std::cell::RefCell::new(HashMap::new()),
@@ -289,17 +354,31 @@ impl Bm25StatisticsProvider for AuthorizedStatistics {
     }
 }
 
+#[cfg(feature = "internal-d5c-preview")]
 pub(crate) fn search_partitions(
     partitions: &[PartitionReader<'_>],
     query_text: &str,
     limit: usize,
     filters: &SearchFilters,
 ) -> Result<Vec<SearchHit>> {
+    Ok(search_partitions_with_quality(partitions, query_text, limit, filters)?.hits)
+}
+
+pub(crate) fn search_partitions_with_quality(
+    partitions: &[PartitionReader<'_>],
+    query_text: &str,
+    limit: usize,
+    filters: &SearchFilters,
+) -> Result<LexicalSearchOutcome> {
     if query_text.trim().is_empty() {
         return Err(Error::Query("query must not be empty".into()));
     }
     if partitions.is_empty() {
-        return Ok(Vec::new());
+        return Ok(LexicalSearchOutcome {
+            hits: Vec::new(),
+            exact_names: Vec::new(),
+            match_quality: LexicalMatchQuality::None,
+        });
     }
 
     let mut ordered_partitions: Vec<_> = partitions.iter().collect();
@@ -670,9 +749,13 @@ fn execute_lexical_plan(
     limit: usize,
     filters: &SearchFilters,
     statistics: &dyn Bm25StatisticsProvider,
-) -> Result<Vec<SearchHit>> {
+) -> Result<LexicalSearchOutcome> {
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(LexicalSearchOutcome {
+            hits: Vec::new(),
+            exact_names: Vec::new(),
+            match_quality: LexicalMatchQuality::None,
+        });
     }
     resolved
         .plan
@@ -680,17 +763,395 @@ fn execute_lexical_plan(
         .map_err(|error| Error::Query(error.to_string()))?;
 
     match resolved.plan.execution {
-        QueryExecutionDisposition::EmptyNoEvidence => Ok(Vec::new()),
+        QueryExecutionDisposition::EmptyNoEvidence => Ok(LexicalSearchOutcome {
+            hits: Vec::new(),
+            exact_names: Vec::new(),
+            match_quality: LexicalMatchQuality::None,
+        }),
         QueryExecutionDisposition::ExplicitBypass => {
-            execute_explicit(contexts, &resolved.plan, limit, filters, statistics)
+            let hits = execute_explicit(contexts, &resolved.plan, limit, filters, statistics)?;
+            let match_quality = if hits.is_empty() {
+                LexicalMatchQuality::None
+            } else {
+                LexicalMatchQuality::StandardOnly
+            };
+            Ok(LexicalSearchOutcome {
+                hits,
+                exact_names: Vec::new(),
+                match_quality,
+            })
         }
         QueryExecutionDisposition::Ready => {
-            execute_evidence_stages(contexts, resolved, limit, filters, statistics)
+            execute_lexical_v2(contexts, resolved, limit, filters, statistics)
         }
         QueryExecutionDisposition::AwaitingEvidence => Err(Error::Query(
             "query plan reached execution without finalized evidence".to_owned(),
         )),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct NativeLexicalV2Identity {
+    source: QualifiedSourceId,
+    chunk_id: String,
+    path: String,
+}
+
+#[derive(Debug, Clone)]
+struct NativeLexicalV2Hit {
+    source: QualifiedSourceId,
+    hit: SearchHit,
+    proofs: Vec<LexicalV2Proof>,
+}
+
+impl NativeLexicalV2Hit {
+    fn identity(&self) -> NativeLexicalV2Identity {
+        NativeLexicalV2Identity {
+            source: self.source.clone(),
+            chunk_id: self.hit.chunk_id.clone(),
+            path: self.hit.path.clone(),
+        }
+    }
+
+    fn candidate(&self) -> LexicalV2Candidate {
+        LexicalV2Candidate {
+            source: self.source.clone(),
+            chunk_id: self.hit.chunk_id.clone(),
+            path: self.hit.path.clone(),
+            proofs: self.proofs.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LexicalV2Lane {
+    ordinal: u8,
+    field: LexicalV2ProofField,
+    kind: LexicalV2ProofKind,
+    plan: LexicalQueryPlan,
+    stage: QueryEvidenceStage,
+}
+
+fn execute_lexical_v2(
+    contexts: &[NativeSearchContext<'_>],
+    resolved: &ResolvedLexicalPlan,
+    limit: usize,
+    filters: &SearchFilters,
+    statistics: &dyn Bm25StatisticsProvider,
+) -> Result<LexicalSearchOutcome> {
+    let lanes = lexical_v2_lanes(&resolved.plan)?;
+    if lanes.is_empty() {
+        return Ok(LexicalSearchOutcome {
+            hits: Vec::new(),
+            exact_names: Vec::new(),
+            match_quality: LexicalMatchQuality::None,
+        });
+    }
+
+    let mut candidates = BTreeMap::<NativeLexicalV2Identity, NativeLexicalV2Hit>::new();
+    let mut fallback_enabled = None;
+    for lane in &lanes {
+        // Stop executing later lanes once the unique candidate window is
+        // already full: their results cannot be retained, so running them
+        // would waste retrieval work without changing the outcome.
+        if candidates.len() >= resolved.plan.bounds.max_total_candidates {
+            break;
+        }
+        if lane.stage.condition == QueryEvidenceStageCondition::IfFewerThanMinimumStandardSources {
+            let enabled = *fallback_enabled.get_or_insert_with(|| {
+                // Count distinct authorized standard sources accepted so
+                // far. `candidates` is populated only from prior lanes in
+                // ladder order, all strictly stronger than `PartialCoverage`
+                // (the evidence ladder always places it last), so every
+                // entry here is a "standard" (non-exploratory) source by
+                // construction. Filtering has already run (`filtered_query`
+                // applies `SearchFilters` before retrieval), so unauthorized
+                // chunks never reach `candidates` and cannot inflate this
+                // count. Many chunks from the same source share one
+                // `QualifiedSourceId`, so they count once.
+                let distinct_standard_sources: BTreeSet<&QualifiedSourceId> =
+                    candidates.values().map(|hit| &hit.source).collect();
+                distinct_standard_sources.len() < resolved.plan.bounds.min_standard_sources
+            });
+            if !enabled {
+                continue;
+            }
+        }
+        let mut lane_hits = Vec::new();
+        for context in contexts {
+            let Some(stage_query) = compile_evidence_stage(
+                context.index,
+                context.fields,
+                &lane.plan,
+                &lane.stage,
+                &resolved.prefix_expansions,
+            )?
+            else {
+                continue;
+            };
+            let query = filtered_query(stage_query, filters, context.fields)?;
+            let partition_hits = collect_stable_lexical_v2_hits(
+                context,
+                query.as_ref(),
+                lane.stage.max_candidates,
+                statistics,
+                lane,
+            )?;
+            merge_bounded_lexical_v2_hits(
+                &mut lane_hits,
+                partition_hits,
+                lane.stage.max_candidates,
+            );
+        }
+        for hit in lane_hits {
+            let identity = hit.identity();
+            if let Some(existing) = candidates.get_mut(&identity) {
+                for proof in hit.proofs {
+                    if existing.proofs.len() < MAX_LEXICAL_V2_PROOFS_PER_CANDIDATE
+                        && !existing.proofs.iter().any(|known| {
+                            known.field == proof.field
+                                && known.kind == proof.kind
+                                && known.lane_ordinal == proof.lane_ordinal
+                        })
+                    {
+                        existing.proofs.push(proof);
+                    }
+                }
+            } else if candidates.len() < resolved.plan.bounds.max_total_candidates {
+                candidates.insert(identity, hit);
+            }
+        }
+    }
+
+    let input = LexicalV2RankInput {
+        schema_version: LEXICAL_V2_RANK_SCHEMA_VERSION,
+        profile_id: resolved.plan.profile_id.clone(),
+        lane_count: lanes.len(),
+        emphasis: resolved.plan.emphasis,
+        candidates: candidates
+            .values()
+            .map(NativeLexicalV2Hit::candidate)
+            .collect(),
+    };
+    let ranked = rank_lexical_v2(&input).map_err(ranking_error)?;
+    let mut hits_by_identity = candidates;
+    let mut hits = Vec::with_capacity(ranked.len().min(limit));
+    let mut exact_names = Vec::with_capacity(ranked.len().min(limit));
+    let mut selected_kinds = Vec::with_capacity(ranked.len().min(limit));
+    for ranked in ranked.into_iter().take(limit) {
+        let identity = NativeLexicalV2Identity {
+            source: ranked.candidate.source,
+            chunk_id: ranked.candidate.chunk_id,
+            path: ranked.candidate.path,
+        };
+        let mut hit = hits_by_identity
+            .remove(&identity)
+            .ok_or_else(|| {
+                Error::Index("lexical-v2 ranker returned an unknown candidate".to_owned())
+            })?
+            .hit;
+        hit.score = ranked.selected_proof.engine_score;
+        exact_names.push(
+            ranked.selected_proof.kind == LexicalV2ProofKind::Exact
+                && matches!(
+                    ranked.selected_proof.field,
+                    LexicalV2ProofField::Filename
+                        | LexicalV2ProofField::Title
+                        | LexicalV2ProofField::Alias
+                ),
+        );
+        selected_kinds.push(ranked.selected_proof.kind);
+        hits.push(hit);
+    }
+    Ok(LexicalSearchOutcome {
+        hits,
+        exact_names,
+        match_quality: lexical_match_quality(selected_kinds),
+    })
+}
+
+fn lexical_v2_lanes(plan: &LexicalQueryPlan) -> Result<Vec<LexicalV2Lane>> {
+    let mut lanes = Vec::new();
+    for stage in &plan.evidence_stages {
+        let declared = declared_fields(plan, stage.field_group);
+        let mut by_field = BTreeMap::<LexicalV2ProofField, Vec<QueryField>>::new();
+        for field in declared {
+            if let Some(proof_field) = lexical_v2_proof_field(*field) {
+                by_field.entry(proof_field).or_default().push(*field);
+            }
+        }
+        for (field, fields) in &by_field {
+            let mut lane_plan = plan.clone();
+            set_declared_fields(&mut lane_plan, stage.field_group, fields.clone());
+            if matches!(
+                stage.kind,
+                QueryEvidenceStageKind::PrefixMetadata | QueryEvidenceStageKind::Prefix
+            ) {
+                lane_plan.field_groups.searchable_text = fields.clone();
+            }
+            if stage.kind == QueryEvidenceStageKind::ExactMetadata {
+                lane_plan.field_groups.exact = fields.clone();
+            }
+            lanes.push(LexicalV2Lane {
+                ordinal: 0,
+                field: *field,
+                kind: lexical_v2_proof_kind(stage.kind, false),
+                plan: lane_plan,
+                stage: stage.clone(),
+            });
+        }
+        if by_field.len() > 1
+            && matches!(
+                stage.kind,
+                QueryEvidenceStageKind::AllTerms | QueryEvidenceStageKind::PartialCoverage
+            )
+        {
+            lanes.push(LexicalV2Lane {
+                ordinal: 0,
+                field: LexicalV2ProofField::CrossField,
+                kind: lexical_v2_proof_kind(stage.kind, true),
+                plan: plan.clone(),
+                stage: stage.clone(),
+            });
+        }
+    }
+    lanes.sort_by(|left, right| {
+        let left_proof = LexicalV2Proof {
+            field: left.field,
+            kind: left.kind,
+            lane_ordinal: 0,
+            engine_score: 0.0,
+            engine_ordinal: 0,
+        };
+        let right_proof = LexicalV2Proof {
+            field: right.field,
+            kind: right.kind,
+            lane_ordinal: 0,
+            engine_score: 0.0,
+            engine_ordinal: 0,
+        };
+        left.kind
+            .is_partial()
+            .cmp(&right.kind.is_partial())
+            .then_with(|| {
+                lexical_v2_evidence_points(&right_proof, plan.emphasis)
+                    .cmp(&lexical_v2_evidence_points(&left_proof, plan.emphasis))
+            })
+            .then_with(|| left.stage.ordinal.cmp(&right.stage.ordinal))
+            .then_with(|| left.field.cmp(&right.field))
+    });
+    if lanes.len() > crate::ranking::MAX_LEXICAL_V2_LANES {
+        return Err(Error::Query(
+            "lexical-v2 lane count exceeds its bound".to_owned(),
+        ));
+    }
+    for (ordinal, lane) in lanes.iter_mut().enumerate() {
+        lane.ordinal = ordinal as u8;
+    }
+    Ok(lanes)
+}
+
+fn lexical_v2_proof_field(field: QueryField) -> Option<LexicalV2ProofField> {
+    match field {
+        QueryField::Filename | QueryField::Stem => Some(LexicalV2ProofField::Filename),
+        QueryField::Aliases => Some(LexicalV2ProofField::Alias),
+        QueryField::Title => Some(LexicalV2ProofField::Title),
+        QueryField::Heading => Some(LexicalV2ProofField::Heading),
+        QueryField::Tags => Some(LexicalV2ProofField::Tag),
+        QueryField::Content | QueryField::ContentIdentifiers => Some(LexicalV2ProofField::Body),
+    }
+}
+
+fn lexical_v2_proof_kind(kind: QueryEvidenceStageKind, cross_field: bool) -> LexicalV2ProofKind {
+    match kind {
+        QueryEvidenceStageKind::ExactMetadata => LexicalV2ProofKind::Exact,
+        QueryEvidenceStageKind::ExactPhrase => LexicalV2ProofKind::Phrase,
+        QueryEvidenceStageKind::AllTerms if cross_field => LexicalV2ProofKind::CrossFieldAllTerms,
+        QueryEvidenceStageKind::AllTerms => LexicalV2ProofKind::AllTerms,
+        QueryEvidenceStageKind::PrefixMetadata | QueryEvidenceStageKind::Prefix => {
+            LexicalV2ProofKind::PrefixAssisted
+        }
+        QueryEvidenceStageKind::PartialCoverage => LexicalV2ProofKind::PartialCoverage,
+    }
+}
+
+fn set_declared_fields(
+    plan: &mut LexicalQueryPlan,
+    group: QueryFieldGroup,
+    fields: Vec<QueryField>,
+) {
+    match group {
+        QueryFieldGroup::SearchableText => plan.field_groups.searchable_text = fields,
+        QueryFieldGroup::Metadata => plan.field_groups.metadata = fields,
+        QueryFieldGroup::Exact => plan.field_groups.exact = fields,
+        QueryFieldGroup::Phrase => plan.field_groups.phrase = fields,
+        QueryFieldGroup::Prefix => plan.field_groups.prefix = fields,
+        QueryFieldGroup::PrefixMetadata => plan.field_groups.prefix_metadata = fields,
+    }
+}
+
+fn collect_stable_lexical_v2_hits(
+    context: &NativeSearchContext<'_>,
+    query: &dyn Query,
+    limit: usize,
+    statistics: &dyn Bm25StatisticsProvider,
+    lane: &LexicalV2Lane,
+) -> Result<Vec<NativeLexicalV2Hit>> {
+    let source_key_field = context.fields.source_key.ok_or_else(|| {
+        Error::Index("active generation is missing the source_key field".to_owned())
+    })?;
+    let collector = StableDocCollector {
+        limit,
+        chunk_id: context.fields.chunk_id,
+        path: context.fields.path,
+        source_format: context.fields.source_format,
+    };
+    let documents = context
+        .searcher
+        .search_with_statistics_provider(query, &collector, statistics)
+        .map_err(|error| Error::Query(error.to_string()))?;
+    let snippet_generator =
+        SnippetGenerator::create(context.searcher, query, context.fields.content)
+            .map_err(|error| Error::Query(error.to_string()))?;
+    let mut hits = Vec::with_capacity(documents.len());
+    for (engine_ordinal, ranked) in documents.into_iter().enumerate() {
+        validate_document_resource(&ranked.document, context.fields, context.resource)?;
+        let source_key = text(&ranked.document, source_key_field)?.to_owned();
+        let hit = hit_from_document(
+            &ranked.document,
+            context.fields,
+            ranked.score,
+            Some(&snippet_generator),
+            context.resource,
+        )?;
+        hits.push(NativeLexicalV2Hit {
+            source: QualifiedSourceId {
+                authorization_scope: authorization_scope(context.resource),
+                source_key,
+            },
+            hit,
+            proofs: vec![LexicalV2Proof {
+                field: lane.field,
+                kind: lane.kind,
+                lane_ordinal: lane.ordinal,
+                engine_score: ranked.score,
+                engine_ordinal: engine_ordinal as u16,
+            }],
+        });
+    }
+    Ok(hits)
+}
+
+fn merge_bounded_lexical_v2_hits(
+    target: &mut Vec<NativeLexicalV2Hit>,
+    incoming: Vec<NativeLexicalV2Hit>,
+    limit: usize,
+) {
+    target.extend(incoming);
+    target.sort_by(|left, right| compare_hits(&left.hit, &right.hit));
+    let mut seen = BTreeSet::new();
+    target.retain(|hit| seen.insert(hit.identity()));
+    target.truncate(limit);
 }
 
 #[derive(Debug, Clone)]
@@ -850,7 +1311,7 @@ fn execute_explicit_candidates(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -959,6 +1420,7 @@ fn collect_stable_rerank_hits(
             context.fields,
             ranked.score,
             Some(&snippet_generator),
+            context.resource,
         )?;
         hits.push(NativeRerankHit {
             source: QualifiedSourceId {
@@ -1372,7 +1834,6 @@ fn parse_f64_bits(value: &str) -> Result<f64> {
     }
 }
 
-#[cfg(feature = "internal-d5c-preview")]
 fn authorization_scope(resource: Option<&ResourceKey>) -> String {
     resource.map_or_else(
         || DESKTOP_AUTHORIZATION_SCOPE.to_owned(),
@@ -1380,7 +1841,6 @@ fn authorization_scope(resource: Option<&ResourceKey>) -> String {
     )
 }
 
-#[cfg(feature = "internal-d5c-preview")]
 fn validate_document_resource(
     document: &TantivyDocument,
     fields: &Fields,
@@ -1409,7 +1869,6 @@ fn validate_d5c_profile(profile: &RelevanceProfile) -> Result<()> {
     profile.validate().map_err(ranking_error)
 }
 
-#[cfg(feature = "internal-d5c-preview")]
 fn ranking_error(error: crate::ranking::RankingError) -> Error {
     Error::Query(format!("{}: {}", error.code, error.message))
 }
@@ -1439,7 +1898,7 @@ fn execute_explicit(
         } else {
             let parser = lexical_parser(context.index, context.fields);
             parser
-                .parse_query(&plan.query)
+                .parse_query(&explicit_engine_text(&plan.query))
                 .map_err(|error| Error::Query(error.to_string()))?
         };
         let query = filtered_query(parsed, filters, context.fields)?;
@@ -1505,6 +1964,9 @@ fn simple_explicit_prefix_query(
         .then(|| Box::new(DisjunctionMaxQuery::new(alternatives)) as Box<dyn Query>))
 }
 
+// Retained as the exact lexical-v1 compatibility executor; production plans
+// select lexical-v2 while serialized regression fixtures still exercise this ladder.
+#[allow(dead_code)]
 fn execute_evidence_stages(
     contexts: &[NativeSearchContext<'_>],
     resolved: &ResolvedLexicalPlan,
@@ -1584,13 +2046,94 @@ fn compile_evidence_stage(
             || Ok(None),
             |query| with_exact_identifier_anchors(fields, plan, query).map(Some),
         ),
-        QueryEvidenceStageKind::AllTerms | QueryEvidenceStageKind::PartialCoverage => {
-            required_terms_query(index, fields, plan, stage)
+        QueryEvidenceStageKind::AllTerms => required_terms_query(index, fields, plan, stage),
+        // `minimum_optional_matches == 0` is the always-on unsupported-context
+        // relaxation: every remaining index is still a hard requirement, so it
+        // compiles exactly like `AllTerms`. `minimum_optional_matches > 0` is
+        // the conditional exploratory pass: anchors stay mandatory but the
+        // optional alternatives only need one match between them.
+        QueryEvidenceStageKind::PartialCoverage if stage.minimum_optional_matches > 0 => {
+            exploratory_partial_query(index, fields, plan, stage, prefix_expansions)
         }
+        QueryEvidenceStageKind::PartialCoverage => required_terms_query(index, fields, plan, stage),
         QueryEvidenceStageKind::PrefixMetadata | QueryEvidenceStageKind::Prefix => {
             prefix_stage_query(index, fields, plan, stage, prefix_expansions)
         }
     }
+}
+
+/// Compiles a conditional exploratory `PartialCoverage` stage: every
+/// `RequiredIdentifierAnchor` among `stage.required_term_indexes` compiles as
+/// `Occur::Must` exactly like `required_terms_query`, and every
+/// `OptionalContext` term compiles into one nested, `Occur::Should`-only
+/// `BooleanQuery` that is itself added as a single `Occur::Must` clause on
+/// the outer query. A `BooleanQuery` with only `Should` clauses inherently
+/// requires at least one to match, so this is the "SHOULD with
+/// minimum-required=1" semantics without enumerating optional combinations.
+fn exploratory_partial_query(
+    index: &Index,
+    fields: &Fields,
+    plan: &LexicalQueryPlan,
+    stage: &QueryEvidenceStage,
+    prefix_expansions: &BTreeMap<u16, Vec<String>>,
+) -> Result<Option<Box<dyn Query>>> {
+    let mut must_clauses = Vec::new();
+    let mut should_clauses = Vec::new();
+    for term_index in &stage.required_term_indexes {
+        let intent = plan
+            .term_intents
+            .get(*term_index as usize)
+            .ok_or_else(|| Error::Query("evidence stage references an unknown term".to_owned()))?;
+        let query = if intent.projection == QueryTermProjection::ExactIdentifier {
+            identifier_anchor_query(fields, plan, &intent.text)?
+        } else {
+            term_query_for_group(index, fields, plan, stage.field_group, &intent.text)?
+        };
+        let Some(query) = query else {
+            if intent.role == QueryTermRole::RequiredIdentifierAnchor {
+                return Ok(None);
+            }
+            // An optional alternative that cannot be queried at all is
+            // simply dropped from the disjunction; the remaining
+            // alternatives still stand.
+            continue;
+        };
+        if intent.role == QueryTermRole::RequiredIdentifierAnchor {
+            must_clauses.push((Occur::Must, query));
+        } else {
+            should_clauses.push((Occur::Should, query));
+        }
+    }
+    for term_index in &stage.prefix_term_indexes {
+        let expansions = prefix_expansions.get(term_index).ok_or_else(|| {
+            Error::Query("partial stage is missing its bounded expansions".to_owned())
+        })?;
+        let bindings = field_bindings(
+            fields,
+            declared_fields(plan, stage.field_group),
+            QueryFieldGroup::Prefix,
+        );
+        let mut alternatives = Vec::new();
+        for expansion in expansions {
+            alternatives.extend(term_alternatives(&bindings, expansion));
+        }
+        if alternatives.is_empty() {
+            continue;
+        }
+        should_clauses.push((
+            Occur::Should,
+            Box::new(DisjunctionMaxQuery::new(alternatives)) as Box<dyn Query>,
+        ));
+    }
+    if should_clauses.is_empty() {
+        // Nothing is left to satisfy "at least one optional match".
+        return Ok(None);
+    }
+    must_clauses.push((
+        Occur::Must,
+        Box::new(BooleanQuery::new(should_clauses)) as Box<dyn Query>,
+    ));
+    Ok(Some(Box::new(BooleanQuery::new(must_clauses))))
 }
 
 fn required_terms_query(
@@ -1687,18 +2230,38 @@ fn identifier_anchor_query(
     plan: &LexicalQueryPlan,
     text: &str,
 ) -> Result<Option<Box<dyn Query>>> {
-    if !declared_fields(plan, QueryFieldGroup::Exact).contains(&QueryField::ContentIdentifiers) {
+    let mut bindings = field_bindings(
+        fields,
+        declared_fields(plan, QueryFieldGroup::Exact),
+        QueryFieldGroup::Exact,
+    );
+    // A single mixed-alphanumeric identity such as `Vendor7` is also a complete
+    // token in filename/title fields. Keep the exact identifier projection for
+    // multi-token and punctuated identities, while allowing that complete token
+    // to prove identity inside the selected lexical field scope.
+    bindings.extend(field_bindings(
+        fields,
+        declared_fields(plan, QueryFieldGroup::SearchableText),
+        QueryFieldGroup::SearchableText,
+    ));
+    if bindings.is_empty() {
         return Err(Error::Query(
             "exact identifier projection is not declared".to_owned(),
         ));
     }
-    Ok(Some(Box::new(BoostQuery::new(
-        Box::new(TermQuery::new(
-            Term::from_field_text(fields.content_identifiers, text),
-            IndexRecordOption::Basic,
-        )),
-        BOOST_CONTENT_IDENTIFIER,
-    ))))
+    let alternatives = bindings
+        .into_iter()
+        .map(|(field, boost)| {
+            Box::new(BoostQuery::new(
+                Box::new(TermQuery::new(
+                    Term::from_field_text(field, text),
+                    IndexRecordOption::Basic,
+                )),
+                boost,
+            )) as Box<dyn Query>
+        })
+        .collect();
+    Ok(Some(Box::new(DisjunctionMaxQuery::new(alternatives))))
 }
 
 fn with_exact_identifier_anchors(
@@ -2108,10 +2671,10 @@ impl SegmentCollector for StableSegmentCollector {
                 return;
             }
         };
-        if source_format == SourceFormat::Excel
-            && excel_content_role_from_chunk_id(&chunk_id).is_none()
+        if source_format.spec().policy.role_tagged_chunk_ids
+            && tagged_content_role_from_chunk_id(&chunk_id).is_none()
         {
-            self.error = Some("scored Excel document has an invalid content-role tag".to_owned());
+            self.error = Some("scored document has an invalid content-role tag".to_owned());
             return;
         }
         // The role never touches the score (§10.5: identical text-evidence
@@ -2203,6 +2766,7 @@ fn collect_stable_hits(
             fields,
             ranked.score,
             Some(&snippet_generator),
+            resource,
         )?);
     }
     Ok(hits)
@@ -2229,6 +2793,7 @@ fn hit_from_document(
     fields: &Fields,
     score: f32,
     snippets: Option<&SnippetGenerator>,
+    resource: Option<&ResourceKey>,
 ) -> Result<SearchHit> {
     let content = text(document, fields.content)?;
     let excerpt = match snippets {
@@ -2242,9 +2807,18 @@ fn hit_from_document(
         }
         None => fallback_excerpt(content),
     };
+    let mut hashes = document.get_all(fields.content_hash);
+    let content_sha256 = match (hashes.next(), hashes.next()) {
+        (Some(value), None) => value.as_str().and_then(crate::ContentSha256::from_stored),
+        _ => None,
+    };
     Ok(SearchHit {
+        content_sha256,
         chunk_id: text(document, fields.chunk_id)?.to_owned(),
         vault_id: text(document, fields.vault_id)?.to_owned(),
+        room_id: resource
+            .filter(|_| crate::source::ROOM_INCLUSIVE_IDS)
+            .map(|resource| resource.room_id.clone()),
         path: text(document, fields.path)?.to_owned(),
         heading_path: decode_json(text(document, fields.heading_path)?, "heading_path")?,
         format: decode_json(text(document, fields.source_format)?, "source_format")?,
@@ -2303,7 +2877,7 @@ pub(crate) fn hydrate_ordered(
         let document = searcher
             .doc::<TantivyDocument>(address)
             .map_err(|error| Error::Index(error.to_string()))?;
-        let hit = hit_from_document(&document, fields, 0.0, snippets.as_ref())?;
+        let hit = hit_from_document(&document, fields, 0.0, snippets.as_ref(), None)?;
         by_id.insert(hit.chunk_id.clone(), hit);
     }
 
@@ -2388,11 +2962,13 @@ mod tests {
         Config {
             vaults: vec![
                 VaultRegistration {
+                    snapshot_id: None,
                     id: "technical-a".into(),
                     path: fixture.join("vault-a"),
                     room: None,
                 },
                 VaultRegistration {
+                    snapshot_id: None,
                     id: "technical-b".into(),
                     path: fixture.join("vault-b"),
                     room: None,
@@ -2410,6 +2986,144 @@ mod tests {
                 limit,
                 vault_id: None,
             },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn hit_hash_covers_raw_crlf_bom_and_frontmatter_bytes_and_agrees_across_chunks() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("notes");
+        let data = temp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        let notes: [(&str, &[u8]); 3] = [
+            (
+                "lines.md",
+                b"# First\r\ngreenplum\r\n# Second\r\ngreenplum\r\n",
+            ),
+            ("bom.md", b"\xef\xbb\xbfgreenplum\n"),
+            ("properties.md", b"---\ntitle: Spring\n---\ngreenplum\n"),
+        ];
+        for (path, bytes) in notes {
+            fs::write(root.join(path), bytes).unwrap();
+        }
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    id: "garden".into(),
+                    room: None,
+                    path: root.clone(),
+                    snapshot_id: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap(); // Hydration cannot consult the current source.
+        let hits = search(&data, "greenplum", 20);
+        for (path, bytes) in notes {
+            let expected = crate::hex_sha256(bytes);
+            let matching: Vec<_> = hits.iter().filter(|hit| hit.path == path).collect();
+            assert_eq!(matching.len(), if path == "lines.md" { 2 } else { 1 });
+            for hit in matching {
+                assert_eq!(hit.require_content_sha256().unwrap().as_str(), expected);
+                assert!(
+                    serde_json::to_value(hit)
+                        .unwrap()
+                        .get("content_sha256")
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    fn hash_test_document() -> (Fields, TantivyDocument) {
+        let fields = Fields::from_schema(&crate::index::build_schema()).unwrap();
+        let mut doc = TantivyDocument::default();
+        for (field, value) in [
+            (fields.content, "greenplum"),
+            (fields.chunk_id, "chunk"),
+            (fields.vault_id, "garden"),
+            (fields.path, "note.md"),
+            (fields.heading_path, "[]"),
+            (fields.source_format, r#""markdown""#),
+            (fields.extraction_coverage, r#""indexed-complete""#),
+            (fields.source_locator, "null"),
+            (fields.frontmatter, "{}"),
+        ] {
+            doc.add_text(field, value);
+        }
+        (fields, doc)
+    }
+
+    #[test]
+    fn two_distinct_valid_stored_hashes_on_one_chunk_are_corruption() {
+        let (fields, mut doc) = hash_test_document();
+        for value in ["a".repeat(64), "b".repeat(64)] {
+            doc.add_text(fields.content_hash, value);
+        }
+        let hit = hit_from_document(&doc, &fields, 1.0, None, None).unwrap();
+        assert!(matches!(hit.require_content_sha256(), Err(Error::Index(_))));
+    }
+
+    #[test]
+    fn missing_or_malformed_stored_hash_is_corruption_only_if_required() {
+        let (fields, doc) = hash_test_document();
+        for bad in [
+            None,
+            Some("a".repeat(63)),
+            Some("A".repeat(64)),
+            Some("g".repeat(64)),
+        ] {
+            let mut stored = doc.clone();
+            if let Some(value) = bad {
+                stored.add_text(fields.content_hash, value);
+            }
+            let hit = hit_from_document(&stored, &fields, 1.0, None, None).unwrap();
+            assert_eq!(hit.excerpt, "greenplum");
+            assert!(matches!(hit.require_content_sha256(), Err(Error::Index(_))));
+        }
+    }
+
+    fn search_with_quality(data: &Path, query: &str, limit: usize) -> LexicalSearchOutcome {
+        let (index, fields) = open_index(data).unwrap();
+        let reader = index.reader().unwrap();
+        search_reader_with_quality(
+            &index,
+            &fields,
+            &reader,
+            query,
+            limit,
+            &SearchFilters::default(),
+        )
+        .unwrap()
+    }
+
+    /// Calls `execute_lexical_v2` directly, bypassing the public
+    /// `search_reader_with_quality`/`search_index` wrappers' `MAX_RESULTS`
+    /// (100) result-count clamp. That clamp bounds only how many ranked
+    /// hits the public API returns; it is unrelated to and independent of
+    /// `QueryBounds::max_total_candidates` (512), the internal retrieval and
+    /// deduplication window under test here.
+    fn lexical_v2_outcome(data: &Path, query: &str, limit: usize) -> LexicalSearchOutcome {
+        let (index, fields) = open_index(data).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let context = NativeSearchContext {
+            index: &index,
+            fields: &fields,
+            searcher: &searcher,
+            resource: None,
+        };
+        let resolved = resolve_query_plan(std::slice::from_ref(&context), query).unwrap();
+        let statistics = AuthorizedStatistics::new(vec![searcher.clone()]);
+        execute_lexical_v2(
+            std::slice::from_ref(&context),
+            &resolved,
+            limit,
+            &SearchFilters::default(),
+            &statistics,
         )
         .unwrap()
     }
@@ -2488,6 +3202,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault,
                 room: None,
@@ -2546,6 +3261,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -2584,6 +3300,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -2626,6 +3343,68 @@ mod tests {
     }
 
     #[test]
+    fn explicit_field_names_match_the_index_schema() {
+        let schema = crate::index::build_schema();
+        let mut indexed: Vec<_> = schema
+            .fields()
+            .filter(|(_, entry)| entry.is_indexed())
+            .map(|(_, entry)| entry.name())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(indexed, crate::query::EXPLICIT_FIELD_NAMES);
+    }
+
+    #[test]
+    fn ordinary_punctuation_searches_and_ambiguous_syntax_is_still_refused() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(
+            vault.join("Heat pump - first winter.md"),
+            "---\ndate: 2025-01-13\n---\n\nCost: 610. Fitted at 18:00.",
+        )
+        .unwrap();
+        fs::write(vault.join("Other.md"), "Something else entirely.").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        for query in [
+            "Heat pump - first winter",
+            "heat pump: first winter",
+            "fitted 18:00",
+            "pump: \"first winter\"",
+            // Colons inside a range belong to its values.
+            "date_exact:[2025-01-12T10:30 TO 2025-01-14T10:30]",
+        ] {
+            let found: Vec<_> = search(&data, query, 20)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect();
+            assert_eq!(found, ["Heat pump - first winter.md"], "{query}");
+        }
+        for query in ["display:none", "\"heat pump first"] {
+            let request = LexicalSearchRequest {
+                query: query.into(),
+                limit: 20,
+                vault_id: None,
+            };
+            assert!(search_index(&data, &request).is_err(), "{query}");
+        }
+    }
+
+    #[test]
     fn spaced_and_unknown_field_syntax_never_broadens_into_ordinary_search() {
         let temporary = tempdir().unwrap();
         let vault = temporary.path().join("vault");
@@ -2640,6 +3419,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -2677,6 +3457,7 @@ mod tests {
         fs::write(vault.join("note.md"), "alpha beta").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault,
                 room: None,
@@ -2707,6 +3488,7 @@ mod tests {
                 QueryEvidenceStageKind::ExactMetadata,
                 QueryEvidenceStageKind::ExactPhrase,
                 QueryEvidenceStageKind::AllTerms,
+                QueryEvidenceStageKind::PartialCoverage,
             ]
         );
         assert!(
@@ -2726,11 +3508,13 @@ mod tests {
         let config = Config {
             vaults: vec![
                 VaultRegistration {
+                    snapshot_id: None,
                     id: "technical-a".into(),
                     path: fixture.join("vault-a"),
                     room: None,
                 },
                 VaultRegistration {
+                    snapshot_id: None,
                     id: "technical-b".into(),
                     path: fixture.join("vault-b"),
                     room: None,
@@ -2868,6 +3652,81 @@ mod tests {
     }
 
     #[test]
+    fn native_lexical_v2_crosses_body_phrase_with_bounded_field_controls() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(
+            vault.join("Vendor7-external-meetings.md"),
+            "Identity-bearing source with unrelated prose.",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("body-phrase.md"),
+            "Vendor7 meeting. Vendor7 meeting. Vendor7 meeting.",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("canonical.md"),
+            "---\ntitle: Vendor7 Meeting\n---\nCanonical title carrier.",
+        )
+        .unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let default = search(&data, "Vendor7 meeting", 20);
+        let identity_rank = default
+            .iter()
+            .position(|hit| hit.path == "Vendor7-external-meetings.md")
+            .unwrap();
+        let body_rank = default
+            .iter()
+            .position(|hit| hit.path == "body-phrase.md")
+            .unwrap();
+        assert!(identity_rank < body_rank);
+
+        let body_preferred = search(&data, ">body Vendor7 meeting", 20);
+        let preferred_body_rank = body_preferred
+            .iter()
+            .position(|hit| hit.path == "body-phrase.md")
+            .unwrap();
+        let preferred_identity_rank = body_preferred
+            .iter()
+            .position(|hit| hit.path == "Vendor7-external-meetings.md")
+            .unwrap();
+        assert!(preferred_body_rank < preferred_identity_rank);
+
+        let body_only = search(&data, "in:body Vendor7 meeting", 20);
+        assert_eq!(body_only.len(), 1);
+        assert_eq!(body_only[0].path, "body-phrase.md");
+
+        let name_only = search(&data, "in:name Vendor7 meeting", 20);
+        assert!(
+            name_only
+                .iter()
+                .any(|hit| hit.path == "Vendor7-external-meetings.md")
+        );
+        assert!(name_only.iter().any(|hit| hit.path == "canonical.md"));
+        assert!(!name_only.iter().any(|hit| hit.path == "body-phrase.md"));
+
+        let title_only = search(&data, "in:title Vendor7 meeting", 20);
+        assert_eq!(title_only.len(), 1);
+        assert_eq!(title_only[0].path, "canonical.md");
+    }
+
+    #[test]
     fn rfc_and_cve_anchors_survive_only_with_every_anchor_component() {
         let temporary = tempdir().unwrap();
         build_index(&technical_fixture_config(), temporary.path()).unwrap();
@@ -2891,6 +3750,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -2929,6 +3789,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -2973,6 +3834,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3027,6 +3889,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3088,6 +3951,541 @@ mod tests {
     }
 
     #[test]
+    fn fully_supported_long_query_gets_exploratory_supplement_while_standard_sources_are_sparse() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let partial_data = temporary.path().join("partial-data");
+        fs::create_dir(&vault).unwrap();
+        // Three of the four optional terms; this is not a preselected
+        // subset winner, it simply happens to overlap more.
+        fs::write(vault.join("target.md"), "amberstone birchwood dunefield").unwrap();
+        // Exactly one of the four optional terms and none of the others: a
+        // non-preselected alternative that the old fixed-subset conjunction
+        // would have dropped outright.
+        fs::write(vault.join("support.md"), "cedarleaf").unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &partial_data).unwrap();
+
+        let query = "amberstone birchwood cedarleaf dunefield";
+        let (index, fields) = open_index(&partial_data).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let context = NativeSearchContext {
+            index: &index,
+            fields: &fields,
+            searcher: &searcher,
+            resource: None,
+        };
+        let resolved = resolve_query_plan(std::slice::from_ref(&context), query).unwrap();
+        let partial = resolved
+            .plan
+            .evidence_stages
+            .iter()
+            .find(|stage| stage.kind == QueryEvidenceStageKind::PartialCoverage)
+            .expect("the long-query fallback stage is planned");
+        assert_eq!(
+            partial.condition,
+            QueryEvidenceStageCondition::IfFewerThanMinimumStandardSources
+        );
+        // Every useful optional term is offered as an alternative rather than
+        // a sampled subset, and the stage requires at least one of them.
+        assert_eq!(partial.required_term_indexes, [0, 1, 2, 3]);
+        assert_eq!(partial.minimum_optional_matches, 1);
+
+        let fallback = search_with_quality(&partial_data, query, 20);
+        assert_eq!(fallback.match_quality, LexicalMatchQuality::PartialOnly);
+        // Both the non-preselected one-term match and the three-term match
+        // surface; more overlap within the same field ranks above less.
+        assert_eq!(
+            fallback
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["target.md", "support.md"]
+        );
+
+        fs::write(
+            vault.join("complete.md"),
+            "amberstone birchwood cedarleaf dunefield",
+        )
+        .unwrap();
+        let complete_data = temporary.path().join("complete-data");
+        build_index(&config, &complete_data).unwrap();
+        let standard = search_with_quality(&complete_data, query, 20);
+        // A single standard (all-terms) source is far below the fixed
+        // 20-distinct-source threshold, so the exploratory pass stays
+        // active rather than being suppressed: the sparse-source condition
+        // only closes once standard coverage is actually rich, not on the
+        // first hit. `target.md` and `support.md` still surface alongside
+        // `complete.md`, and the mix of standard and partial proofs makes
+        // the overall match quality `Mixed`.
+        assert_eq!(standard.match_quality, LexicalMatchQuality::Mixed);
+        // Standard proofs still rank first; among the exploratory partial
+        // matches, more optional-term overlap still ranks above less.
+        assert_eq!(
+            standard
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["complete.md", "target.md", "support.md"]
+        );
+    }
+
+    #[test]
+    fn sparse_standard_source_threshold_activates_below_twenty_and_suppresses_at_twenty() {
+        let temporary = tempdir().unwrap();
+        let query = "amberstone birchwood cedarleaf dunefield";
+        let partial_only_name = "solo-cedarleaf.md";
+
+        let build = |standard_count: usize| -> PathBuf {
+            let vault = temporary.path().join(format!("vault-{standard_count}"));
+            let data = temporary.path().join(format!("data-{standard_count}"));
+            fs::create_dir(&vault).unwrap();
+            for index in 0..standard_count {
+                fs::write(
+                    vault.join(format!("standard-{index:03}.md")),
+                    "amberstone birchwood cedarleaf dunefield",
+                )
+                .unwrap();
+            }
+            // Only one of the four optional terms: never satisfies the
+            // standard AllTerms lane, only the exploratory PartialCoverage
+            // lane.
+            fs::write(vault.join(partial_only_name), "cedarleaf").unwrap();
+            let config = Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            };
+            build_index(&config, &data).unwrap();
+            data
+        };
+
+        // 19 distinct standard sources: below the fixed threshold of 20, so
+        // native execution latches exploration on and the partial-only
+        // document surfaces.
+        let below_data = build(19);
+        let below = search_with_quality(&below_data, query, 30);
+        assert_eq!(below.match_quality, LexicalMatchQuality::Mixed);
+        assert!(
+            below.hits.iter().any(|hit| hit.path == partial_only_name),
+            "expected the exploratory partial match to surface with 19 standard sources"
+        );
+
+        // 20 distinct standard sources: at the fixed threshold, so native
+        // execution latches exploration off and the partial-only document
+        // never surfaces.
+        let at_data = build(20);
+        let at = search_with_quality(&at_data, query, 30);
+        assert_eq!(at.match_quality, LexicalMatchQuality::StandardOnly);
+        assert!(
+            !at.hits.iter().any(|hit| hit.path == partial_only_name),
+            "expected the exploratory partial match to be suppressed at 20 standard sources"
+        );
+        assert_eq!(at.hits.len(), 20);
+    }
+
+    #[test]
+    fn emphasized_partial_lanes_wait_for_all_standard_sources_before_gating() {
+        let temporary = tempdir().unwrap();
+        let partial_name = "partial-target.md";
+        let query = ">title amber cedar marker";
+
+        let build = |standard_count: usize| -> PathBuf {
+            let vault = temporary
+                .path()
+                .join(format!("emphasis-vault-{standard_count}"));
+            let data = temporary
+                .path()
+                .join(format!("emphasis-data-{standard_count}"));
+            fs::create_dir(&vault).unwrap();
+            for index in 0..standard_count {
+                fs::write(
+                    vault.join(format!("standard-{index:03}.md")),
+                    "---\ntags: [cedar]\n---\n# Amber\nmarker",
+                )
+                .unwrap();
+            }
+            fs::write(
+                vault.join(partial_name),
+                "---\ntitle: Amberfield\n---\nUnrelated synthetic body.",
+            )
+            .unwrap();
+            build_index(
+                &Config {
+                    vaults: vec![VaultRegistration {
+                        snapshot_id: None,
+                        id: "fixture".into(),
+                        path: vault,
+                        room: None,
+                    }],
+                    ..Config::default()
+                },
+                &data,
+            )
+            .unwrap();
+            data
+        };
+
+        let below = search_with_quality(&build(19), query, 30);
+        assert_eq!(below.match_quality, LexicalMatchQuality::Mixed);
+        assert!(below.hits.iter().any(|hit| hit.path == partial_name));
+        assert_ne!(below.hits[0].path, partial_name);
+
+        let at = search_with_quality(&build(20), query, 30);
+        assert_eq!(at.match_quality, LexicalMatchQuality::StandardOnly);
+        assert_eq!(at.hits.len(), 20);
+        assert!(at.hits.iter().all(|hit| hit.path != partial_name));
+    }
+
+    #[test]
+    fn many_chunks_from_one_source_still_count_as_a_single_standard_source() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+
+        // One file, many headings: each heading becomes its own chunk and
+        // its own standard AllTerms candidate, but every chunk shares the
+        // same source. Twenty-five raw candidate rows must still count as
+        // one distinct source, far below the fixed threshold of 20.
+        let mut many_chunks = String::new();
+        for index in 0..25 {
+            many_chunks.push_str(&format!(
+                "# Section-{index:03}\namberstone birchwood cedarleaf dunefield\n"
+            ));
+        }
+        fs::write(vault.join("many-chunks.md"), many_chunks).unwrap();
+        // Only one of the four optional terms, in an unrelated single-chunk
+        // file: never satisfies the standard AllTerms lane, only the
+        // exploratory PartialCoverage lane.
+        fs::write(vault.join("solo-cedarleaf.md"), "cedarleaf").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let outcome = search_with_quality(&data, "amberstone birchwood cedarleaf dunefield", 40);
+        let many_chunk_hits = outcome
+            .hits
+            .iter()
+            .filter(|hit| hit.path == "many-chunks.md")
+            .count();
+        assert_eq!(
+            many_chunk_hits, 25,
+            "expected all 25 heading chunks to surface as standard candidates"
+        );
+        // Twenty-five raw candidates from one distinct source stay far
+        // below the 20-source threshold, so exploration is still active and
+        // the partial-only document still surfaces alongside them.
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::Mixed);
+        assert!(
+            outcome
+                .hits
+                .iter()
+                .any(|hit| hit.path == "solo-cedarleaf.md"),
+            "expected the exploratory partial match to surface: many chunks from one source must count once"
+        );
+    }
+
+    #[test]
+    fn native_retrieval_stops_after_512_unique_candidates_and_skips_later_lanes() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let first_data = temporary.path().join("first-data");
+        let second_data = temporary.path().join("second-data");
+        fs::create_dir(&vault).unwrap();
+
+        // Two genuinely disjoint 256-document groups, each independently
+        // capped at the per-lane limit of 256: one group matches only
+        // through the Title field lane, the other only through the Body
+        // field lane. Together they exactly fill the 512-candidate window.
+        for index in 0..256 {
+            fs::write(
+                vault.join(format!("title-match-{index:03}.md")),
+                "---\ntitle: amberstone birchwood cedarleaf dunefield\n---\nquietmarker fillertext neutralpadding",
+            )
+            .unwrap();
+        }
+        for index in 0..256 {
+            fs::write(
+                vault.join(format!("body-match-{index:03}.md")),
+                "amberstone birchwood cedarleaf dunefield",
+            )
+            .unwrap();
+        }
+        // A single optional term, reachable only through the weaker
+        // exploratory PartialCoverage lane, which runs after every AllTerms
+        // field lane in the evidence ladder. Once the 512-candidate window
+        // is already full, this lane must never execute, so this document
+        // must never surface.
+        fs::write(vault.join("should-never-surface.md"), "cedarleaf").unwrap();
+
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &first_data).unwrap();
+        build_index(&config, &second_data).unwrap();
+
+        let query = "amberstone birchwood cedarleaf dunefield";
+        // Call `execute_lexical_v2` directly (via `lexical_v2_outcome`) with
+        // a limit well above 512: the public API's separate 100-result
+        // clamp would otherwise hide whether the internal window actually
+        // closed at exactly 512, rather than continuing to grow or
+        // undercounting.
+        let first = lexical_v2_outcome(&first_data, query, 600);
+        let rebuilt = lexical_v2_outcome(&second_data, query, 600);
+        assert_eq!(first.match_quality, LexicalMatchQuality::StandardOnly);
+        assert_eq!(first.hits.len(), 512);
+        let unique_paths: BTreeSet<&str> = first.hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(unique_paths.len(), 512);
+        assert!(
+            !first
+                .hits
+                .iter()
+                .any(|hit| hit.path == "should-never-surface.md"),
+            "the exploratory lane's candidate must not be retained once the 512-candidate window is full"
+        );
+        // Deterministic across independent rebuilds: the same 512 unique
+        // candidates, in the same order.
+        let identity = |outcome: &LexicalSearchOutcome| {
+            outcome
+                .hits
+                .iter()
+                .map(|hit| (hit.chunk_id.clone(), hit.path.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(identity(&first), identity(&rebuilt));
+    }
+
+    #[test]
+    fn exploratory_partial_coverage_keeps_identifier_anchors_mandatory() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        // Anchor plus exactly one of the four optional alternatives: the
+        // exploratory pass must accept this.
+        fs::write(vault.join("anchor-with-one.md"), "PROJ-4471 amberglass").unwrap();
+        // All four optional alternatives but no anchor at all: the
+        // exploratory pass must reject this outright, no matter how much
+        // optional overlap it carries.
+        fs::write(
+            vault.join("optional-without-anchor.md"),
+            "amberglass birchtone cedarwisp driftlock",
+        )
+        .unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let query = "PROJ-4471 amberglass birchtone cedarwisp driftlock";
+        let (index, fields) = open_index(&data).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let context = NativeSearchContext {
+            index: &index,
+            fields: &fields,
+            searcher: &searcher,
+            resource: None,
+        };
+        let resolved = resolve_query_plan(std::slice::from_ref(&context), query).unwrap();
+        let partial = resolved
+            .plan
+            .evidence_stages
+            .iter()
+            .find(|stage| stage.kind == QueryEvidenceStageKind::PartialCoverage)
+            .expect("the exploratory fallback stage is planned");
+        assert_eq!(partial.minimum_optional_matches, 1);
+
+        let outcome = search_with_quality(&data, query, 20);
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::PartialOnly);
+        assert_eq!(
+            outcome
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["anchor-with-one.md"]
+        );
+    }
+
+    #[test]
+    fn metadata_partial_match_outranks_body_only_after_zero_standard_candidates() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        // A one-keyword title match: the reported "a one-keyword
+        // filename/title match surfaces after zero standard candidates"
+        // scenario.
+        fs::write(
+            vault.join("Amberglass-Report.md"),
+            "---\ntitle: Amberglass Report\n---\nUnrelated body prose.",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("body-only.md"),
+            "---\ntitle: Body Only\n---\ncedarwisp appears in the prose only.",
+        )
+        .unwrap();
+        // These only establish document-frequency support for the remaining
+        // two optional terms; no document ever carries all four together,
+        // so no standard lane produces a candidate. Their filenames and
+        // titles deliberately avoid every query term so they cannot pick up
+        // a metadata-field proof of their own and confound the
+        // metadata-vs-body comparison below.
+        fs::write(
+            vault.join("filler-one.md"),
+            "---\ntitle: Filler One\n---\nbirchtone filler prose.",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("filler-two.md"),
+            "---\ntitle: Filler Two\n---\ndriftlock filler prose.",
+        )
+        .unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let query = "amberglass birchtone cedarwisp driftlock";
+        let outcome = search_with_quality(&data, query, 20);
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::PartialOnly);
+        let paths: Vec<_> = outcome.hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(paths.first(), Some(&"Amberglass-Report.md"));
+        let title_rank = paths
+            .iter()
+            .position(|path| *path == "Amberglass-Report.md")
+            .unwrap();
+        let body_rank = paths
+            .iter()
+            .position(|path| *path == "body-only.md")
+            .unwrap();
+        assert!(title_rank < body_rank);
+    }
+
+    #[test]
+    fn unauthorized_standard_candidate_does_not_suppress_authorized_partial_result() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir_all(vault.join("forbidden")).unwrap();
+        fs::create_dir_all(vault.join("allowed")).unwrap();
+        // Would satisfy the standard `AllTerms` lane, but sits outside the
+        // authorized scope and must never even become a candidate.
+        fs::write(
+            vault.join("forbidden/full-match.md"),
+            "amberglass birchtone cedarwisp driftlock",
+        )
+        .unwrap();
+        // Only one of the four optional terms, inside the authorized scope.
+        fs::write(vault.join("allowed/partial-match.md"), "amberglass").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let (index, fields) = open_index(&data).unwrap();
+        let reader = index.reader().unwrap();
+        let filters = SearchFilters {
+            path_prefix: Some("allowed/".into()),
+            ..SearchFilters::default()
+        };
+        // Authorization happens before retrieval: the forbidden document's
+        // would-be `AllTerms` match must not count toward "prior candidates"
+        // for the authorized scope, so the exploratory pass still runs and
+        // still surfaces the authorized partial match.
+        let outcome = search_reader_with_quality(
+            &index,
+            &fields,
+            &reader,
+            "amberglass birchtone cedarwisp driftlock",
+            20,
+            &filters,
+        )
+        .unwrap();
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::PartialOnly);
+        assert_eq!(
+            outcome
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["allowed/partial-match.md"]
+        );
+    }
+
+    #[test]
+    fn lexical_match_quality_is_none_when_no_visible_result_exists() {
+        let temporary = tempdir().unwrap();
+        build_index(&technical_fixture_config(), temporary.path()).unwrap();
+
+        let outcome =
+            search_with_quality(temporary.path(), "unrepresentedword anotherabsentword", 20);
+        assert!(outcome.hits.is_empty());
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::None);
+    }
+
+    #[test]
     fn prefix_specific_hit_precedes_a_partial_coverage_result_window() {
         let temporary = tempdir().unwrap();
         let vault = temporary.path().join("vault");
@@ -3108,6 +4506,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3184,6 +4583,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3217,12 +4617,130 @@ mod tests {
                 QueryEvidenceStageKind::PrefixMetadata,
                 QueryEvidenceStageKind::AllTerms,
                 QueryEvidenceStageKind::Prefix,
+                QueryEvidenceStageKind::PartialCoverage,
             ]
         );
 
         let hits = search(&data, "zorb quar", 8);
         assert_eq!(hits[0].path, "Zorbification-Quarries.md");
         assert_eq!(hits[1].path, "random-ops.md");
+    }
+
+    #[test]
+    fn sparse_three_term_search_adds_prefix_aware_metadata_partial_results() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(
+            vault.join("zorbification-quarries.md"),
+            "---\ntitle: Zorbification Quarries\n---\nRecurring synthetic notes.",
+        )
+        .unwrap();
+        fs::write(vault.join("complete-decoy.md"), "zorb quar lattice").unwrap();
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let (index, fields) = open_index(&data).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let context = NativeSearchContext {
+            index: &index,
+            fields: &fields,
+            searcher: &searcher,
+            resource: None,
+        };
+        let resolved =
+            resolve_query_plan(std::slice::from_ref(&context), "zorb quar lattice").unwrap();
+        let partial = resolved
+            .plan
+            .evidence_stages
+            .iter()
+            .find(|stage| stage.kind == QueryEvidenceStageKind::PartialCoverage)
+            .expect("sparse fallback is planned");
+        assert_eq!(partial.prefix_term_indexes, [0, 1]);
+        assert_eq!(partial.required_term_indexes, [2]);
+
+        let outcome = search_with_quality(&data, "zorb quar lattice", 20);
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::Mixed);
+        assert_eq!(outcome.hits[0].path, "complete-decoy.md");
+        assert!(
+            outcome
+                .hits
+                .iter()
+                .any(|hit| hit.path == "zorbification-quarries.md")
+        );
+    }
+
+    #[test]
+    fn scoped_prefix_vocabulary_ignores_out_of_scope_metadata_terms() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("standard.md"), "# Standard\nember cobalt marker").unwrap();
+        fs::write(vault.join("target.md"), "# Target\nemberzz").unwrap();
+        for index in 0..16 {
+            fs::write(
+                vault.join(format!("decoy-{index:02}.md")),
+                format!("---\ntitle: Embertitle{index:02}\n---\n# Decoy\nneutral body"),
+            )
+            .unwrap();
+        }
+        build_index(
+            &Config {
+                vaults: vec![VaultRegistration {
+                    snapshot_id: None,
+                    id: "fixture".into(),
+                    path: vault,
+                    room: None,
+                }],
+                ..Config::default()
+            },
+            &data,
+        )
+        .unwrap();
+
+        let (index, fields) = open_index(&data).unwrap();
+        let reader = index.reader().unwrap();
+        let searcher = reader.searcher();
+        let context = NativeSearchContext {
+            index: &index,
+            fields: &fields,
+            searcher: &searcher,
+            resource: None,
+        };
+        let resolved = resolve_query_plan(
+            std::slice::from_ref(&context),
+            "in:body ember cobalt marker",
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.prefix_expansions.get(&0).unwrap(),
+            &["ember".to_owned(), "emberzz".to_owned()]
+        );
+
+        let outcome = search_with_quality(&data, "in:body ember cobalt marker", 100);
+        assert_eq!(outcome.match_quality, LexicalMatchQuality::Mixed);
+        assert_eq!(outcome.hits[0].path, "standard.md");
+        assert!(outcome.hits.iter().any(|hit| hit.path == "target.md"));
+        assert!(
+            outcome
+                .hits
+                .iter()
+                .all(|hit| !hit.path.starts_with("decoy-"))
+        );
     }
 
     /// An abbreviation stays expandable even once its exact form exists.
@@ -3262,6 +4780,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault.clone(),
                 room: None,
@@ -3387,6 +4906,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3440,6 +4960,7 @@ mod tests {
         }
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "prefixes".into(),
                 path: vault,
                 room: None,
@@ -3510,6 +5031,7 @@ mod tests {
         write(10);
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "prefixes".into(),
                 path: vault.clone(),
                 room: None,
@@ -3592,6 +5114,7 @@ mod tests {
         }
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "ties".into(),
                 path: vault,
                 room: None,
@@ -3623,7 +5146,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_terms_require_all_supported_evidence_and_relax_only_unknown_filler() {
+    fn ordinary_terms_try_standard_evidence_before_bounded_partial_coverage() {
         let temporary = tempdir().unwrap();
         let vault = temporary.path().join("vault");
         let data = temporary.path().join("data");
@@ -3637,6 +5160,7 @@ mod tests {
         fs::write(vault.join("dragons.md"), "flying dragons").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "technical-a".into(),
                 path: vault,
                 room: None,
@@ -3665,7 +5189,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(all_supported.is_empty());
+        assert_eq!(all_supported.len(), 2);
+        assert_eq!(
+            all_supported
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["dragons.md", "dungeons.md"])
+        );
 
         let relaxed = search_index(
             &data,
@@ -3724,6 +5255,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3808,6 +5340,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3882,6 +5415,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -3944,6 +5478,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -4083,6 +5618,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -4140,6 +5676,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "fixture".into(),
                     path: vault,
                     room: None,
@@ -4227,6 +5764,7 @@ mod tests {
         build_index(
             &Config {
                 vaults: vec![VaultRegistration {
+                    snapshot_id: None,
                     id: "balanced-fixture".into(),
                     path: vault,
                     room: None,
@@ -4296,16 +5834,27 @@ mod tests {
             &SearchFilters::default(),
         );
         assert_eq!(hierarchy[0].path, "reference/canonical.md");
-        assert_eq!(hierarchy.last().unwrap().path, "archive/real.md");
+        let archive_position = hierarchy
+            .iter()
+            .position(|hit| hit.path == "archive/real.md")
+            .unwrap();
+        for path in [
+            "reference/canonical.md",
+            "reference-old/lookalike.md",
+            "archive-old/lookalike.md",
+        ] {
+            assert!(
+                hierarchy.iter().position(|hit| hit.path == path).unwrap() < archive_position,
+                "{path} must remain above the archive-demoted standard match",
+            );
+        }
         assert!(
-            hierarchy
-                .iter()
-                .position(|hit| hit.path == "archive-old/lookalike.md")
-                .unwrap()
+            archive_position
                 < hierarchy
                     .iter()
-                    .position(|hit| hit.path == "archive/real.md")
-                    .unwrap()
+                    .position(|hit| hit.path == "notes/strong-text.md")
+                    .unwrap(),
+            "the archive-demoted standard match must remain above partial coverage",
         );
 
         let fanout = d5c_search(
@@ -4354,6 +5903,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault,
                 room: None,
@@ -4567,6 +6117,7 @@ mod tests {
         }
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "allowed".into(),
                 path: allowed_vault,
                 room: None,
@@ -4640,7 +6191,7 @@ mod tests {
                 );
             }
 
-            let hits = execute_lexical_plan(
+            let outcome = execute_lexical_plan(
                 std::slice::from_ref(&context),
                 &resolved,
                 case.limit,
@@ -4648,6 +6199,7 @@ mod tests {
                 &searcher,
             )
             .unwrap_or_else(|error| panic!("{} failed to execute: {error}", case.id));
+            let hits = outcome.hits;
             let hit_paths: Vec<_> = hits.iter().map(|hit| hit.path.clone()).collect();
             for excluded in &case.excluded_paths {
                 assert!(
@@ -4720,7 +6272,8 @@ mod tests {
                     &SearchFilters::default(),
                     &searcher,
                 )
-                .unwrap();
+                .unwrap()
+                .hits;
                 let identity = |values: &[SearchHit]| {
                     values
                         .iter()

@@ -6,14 +6,18 @@ import { openPlainBlockVfs, type BlockVfsHandle } from "./block-vfs";
 import { encodeExactIdentifierMatch, encodeExactIdentifierToken } from "./exact-identifier-token";
 import {
   CACHE_SCHEMA_VERSION,
+  LEXICAL_CANDIDATE_LIMIT,
   MAX_EXPORT_BLOB_BYTES,
+  MAX_LEXICAL_OBSERVATION_COUNT,
   MAX_RECONCILIATION_SOURCES,
   SOURCE_FORMATS,
   emptySourceFormatCounts,
   emptySourceFormatTally,
   isExtractionCoverage,
+  isPublicHeadingPath,
   isSourceFormat,
   isSourceLocator,
+  isWorkerLexicalExecution,
   locatorMatchesFormat,
 } from "./protocol";
 import type {
@@ -28,9 +32,19 @@ import type {
   SourceRemoval,
   WorkerCandidateWindow,
   WorkerFrontmatter,
+  WorkerLexicalExecution,
+  WorkerLexicalExecutionAggregate,
+  WorkerLexicalLaneKind,
+  WorkerLexicalMatchQuality,
+  WorkerLexicalProofField,
   WorkerSearchHit,
+  WorkerSourceGeneration,
 } from "./protocol";
 import { isPreparedPropertyBag } from "./source-defect";
+import {
+  LEXICAL_V2_RANK_SCHEMA_VERSION,
+  finalizeLexicalV2RankWithRust,
+} from "./rust-adapter";
 import {
   bindEvidenceProbe,
   bindSearchStage,
@@ -39,7 +53,11 @@ import {
 import type {
   EvidenceProbePlan,
   ExecutionPlan,
+  LexicalV2Candidate,
+  LexicalV2Proof,
+  LexicalV2ProofKind,
   QueryEvidenceObservation,
+  StagePlan,
   PreparedChunk,
   PreparedFrontmatter,
   PreparedPropertyValue,
@@ -48,49 +66,59 @@ import type {
 
 export const MAX_INDEX_CHUNKS = 100_000;
 export const DEFAULT_DATABASE_BYTE_LIMIT = 320 * 1024 * 1024;
+const MAX_LEXICAL_V2_PROOFS_PER_CANDIDATE = 32;
 
 export type InternalLexicalTraceStageKind =
   | "evidence_support"
   | "evidence_prefix"
-  | "lexical_explicit_v3"
-  | "lexical_exact_metadata_v3"
-  | "lexical_exact_phrase_v3"
-  | "lexical_all_terms_v3"
-  | "lexical_partial_coverage_v3"
-  | "lexical_prefix_metadata_v3"
-  | "lexical_prefix_v3";
+  | WorkerLexicalLaneKind;
 
 export interface InternalLexicalTraceStage {
   kind: InternalLexicalTraceStageKind;
   mandatory: boolean;
-  status: "completed";
+  status: "completed" | "skipped";
   duration_ms: number;
   input_count: number;
   output_count: number;
   candidate_count: number;
 }
 
-export interface InternalLexicalTrace {
-  schema_version: 1;
+export interface InternalLexicalTrace extends WorkerLexicalExecution {
   outcome: "complete";
   total_duration_ms: number;
   optional_duration_ms: number;
-  evidence_probe_count: number;
-  prefix_probe_count: number;
   stage_count: number;
   candidate_count: number;
   result_count: number;
   stages: InternalLexicalTraceStage[];
 }
 
+type MutableLexicalExecutionAggregate = Omit<WorkerLexicalExecutionAggregate, "key">;
+
 export interface InternalLexicalTraceHandle {
   readonly clock: () => number;
   readonly startedAtMs: number;
   optionalDurationMs: number;
+  disposition: WorkerLexicalExecution["disposition"];
   evidenceProbeCount: number;
+  matchedEvidenceProbeCount: number;
   prefixProbeCount: number;
+  prefixExpansionCount: number;
+  plannedLaneCount: number;
+  executedLaneCount: number;
+  zeroObservationLaneCount: number;
+  saturatedLaneCount: number;
+  observationCount: number;
+  duplicateObservationCount: number;
+  collectionCapDiscardedObservationCount: number;
   candidateCount: number;
   resultCount: number;
+  resultLimit: number;
+  retainedCandidateTruncationCount: number;
+  candidateLimit: typeof LEXICAL_CANDIDATE_LIMIT;
+  uniqueCandidateLimitReached: boolean;
+  laneKinds: Map<WorkerLexicalLaneKind, MutableLexicalExecutionAggregate>;
+  proofFields: Map<WorkerLexicalProofField, MutableLexicalExecutionAggregate>;
   outcome: InternalLexicalTrace["outcome"];
   stages: InternalLexicalTraceStage[];
   finished: boolean;
@@ -111,6 +139,34 @@ export interface Fts5IndexLimits {
 export interface Fts5SearchResult {
   hits: WorkerSearchHit[];
   candidate_window: WorkerCandidateWindow;
+  lexical_match_quality: WorkerLexicalMatchQuality;
+}
+
+export function projectInternalLexicalTrace(trace: InternalLexicalTrace): WorkerLexicalExecution {
+  return {
+    schema_version: trace.schema_version,
+    disposition: trace.disposition,
+    evidence_probe_count: trace.evidence_probe_count,
+    matched_evidence_probe_count: trace.matched_evidence_probe_count,
+    prefix_probe_count: trace.prefix_probe_count,
+    prefix_expansion_count: trace.prefix_expansion_count,
+    planned_lane_count: trace.planned_lane_count,
+    executed_lane_count: trace.executed_lane_count,
+    zero_observation_lane_count: trace.zero_observation_lane_count,
+    saturated_lane_count: trace.saturated_lane_count,
+    observation_count: trace.observation_count,
+    duplicate_observation_count: trace.duplicate_observation_count,
+    collection_cap_discarded_observation_count:
+      trace.collection_cap_discarded_observation_count,
+    unique_candidate_count: trace.unique_candidate_count,
+    returned_count: trace.returned_count,
+    result_limit: trace.result_limit,
+    retained_candidate_truncation_count: trace.retained_candidate_truncation_count,
+    candidate_limit: trace.candidate_limit,
+    unique_candidate_limit_reached: trace.unique_candidate_limit_reached,
+    lane_kinds: trace.lane_kinds.map((aggregate) => ({ ...aggregate })),
+    proof_fields: trace.proof_fields.map((aggregate) => ({ ...aggregate })),
+  };
 }
 
 interface ResolvedFts5IndexLimits {
@@ -280,7 +336,7 @@ CREATE TABLE sources (
   vault_id TEXT NOT NULL,
   path TEXT NOT NULL,
   source_format TEXT NOT NULL
-    CHECK(source_format IN ('markdown','text','base','canvas','docx','pdf','excalidraw','excel')),
+    CHECK(source_format IN ('markdown','text','base','canvas','docx','pdf','excalidraw','excel','html')),
   format_identity TEXT NOT NULL
     CHECK(length(format_identity) = 64 AND format_identity NOT GLOB '*[^0-9a-f]*'),
   extraction_coverage TEXT NOT NULL
@@ -519,18 +575,9 @@ const EXPECTED_SCHEMA_OBJECTS: readonly ExpectedSchemaObject[] = [
   { type: "table", name: "source_property_text_fts_data", table: "source_property_text_fts_data", sql: "CREATE TABLE 'source_property_text_fts_data'(id INTEGER PRIMARY KEY, block BLOB)" },
   { type: "table", name: "source_property_text_fts_docsize", table: "source_property_text_fts_docsize", sql: "CREATE TABLE 'source_property_text_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB, origin INTEGER)" },
   { type: "table", name: "source_property_text_fts_idx", table: "source_property_text_fts_idx", sql: "CREATE TABLE 'source_property_text_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID" },
-  { type: "table", name: "sources", table: "sources", sql: "CREATE TABLE sources (source_key TEXT PRIMARY KEY,vault_id TEXT NOT NULL,path TEXT NOT NULL,source_format TEXT NOT NULL CHECK(source_format IN ('markdown','text','base','canvas','docx','pdf','excalidraw','excel')),format_identity TEXT NOT NULL CHECK(length(format_identity) = 64 AND format_identity NOT GLOB '*[^0-9a-f]*'),extraction_coverage TEXT NOT NULL CHECK(extraction_coverage IN ('indexed-complete','indexed-partial','skipped-no-extractable-text','unreadable','quarantined')),outcome TEXT NOT NULL CHECK(outcome IN ('indexed','skipped')),content_hash TEXT,byte_length INTEGER NOT NULL CHECK(byte_length >= 0),mtime_nanos TEXT NOT NULL CHECK(mtime_nanos <> '' AND mtime_nanos NOT GLOB '*[^0-9]*'),retrieval_json TEXT NOT NULL CHECK(json_valid(retrieval_json)),exact_filename TEXT,exact_stem TEXT,exact_aliases_json TEXT NOT NULL CHECK(json_valid(exact_aliases_json)),exact_title TEXT,aliases_text TEXT NOT NULL,title_text TEXT NOT NULL,tags_text TEXT NOT NULL,chunk_count INTEGER NOT NULL CHECK(chunk_count >= 0),property_count INTEGER NOT NULL CHECK(property_count >= 0),property_scalar_count INTEGER NOT NULL CHECK(property_scalar_count >= 0),CHECK(outcome = 'skipped' OR content_hash IS NOT NULL),CHECK((outcome = 'indexed' AND extraction_coverage IN ('indexed-complete','indexed-partial')) OR (outcome = 'skipped' AND extraction_coverage IN ('skipped-no-extractable-text','unreadable','quarantined'))),CHECK(outcome = 'indexed' OR (chunk_count = 0 AND property_count = 0 AND property_scalar_count = 0)),UNIQUE(vault_id, path))" },
+  { type: "table", name: "sources", table: "sources", sql: "CREATE TABLE sources (source_key TEXT PRIMARY KEY,vault_id TEXT NOT NULL,path TEXT NOT NULL,source_format TEXT NOT NULL CHECK(source_format IN ('markdown','text','base','canvas','docx','pdf','excalidraw','excel','html')),format_identity TEXT NOT NULL CHECK(length(format_identity) = 64 AND format_identity NOT GLOB '*[^0-9a-f]*'),extraction_coverage TEXT NOT NULL CHECK(extraction_coverage IN ('indexed-complete','indexed-partial','skipped-no-extractable-text','unreadable','quarantined')),outcome TEXT NOT NULL CHECK(outcome IN ('indexed','skipped')),content_hash TEXT,byte_length INTEGER NOT NULL CHECK(byte_length >= 0),mtime_nanos TEXT NOT NULL CHECK(mtime_nanos <> '' AND mtime_nanos NOT GLOB '*[^0-9]*'),retrieval_json TEXT NOT NULL CHECK(json_valid(retrieval_json)),exact_filename TEXT,exact_stem TEXT,exact_aliases_json TEXT NOT NULL CHECK(json_valid(exact_aliases_json)),exact_title TEXT,aliases_text TEXT NOT NULL,title_text TEXT NOT NULL,tags_text TEXT NOT NULL,chunk_count INTEGER NOT NULL CHECK(chunk_count >= 0),property_count INTEGER NOT NULL CHECK(property_count >= 0),property_scalar_count INTEGER NOT NULL CHECK(property_scalar_count >= 0),CHECK(outcome = 'skipped' OR content_hash IS NOT NULL),CHECK((outcome = 'indexed' AND extraction_coverage IN ('indexed-complete','indexed-partial')) OR (outcome = 'skipped' AND extraction_coverage IN ('skipped-no-extractable-text','unreadable','quarantined'))),CHECK(outcome = 'indexed' OR (chunk_count = 0 AND property_count = 0 AND property_scalar_count = 0)),UNIQUE(vault_id, path))" },
   { type: "view", name: "chunk_search", table: "chunk_search", sql: "CREATE VIEW chunk_search AS SELECT c.rowid AS rowid,json_extract(s.retrieval_json,'$.filename') AS filename,json_extract(s.retrieval_json,'$.stem') AS stem,s.aliases_text AS aliases,s.title_text AS title,c.heading_text AS heading_text,s.path AS path_text,s.tags_text AS tags,c.content AS content FROM chunks c JOIN sources s ON s.source_key = c.source_key" },
 ];
-
-const LEGACY_CACHE_SCHEMA_VERSION = 10;
-const LEGACY_EXPECTED_SCHEMA_OBJECTS: readonly ExpectedSchemaObject[] =
-  EXPECTED_SCHEMA_OBJECTS.map((object) => object.name === "sources"
-    ? {
-        ...object,
-        sql: object.sql?.replace(",\'excel\'", "") ?? null,
-      }
-    : object);
 
 const SOURCE_COLUMNS_SQL = `
 source_key, vault_id, path, source_format, format_identity, extraction_coverage, outcome,
@@ -732,6 +779,7 @@ SELECT
 interface ExistingGenerationState {
   documents: number;
   chunks: number;
+  zeroChunkSources: number;
   sources: number;
   sourceFormatCounts: SourceFormatCounts;
   chunkingVersion: number;
@@ -744,6 +792,7 @@ interface ExistingGenerationState {
 export class Fts5GenerationIndex {
   private documentCount = 0;
   private chunkCount = 0;
+  private zeroChunkSourceCount = 0;
   private sourceCount = 0;
   private formatCounts = emptySourceFormatCounts();
   private observedChunkingVersion: number | null = null;
@@ -764,7 +813,7 @@ export class Fts5GenerationIndex {
     limits: Fts5IndexLimits = DEFAULT_INDEX_LIMITS,
     existing?: ExistingGenerationState,
     private readonly vaultId = "active",
-    private readonly sourcePolicyHash = "c414b56f31d22f8e1fbe69f5074bc8862337d1c8ee6065b6ad0da441b4f63860",
+    private readonly sourcePolicyHash = "629adc7dd37b09cc9e452f5307199d3b5a6965fa0078f7a2b372aa397ae536a8",
   ) {
     this.limits = resolveIndexLimits(limits);
     this.effectiveDatabaseByteLimit = configureDatabasePageLimit(db, this.limits);
@@ -801,6 +850,7 @@ export class Fts5GenerationIndex {
     requireDatabaseWithinLimit(db, this.effectiveDatabaseByteLimit);
     this.documentCount = existing.documents;
     this.chunkCount = existing.chunks;
+    this.zeroChunkSourceCount = existing.zeroChunkSources;
     this.sourceCount = existing.sources;
     this.formatCounts = cloneSourceFormatCounts(existing.sourceFormatCounts);
     this.observedChunkingVersion = existing.chunks === 0 ? null : existing.chunkingVersion;
@@ -823,6 +873,20 @@ export class Fts5GenerationIndex {
 
   get chunks(): number {
     return this.chunkCount;
+  }
+
+  /** Indexed source rows that produced no searchable chunks. */
+  get zeroChunkSources(): number {
+    return this.zeroChunkSourceCount;
+  }
+
+  get sourceGeneration(): WorkerSourceGeneration {
+    return {
+      documents: this.documentCount,
+      chunks: this.chunkCount,
+      zero_chunk_sources: this.zeroChunkSourceCount,
+      source_format_counts: cloneSourceFormatCounts(this.formatCounts),
+    };
   }
 
   /** Full durable SQLite footprint, including schema, indexes, FTS, and freelist pages. */
@@ -915,9 +979,15 @@ export class Fts5GenerationIndex {
     // source is re-prepared, turning a benign re-scan into a rejected batch.
     const removedDocuments = stored.filter((source) => source.outcome === "indexed").length;
     const removedChunks = sumSafe(stored.map((source) => source.chunk_count));
+    const removedZeroChunkSources = stored.filter((source) =>
+      source.outcome === "indexed" && source.chunk_count === 0).length;
     const addedChunks = sumSafe(indexed.map((change) => change.rows.length));
+    const addedZeroChunkSources = indexed.filter((change) => change.rows.length === 0).length;
     const nextDocuments = this.documentCount - removedDocuments + indexed.length;
     const nextChunks = this.chunkCount - removedChunks + addedChunks;
+    const nextZeroChunkSources = this.zeroChunkSourceCount
+      - removedZeroChunkSources
+      + addedZeroChunkSources;
     const nextSources = this.sourceCount - touched.size + projected.length;
     const nextFormatCounts = updatedSourceFormatCounts(this.formatCounts, stored, projected);
     const nextChunkingVersion = requireSingleChunkingVersion(
@@ -925,6 +995,11 @@ export class Fts5GenerationIndex {
       projected,
     );
     requireProjectedCounts(nextDocuments, nextChunks, nextSources, this.limits);
+    if (!Number.isSafeInteger(nextZeroChunkSources)
+      || nextZeroChunkSources < 0
+      || nextZeroChunkSources > nextDocuments) {
+      throw new Error("projected zero-chunk source count is invalid");
+    }
 
     let mutationError: unknown;
     try {
@@ -1037,7 +1112,9 @@ export class Fts5GenerationIndex {
                 change.preparation.kind === "indexed"
                   ? change.preparation.retrieval.aliases.join(" ")
                   : "",
-                change.preparation.kind === "indexed" ? legacyTitle(change.frontmatter) : "",
+                change.preparation.kind === "indexed"
+                  ? sourceTitle(change.preparation, change.frontmatter)
+                  : "",
                 change.preparation.kind === "indexed" ? legacyTags(change.frontmatter) : "",
                 change.rows.length,
                 propertyCount,
@@ -1070,6 +1147,7 @@ export class Fts5GenerationIndex {
 
     this.documentCount = nextDocuments;
     this.chunkCount = nextChunks;
+    this.zeroChunkSourceCount = nextZeroChunkSources;
     this.sourceCount = nextSources;
     this.formatCounts = nextFormatCounts;
     this.observedChunkingVersion = nextChunkingVersion;
@@ -1138,10 +1216,26 @@ export class Fts5GenerationIndex {
       clock,
       startedAtMs,
       optionalDurationMs: 0,
+      disposition: "empty_no_evidence",
       evidenceProbeCount: 0,
+      matchedEvidenceProbeCount: 0,
       prefixProbeCount: 0,
+      prefixExpansionCount: 0,
+      plannedLaneCount: 0,
+      executedLaneCount: 0,
+      zeroObservationLaneCount: 0,
+      saturatedLaneCount: 0,
+      observationCount: 0,
+      duplicateObservationCount: 0,
+      collectionCapDiscardedObservationCount: 0,
       candidateCount: 0,
       resultCount: 0,
+      resultLimit: 1,
+      retainedCandidateTruncationCount: 0,
+      candidateLimit: LEXICAL_CANDIDATE_LIMIT,
+      uniqueCandidateLimitReached: false,
+      laneKinds: new Map(),
+      proofFields: new Map(),
       outcome: "complete",
       stages: [],
       finished: false,
@@ -1153,25 +1247,61 @@ export class Fts5GenerationIndex {
     handle.finished = true;
     const trace: InternalLexicalTrace = {
       schema_version: 1,
+      disposition: handle.disposition,
       outcome: handle.outcome,
       total_duration_ms: elapsedMilliseconds(handle.startedAtMs, checkedClock(handle.clock)),
       optional_duration_ms: roundedMilliseconds(handle.optionalDurationMs),
       evidence_probe_count: handle.evidenceProbeCount,
+      matched_evidence_probe_count: handle.matchedEvidenceProbeCount,
       prefix_probe_count: handle.prefixProbeCount,
+      prefix_expansion_count: handle.prefixExpansionCount,
+      planned_lane_count: handle.plannedLaneCount,
+      executed_lane_count: handle.executedLaneCount,
+      zero_observation_lane_count: handle.zeroObservationLaneCount,
+      saturated_lane_count: handle.saturatedLaneCount,
+      observation_count: handle.observationCount,
+      duplicate_observation_count: handle.duplicateObservationCount,
+      collection_cap_discarded_observation_count: handle.collectionCapDiscardedObservationCount,
+      unique_candidate_count: handle.candidateCount,
+      returned_count: handle.resultCount,
+      result_limit: handle.resultLimit,
+      retained_candidate_truncation_count: handle.retainedCandidateTruncationCount,
+      candidate_limit: handle.candidateLimit,
+      unique_candidate_limit_reached: handle.uniqueCandidateLimitReached,
+      lane_kinds: finishLexicalAggregates(handle.laneKinds),
+      proof_fields: finishLexicalAggregates(handle.proofFields),
       stage_count: handle.stages.length,
       candidate_count: handle.candidateCount,
       result_count: handle.resultCount,
       stages: handle.stages.map((stage) => ({ ...stage })),
     };
-    if (!isInternalLexicalTrace(trace)) throw new Error("internal lexical trace is invalid");
-    this.latestLexicalTrace = trace;
-    return trace;
+    const execution = projectInternalLexicalTrace(trace);
+    if (!isWorkerLexicalExecution(execution)) {
+      throw new Error("internal lexical execution is invalid");
+    }
+    const finishedTrace = isInternalLexicalTrace(trace as unknown)
+      ? trace
+      : {
+          ...trace,
+          optional_duration_ms: Math.min(trace.optional_duration_ms, trace.total_duration_ms),
+          stage_count: 0,
+          candidate_count: execution.unique_candidate_count,
+          result_count: execution.returned_count,
+          stages: [],
+        };
+    this.latestLexicalTrace = finishedTrace;
+    return finishedTrace;
   }
 
   latestInternalLexicalTrace(): InternalLexicalTrace | null {
     return this.latestLexicalTrace === null
       ? null
-      : { ...this.latestLexicalTrace, stages: this.latestLexicalTrace.stages.map((stage) => ({ ...stage })) };
+      : {
+          ...this.latestLexicalTrace,
+          lane_kinds: this.latestLexicalTrace.lane_kinds.map((aggregate) => ({ ...aggregate })),
+          proof_fields: this.latestLexicalTrace.proof_fields.map((aggregate) => ({ ...aggregate })),
+          stages: this.latestLexicalTrace.stages.map((stage) => ({ ...stage })),
+        };
   }
 
   observeQuery(
@@ -1199,6 +1329,8 @@ export class Fts5GenerationIndex {
     }
     if (trace !== undefined) {
       trace.evidenceProbeCount += probes.length;
+      trace.matchedEvidenceProbeCount += Number(identifierProbeMatched === true)
+        + observedTerms.filter(({ matched }) => matched).length;
       pushTraceStage(trace, {
         kind: "evidence_support",
         mandatory: true,
@@ -1257,6 +1389,7 @@ export class Fts5GenerationIndex {
     }
     if (trace !== undefined && prefixProbeCount > 0) {
       trace.prefixProbeCount += prefixProbeCount;
+      trace.prefixExpansionCount += prefixOutputCount;
       pushTraceStage(trace, {
         kind: "evidence_prefix",
         mandatory: false,
@@ -1290,8 +1423,14 @@ export class Fts5GenerationIndex {
     this.requireOpen();
     requireActiveTrace(trace);
     requireExecutionPlanIdentity(plan);
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 512) {
-      throw new Error("invalid FTS5 search limit");
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > LEXICAL_CANDIDATE_LIMIT) {
+      throw new RangeError("invalid FTS5 search limit");
+    }
+    if (trace !== undefined) {
+      trace.disposition = plan.disposition;
+      trace.plannedLaneCount = plan.stages.length;
+      trace.resultLimit = limit;
+      trace.candidateLimit = plan.max_total_candidates;
     }
     if (plan.disposition === "empty_no_evidence") {
       return {
@@ -1301,31 +1440,103 @@ export class Fts5GenerationIndex {
           candidate_count: 0,
           candidate_limit: plan.max_total_candidates,
         },
+        lexical_match_quality: "none",
+      };
+    }
+
+    if (plan.disposition === "explicit_bypass") {
+      const stage = plan.stages[0];
+      if (stage === undefined) throw new Error("invalid explicit FTS5 execution plan");
+      const started = trace === undefined ? 0 : checkedClock(trace.clock);
+      const bound = bindSearchStage(stage, limit);
+      const hits = this.db.selectObjects(bound.sql, bound.bind).map(parseSearchRow);
+      const duration = trace === undefined
+        ? 0
+        : elapsedMilliseconds(started, checkedClock(trace.clock));
+      if (trace !== undefined) {
+        pushTraceStage(trace, {
+          kind: stage.plan_id,
+          mandatory: true,
+          status: "completed",
+          duration_ms: duration,
+          input_count: limit,
+          output_count: hits.length,
+          candidate_count: hits.length,
+        });
+        recordLexicalLane(trace, stage, {
+          observationCount: hits.length,
+          addedUniqueCount: hits.length,
+          duplicateObservationCount: 0,
+          collectionCapDiscardedObservationCount: 0,
+          saturated: hits.length === limit,
+        });
+        trace.candidateCount = hits.length;
+        trace.resultCount = hits.length;
+        trace.uniqueCandidateLimitReached = hits.length === plan.max_total_candidates;
+      }
+      return {
+        hits: this.hydrateStoredExcerpts(hits),
+        candidate_window: {
+          state: hits.length === limit ? "unknown" : "exhausted",
+          candidate_count: hits.length,
+          candidate_limit: plan.max_total_candidates,
+        },
+        lexical_match_quality: hits.length === 0 ? "none" : "standard_only",
       };
     }
 
     const hits: SearchCandidate[] = [];
-    const seen = new Set<string>();
-    let candidates = 0;
-    let candidateLimitReached = false;
-    let state: WorkerCandidateWindow["state"] | null = null;
+    const proofs: LexicalV2Proof[][] = [];
+    const candidateByIdentity = new Map<string, number>();
+    let anyLaneSaturated = false;
+    const traceSummaries = new Map<InternalLexicalTraceStageKind, {
+      mandatory: boolean;
+      executed: boolean;
+      duration: number;
+      observed: Set<string>;
+      added: Set<string>;
+    }>();
+    let fallbackEnabled: boolean | undefined;
 
-    for (const [stageIndex, stage] of plan.stages.entries()) {
-      if (candidates === plan.max_total_candidates) {
-        state = "candidate_limit_reached";
-        break;
+    const skipLane = (stage: StagePlan, mandatory: boolean): void => {
+      if (trace === undefined) return;
+      let summary = traceSummaries.get(stage.plan_id);
+      if (summary === undefined) {
+        summary = {
+          mandatory,
+          executed: false,
+          duration: 0,
+          observed: new Set<string>(),
+          added: new Set<string>(),
+        };
+        traceSummaries.set(stage.plan_id, summary);
       }
-      const stageLimit = Math.min(
-        stage.max_candidates,
-        plan.max_total_candidates - candidates,
-      );
-      if (stageLimit < 1) {
-        state = "candidate_limit_reached";
-        break;
-      }
+      recordSkippedLexicalLane(trace, stage);
+    };
+
+    for (const stage of plan.stages) {
+      const stageLimit = stage.max_candidates;
       const mandatory = stage.plan_id !== "lexical_partial_coverage_v3"
         && stage.plan_id !== "lexical_prefix_metadata_v3"
         && stage.plan_id !== "lexical_prefix_v3";
+      if (stage.condition === "if_fewer_than_minimum_standard_sources") {
+        // Latched once against the distinct standard (non-exploratory) source
+        // keys observed so far: this conditional lane always plans last, so
+        // every prior hit at this point came from an unconditional lane.
+        fallbackEnabled ??=
+          new Set(hits.map((hit) => hit.source_key)).size < plan.min_standard_sources;
+        if (!fallbackEnabled) {
+          skipLane(stage, mandatory);
+          continue;
+        }
+      }
+      // Once the unique candidate window is already full, no further lane's
+      // retrieval query can retain anything: skip its SQL entirely rather
+      // than run it only to discard every row.
+      if (hits.length === plan.max_total_candidates) {
+        skipLane(stage, mandatory);
+        continue;
+      }
       const started = trace === undefined ? 0 : checkedClock(trace.clock);
       const bound = bindSearchStage(stage, stageLimit);
       const rows = this.db.selectObjects(bound.sql, bound.bind).map(parseSearchRow);
@@ -1333,54 +1544,144 @@ export class Fts5GenerationIndex {
         ? 0
         : elapsedMilliseconds(started, checkedClock(trace.clock));
       if (!mandatory && trace !== undefined) trace.optionalDurationMs += duration;
-      const previousHits = hits.length;
-      candidates += rows.length;
-      candidateLimitReached ||= rows.length === stageLimit;
-      let moreAvailable = false;
-      for (const hit of rows) {
-        if (seen.has(hit.chunk_id)) continue;
-        seen.add(hit.chunk_id);
-        if (hits.length < limit) hits.push(hit);
-        else moreAvailable = true;
+      let summary: {
+        mandatory: boolean;
+        executed: boolean;
+        duration: number;
+        observed: Set<string>;
+        added: Set<string>;
+      } | undefined;
+      if (trace !== undefined) {
+        summary = traceSummaries.get(stage.plan_id);
+        if (summary === undefined) {
+          summary = {
+            mandatory,
+            executed: false,
+            duration: 0,
+            observed: new Set<string>(),
+            added: new Set<string>(),
+          };
+          traceSummaries.set(stage.plan_id, summary);
+        }
+        summary.executed = true;
+        summary.duration += duration;
+      }
+      const saturated = rows.length === stageLimit;
+      anyLaneSaturated ||= saturated;
+      let stageAddedUniqueCount = 0;
+      let stageDuplicateObservationCount = 0;
+      let stageCollectionCapDiscardedObservationCount = 0;
+      for (const [engineOrdinal, hit] of rows.entries()) {
+        const identity = `${hit.source_key}\0${hit.chunk_id}\0${hit.path}`;
+        summary?.observed.add(identity);
+        const proof: LexicalV2Proof = {
+          field: stage.proof_field,
+          kind: stage.proof_kind,
+          lane_ordinal: stage.ordinal,
+          engine_score: hit.score,
+          engine_ordinal: engineOrdinal,
+        };
+        const known = candidateByIdentity.get(identity);
+        if (known !== undefined) {
+          stageDuplicateObservationCount += 1;
+          const knownProofs = proofs[known];
+          if (knownProofs !== undefined
+            && knownProofs.length < MAX_LEXICAL_V2_PROOFS_PER_CANDIDATE
+            && !knownProofs.some((candidateProof) =>
+              candidateProof.field === proof.field
+              && candidateProof.kind === proof.kind
+              && candidateProof.lane_ordinal === proof.lane_ordinal)) {
+            knownProofs.push(proof);
+          }
+          continue;
+        }
+        if (hits.length === plan.max_total_candidates) {
+          stageCollectionCapDiscardedObservationCount += 1;
+          continue;
+        }
+        candidateByIdentity.set(identity, hits.length);
+        hits.push(hit);
+        proofs.push([proof]);
+        stageAddedUniqueCount += 1;
+        summary?.added.add(identity);
       }
       if (trace !== undefined) {
-        pushTraceStage(trace, {
-          kind: stage.plan_id,
-          mandatory,
-          status: "completed",
-          duration_ms: duration,
-          input_count: stageLimit,
-          output_count: hits.length - previousHits,
-          candidate_count: rows.length,
+        recordLexicalLane(trace, stage, {
+          observationCount: rows.length,
+          addedUniqueCount: stageAddedUniqueCount,
+          duplicateObservationCount: stageDuplicateObservationCount,
+          collectionCapDiscardedObservationCount:
+            stageCollectionCapDiscardedObservationCount,
+          saturated,
         });
-      }
-      if (moreAvailable) {
-        state = "more_available";
-        break;
-      }
-      if (hits.length === limit) {
-        const searchedEveryStage = stageIndex === plan.stages.length - 1;
-        state = candidateLimitReached
-          ? "candidate_limit_reached"
-          : searchedEveryStage
-            ? "exhausted"
-            : "unknown";
-        break;
       }
     }
 
-    state ??= candidateLimitReached ? "candidate_limit_reached" : "exhausted";
+    const rankCandidates: LexicalV2Candidate[] = hits.map((hit, index) => ({
+      source: {
+        authorization_scope: "in_plugin",
+        source_key: hit.source_key,
+      },
+      chunk_id: hit.chunk_id,
+      path: hit.path,
+      proofs: proofs[index] ?? [],
+    }));
+    const ranked = finalizeLexicalV2RankWithRust({
+      schema_version: LEXICAL_V2_RANK_SCHEMA_VERSION,
+      profile_id: "lexical-v2",
+      lane_count: plan.stages.length,
+      ...(plan.emphasis === undefined ? {} : { emphasis: plan.emphasis }),
+      candidates: rankCandidates,
+    });
+    const rankedHits = ranked.ordered_candidate_ordinals.map((ordinal, index) => {
+      const hit = hits[ordinal];
+      const score = ranked.selected_scores[index];
+      if (hit === undefined || score === undefined) {
+        throw new Error("Rust returned an invalid lexical-v2 rank order");
+      }
+      return { ...hit, score };
+    });
+    const visibleHits = rankedHits.slice(0, limit);
+    const lexicalMatchQuality = lexicalMatchQualityFromProofKinds(
+      ranked.selected_proof_kinds.slice(0, limit),
+    );
+    // `candidate_limit_reached` is true only when the 512-unique window is
+    // actually full. A single lane saturating its own 256-row cap below that
+    // total cannot claim the window is full, but also cannot claim there are
+    // no more matches, so it reports `unknown` instead of a false positive.
+    const candidateLimitReached = hits.length === plan.max_total_candidates;
+    const state: WorkerCandidateWindow["state"] = candidateLimitReached
+      ? "candidate_limit_reached"
+      : anyLaneSaturated
+        ? "unknown"
+        : rankedHits.length > limit
+          ? "more_available"
+          : "exhausted";
     if (trace !== undefined) {
-      trace.candidateCount += candidates;
-      trace.resultCount = hits.length;
+      for (const [kind, summary] of traceSummaries) {
+        pushTraceStage(trace, {
+          kind,
+          mandatory: summary.mandatory,
+          status: summary.executed ? "completed" : "skipped",
+          duration_ms: summary.duration,
+          input_count: plan.max_total_candidates,
+          output_count: summary.added.size,
+          candidate_count: summary.observed.size,
+        });
+      }
+      trace.candidateCount = hits.length;
+      trace.resultCount = visibleHits.length;
+      trace.retainedCandidateTruncationCount = rankedHits.length - visibleHits.length;
+      trace.uniqueCandidateLimitReached = hits.length === plan.max_total_candidates;
     }
     return {
-      hits: this.hydrateStoredExcerpts(hits),
+      hits: this.hydrateStoredExcerpts(visibleHits),
       candidate_window: {
         state,
-        candidate_count: candidates,
+        candidate_count: hits.length,
         candidate_limit: plan.max_total_candidates,
       },
+      lexical_match_quality: lexicalMatchQuality,
     };
   }
 
@@ -1422,7 +1723,15 @@ export class Fts5GenerationIndex {
     return hits.map((hit) => {
       const stored = byChunkId.get(hit.chunk_id);
       if (stored === undefined) throw new Error("stored search content is incomplete");
-      return { ...hit, ...stored };
+      return {
+        chunk_id: hit.chunk_id,
+        vault_id: hit.vault_id,
+        path: hit.path,
+        heading_path: isPublicHeadingPath(hit.heading_path) ? hit.heading_path : [],
+        score: hit.score,
+        frontmatter: hit.frontmatter,
+        ...stored,
+      };
     });
   }
 
@@ -1501,6 +1810,7 @@ export class Fts5GenerationIndex {
     if (this.db.pointer !== undefined) throw new Error("SQLite database remained open");
     this.documentCount = 0;
     this.chunkCount = 0;
+    this.zeroChunkSourceCount = 0;
     this.sourceCount = 0;
     this.formatCounts = emptySourceFormatCounts();
     this.observedChunkingVersion = null;
@@ -1660,7 +1970,7 @@ export function openFts5Generation(
   sqlite: SQLiteApi,
   limits: Fts5IndexLimits = DEFAULT_INDEX_LIMITS,
   vaultId = "active",
-  sourcePolicyHash = "c414b56f31d22f8e1fbe69f5074bc8862337d1c8ee6065b6ad0da441b4f63860",
+  sourcePolicyHash = "629adc7dd37b09cc9e452f5307199d3b5a6965fa0078f7a2b372aa397ae536a8",
 ): Fts5GenerationIndex {
   return new Fts5GenerationIndex(
     new sqlite.oo1.DB(":memory:", "c"),
@@ -1682,7 +1992,7 @@ export function openRestoredFts5Generation(
   chunkingVersion: number,
   limits: Fts5IndexLimits = DEFAULT_INDEX_LIMITS,
   expectedVaultId = "active",
-  expectedSourcePolicyHash = "c414b56f31d22f8e1fbe69f5074bc8862337d1c8ee6065b6ad0da441b4f63860",
+  expectedSourcePolicyHash = "629adc7dd37b09cc9e452f5307199d3b5a6965fa0078f7a2b372aa397ae536a8",
   enabledSourceFormats: readonly SourceFormat[] = SOURCE_FORMATS,
 ): Fts5GenerationIndex {
   let handle: BlockVfsHandle | null = null;
@@ -1693,13 +2003,10 @@ export function openRestoredFts5Generation(
     // page cache so those reads do not grow the shared WASM heap with image size.
     db.exec("PRAGMA cache_size = -512");
     const storedVersion = Number(db.selectValue("PRAGMA user_version"));
-    if (storedVersion === LEGACY_CACHE_SCHEMA_VERSION) {
-      migrateLegacyCacheSchema(db);
-    } else if (storedVersion !== CACHE_SCHEMA_VERSION) {
+    if (storedVersion !== CACHE_SCHEMA_VERSION) {
       throw new CacheVersionMismatchError();
-    } else {
-      validateExactSchema(db);
     }
+    validateExactSchema(db);
     installVocabularyTable(db);
     const resolvedLimits = resolveIndexLimits(limits);
     const effectiveDatabaseByteLimit = configureDatabasePageLimit(db, resolvedLimits);
@@ -1896,51 +2203,6 @@ function validateExactSchema(
   }
 }
 
-function migrateLegacyCacheSchema(db: SQLiteDatabase): void {
-  validateExactSchema(db, LEGACY_EXPECTED_SCHEMA_OBJECTS);
-  const sourcesSql = EXPECTED_SCHEMA_OBJECTS.find((object) => object.name === "sources")?.sql;
-  const chunkSearchSql = EXPECTED_SCHEMA_OBJECTS.find((object) => object.name === "chunk_search")?.sql;
-  if (sourcesSql === null || sourcesSql === undefined
-    || chunkSearchSql === null || chunkSearchSql === undefined) {
-    throw new Error("compiled cache schema is incomplete");
-  }
-
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    db.exec("DROP VIEW chunk_search");
-    db.exec("ALTER TABLE sources RENAME TO sources_v10");
-    db.exec(sourcesSql);
-    db.exec(
-      `INSERT INTO sources (${SOURCE_COLUMNS_SQL}) `
-        + `SELECT ${SOURCE_COLUMNS_SQL} FROM sources_v10`,
-    );
-    db.exec("DROP TABLE sources_v10");
-    db.exec(
-      "CREATE INDEX sources_exact_filename ON sources(exact_filename, source_key) "
-        + "WHERE exact_filename IS NOT NULL",
-    );
-    db.exec(
-      "CREATE INDEX sources_exact_stem ON sources(exact_stem, source_key) "
-        + "WHERE exact_stem IS NOT NULL",
-    );
-    db.exec(
-      "CREATE INDEX sources_exact_title ON sources(exact_title, source_key) "
-        + "WHERE exact_title IS NOT NULL",
-    );
-    db.exec(chunkSearchSql);
-    db.exec(`PRAGMA user_version = ${requireSchemaVersionLiteral(CACHE_SCHEMA_VERSION)}`);
-    db.exec("COMMIT");
-  } catch {
-    try {
-      db.exec("ROLLBACK");
-    } catch {
-      // Preserve the migration failure, not a secondary rollback failure.
-    }
-    throw new CacheImageInvalidError("cache image schema migration failed");
-  }
-  validateExactSchema(db);
-}
-
 function normalizeSchemaSql(value: string | null): string | null {
   return value === null ? null : value.replace(/\s+/gu, " ").replace(/\s*([(),=])\s*/gu, "$1").trim();
 }
@@ -1953,6 +2215,7 @@ function readRestoredInventory(
 ): {
   documents: number;
   chunks: number;
+  zeroChunkSources: number;
   sources: number;
   sourceFormatCounts: SourceFormatCounts;
 } {
@@ -1973,6 +2236,7 @@ function readRestoredInventory(
   if (sourceRows.length > resolvedLimits.maxSources) throw new IndexCapacityError();
 
   let documents = 0;
+  let zeroChunkSources = 0;
   const sourceFormatCounts = emptySourceFormatCounts();
   const sourcesByKey = new Map<string, StoredSource>();
   for (const row of sourceRows) {
@@ -1989,16 +2253,23 @@ function readRestoredInventory(
     }
     sourcesByKey.set(source.source_key, source);
     sourceFormatCounts[source.source_format][source.extraction_coverage] += 1;
-    if (source.outcome === "indexed") documents += 1;
+    if (source.outcome === "indexed") {
+      documents += 1;
+      if (source.chunk_count === 0) zeroChunkSources += 1;
+    }
   }
 
   validateRestoredProperties(db, sourcesByKey);
   const legacyBySource = readCanonicalLegacyProjections(db, sourcesByKey);
   for (const source of sourcesByKey.values()) {
     const legacy = legacyBySource.get(source.source_key) ?? emptyLegacyProjection();
+    const titleProjectionIsValid = source.source_format === "html"
+      ? legacy.title === ""
+        && (source.title_text.length !== 0 || source.exact_title === null)
+      : source.title_text === legacy.title;
     if (JSON.stringify(source.retrieval) !== JSON.stringify(expectedRetrieval(source.path, legacy))
       || source.aliases_text !== legacy.aliases.join(" ")
-      || source.title_text !== legacy.title
+      || !titleProjectionIsValid
       || source.tags_text !== legacy.tags) {
       throw new CacheImageInvalidError("cache source retrieval metadata is invalid");
     }
@@ -2027,6 +2298,7 @@ function readRestoredInventory(
   return {
     documents,
     chunks: chunkRows.length,
+    zeroChunkSources,
     sources: sourceRows.length,
     sourceFormatCounts,
   };
@@ -2056,12 +2328,13 @@ function validateRestoredChunk(
   }
   const source = sourcesByKey.get(row.source_key);
   const legacy = legacyBySource.get(row.source_key) ?? emptyLegacyProjection();
+  const displayTitle = source?.source_format === "html" ? source.title_text : legacy.title;
   if (!source
     || source.outcome !== "indexed"
     || row.vault_id !== source.vault_id
     || row.path !== source.path
     || !locatorMatchesFormat(locator, source.source_format)
-    || row.frontmatter_json !== displayFrontmatterJsonFromTitle(legacy.title)) {
+    || row.frontmatter_json !== displayFrontmatterJsonFromTitle(displayTitle, source.source_format)) {
     throw new CacheImageInvalidError("cache chunk identity does not match its source");
   }
 }
@@ -2490,7 +2763,9 @@ function onePastLimit(limit: number): number {
   return limit === Number.MAX_SAFE_INTEGER ? limit : limit + 1;
 }
 
-type SearchCandidate = Omit<WorkerSearchHit, "format" | "coverage" | "locator" | "excerpt">;
+type SearchCandidate = Omit<WorkerSearchHit, "format" | "coverage" | "locator" | "excerpt"> & {
+  source_key: string;
+};
 
 interface ProjectedChunk {
   /** Chunk identity, display metadata, and canonical chunk-local lexical inputs. */
@@ -2554,7 +2829,13 @@ function projectPreparation(preparation: SourcePreparation): ProjectedPreparatio
     return { preparation, frontmatter, rows: [] };
   }
 
-  const rows = preparation.chunks.map((chunk) => projectChunk(preparation, chunk, frontmatter));
+  // Every row carries these, so they are built once and shared by all rows.
+  const shared = {
+    aliases: preparation.retrieval.aliases.join(" "),
+    title: sourceTitle(preparation, frontmatter),
+    tags: legacyTags(frontmatter),
+  };
+  const rows = preparation.chunks.map((chunk) => projectChunk(preparation, chunk, shared));
   return { preparation, frontmatter, rows };
 }
 
@@ -2614,7 +2895,7 @@ function validateChangeIdentities(
 function projectChunk(
   preparation: SourcePreparation,
   prepared: PreparedChunk,
-  sourceFrontmatter: PreparedFrontmatter,
+  { aliases, title, tags }: { aliases: string; title: string; tags: string },
 ): ProjectedChunk {
   const chunk = prepared.chunk;
   if (chunk.vault_id !== preparation.vault_id
@@ -2624,16 +2905,13 @@ function projectChunk(
     || chunk.content_hash !== preparation.content_hash) {
     throw new Error("prepared chunk does not match its source");
   }
-  if (preparation.format === "excel") {
-    const encodedRole = excelContentRoleFromChunkId(chunk.chunk_id);
+  if (isRoleTaggedFormat(preparation.format)) {
+    const encodedRole = taggedContentRoleFromChunkId(chunk.chunk_id);
     const declaredRole = prepared.content_role ?? "primary";
     if (encodedRole === null || encodedRole !== declaredRole) {
-      throw new Error("prepared Excel chunk has an invalid content-role tag");
+      throw new Error("prepared role-tagged chunk has an invalid content-role tag");
     }
   }
-  const aliases = preparation.retrieval.aliases.join(" ");
-  const title = legacyTitle(sourceFrontmatter);
-  const tags = legacyTags(sourceFrontmatter);
   const fields = [
     preparation.retrieval.filename,
     preparation.retrieval.stem,
@@ -2651,7 +2929,7 @@ function projectChunk(
       chunk.path,
       JSON.stringify(chunk.heading_path),
       prepared.source_locator === undefined ? null : JSON.stringify(prepared.source_locator),
-      displayFrontmatterJson(sourceFrontmatter),
+      displayFrontmatterJsonFromTitle(title, preparation.format),
       prepared.heading_text,
       prepared.normalized_heading,
       chunk.content,
@@ -2664,7 +2942,11 @@ function projectChunk(
   };
 }
 
-function excelContentRoleFromChunkId(
+function isRoleTaggedFormat(format: SourceFormat): boolean {
+  return format === "excel" || format === "html";
+}
+
+function taggedContentRoleFromChunkId(
   chunkId: string,
 ): "primary" | "supporting" | "latent" | null {
   if (!/^[0-9a-f]{64}$/u.test(chunkId)) return null;
@@ -2925,6 +3207,13 @@ function canonicalJson(value: PreparedPropertyValue): string {
   return `{"type":${JSON.stringify(value.type)},"value":${JSON.stringify(value.value)}}`;
 }
 
+function sourceTitle(
+  preparation: SourcePreparation,
+  authoredFrontmatter: PreparedFrontmatter,
+): string {
+  return preparation.canonical_frontmatter?.title ?? legacyTitle(authoredFrontmatter);
+}
+
 function legacyTitle(frontmatter: PreparedFrontmatter): string {
   return legacyScalarString(frontmatter.title) ?? "";
 }
@@ -2966,12 +3255,12 @@ function legacyScalarString(value: PreparedPropertyValue | undefined): string | 
   return value.value;
 }
 
-function displayFrontmatterJson(frontmatter: PreparedFrontmatter): string {
-  return displayFrontmatterJsonFromTitle(legacyTitle(frontmatter));
-}
 
-function displayFrontmatterJsonFromTitle(title: string): string {
-  return title.length <= 1_024 ? JSON.stringify(title.length > 0 ? { title } : {}) : "{}";
+function displayFrontmatterJsonFromTitle(title: string, format: SourceFormat): string {
+  const withinDisplayLimit = format === "html"
+    ? new TextEncoder().encode(title).byteLength <= 1_048_576
+    : title.length <= 1_024;
+  return withinDisplayLimit ? JSON.stringify(title.length > 0 ? { title } : {}) : "{}";
 }
 
 /**
@@ -3261,30 +3550,147 @@ function pushTraceStage(
   trace.stages.push({ ...stage, duration_ms: roundedMilliseconds(stage.duration_ms) });
 }
 
+function lexicalMatchQualityFromProofKinds(
+  kinds: readonly LexicalV2ProofKind[],
+): WorkerLexicalMatchQuality {
+  let standard = false;
+  let partial = false;
+  for (const kind of kinds) {
+    if (kind === "partial_coverage") partial = true;
+    else standard = true;
+  }
+  if (standard && partial) return "mixed";
+  if (standard) return "standard_only";
+  if (partial) return "partial_only";
+  return "none";
+}
+
+function recordSkippedLexicalLane(
+  trace: InternalLexicalTraceHandle,
+  stage: StagePlan,
+): void {
+  updateSkippedLexicalAggregate(trace.laneKinds, stage.plan_id);
+  updateSkippedLexicalAggregate(trace.proofFields, stage.proof_field);
+}
+
+function updateSkippedLexicalAggregate<
+  K extends WorkerLexicalLaneKind | WorkerLexicalProofField,
+>(aggregates: Map<K, MutableLexicalExecutionAggregate>, key: K): void {
+  const aggregate = aggregates.get(key) ?? {
+    planned_lane_count: 0,
+    executed_lane_count: 0,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: 0,
+    added_unique_count: 0,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+  };
+  aggregate.planned_lane_count += 1;
+  aggregates.set(key, aggregate);
+}
+
+function recordLexicalLane(
+  trace: InternalLexicalTraceHandle,
+  stage: StagePlan,
+  counts: {
+    observationCount: number;
+    addedUniqueCount: number;
+    duplicateObservationCount: number;
+    collectionCapDiscardedObservationCount: number;
+    saturated: boolean;
+  },
+): void {
+  trace.executedLaneCount += 1;
+  trace.zeroObservationLaneCount += Number(counts.observationCount === 0);
+  trace.saturatedLaneCount += Number(counts.saturated);
+  trace.observationCount += counts.observationCount;
+  trace.duplicateObservationCount += counts.duplicateObservationCount;
+  trace.collectionCapDiscardedObservationCount +=
+    counts.collectionCapDiscardedObservationCount;
+  updateLexicalAggregate(trace.laneKinds, stage.plan_id, counts);
+  updateLexicalAggregate(trace.proofFields, stage.proof_field, counts);
+}
+
+function updateLexicalAggregate<K extends WorkerLexicalLaneKind | WorkerLexicalProofField>(
+  aggregates: Map<K, MutableLexicalExecutionAggregate>,
+  key: K,
+  counts: {
+    observationCount: number;
+    addedUniqueCount: number;
+    duplicateObservationCount: number;
+    collectionCapDiscardedObservationCount: number;
+    saturated: boolean;
+  },
+): void {
+  const aggregate = aggregates.get(key) ?? {
+    planned_lane_count: 0,
+    executed_lane_count: 0,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: 0,
+    added_unique_count: 0,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+  };
+  aggregate.planned_lane_count += 1;
+  aggregate.executed_lane_count += 1;
+  aggregate.zero_observation_lane_count += Number(counts.observationCount === 0);
+  aggregate.saturated_lane_count += Number(counts.saturated);
+  aggregate.observation_count += counts.observationCount;
+  aggregate.added_unique_count += counts.addedUniqueCount;
+  aggregate.duplicate_observation_count += counts.duplicateObservationCount;
+  aggregate.collection_cap_discarded_observation_count +=
+    counts.collectionCapDiscardedObservationCount;
+  aggregates.set(key, aggregate);
+}
+
+function finishLexicalAggregates<K extends WorkerLexicalLaneKind | WorkerLexicalProofField>(
+  aggregates: ReadonlyMap<K, MutableLexicalExecutionAggregate>,
+): WorkerLexicalExecutionAggregate<K>[] {
+  return [...aggregates.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, aggregate]) => ({ key, ...aggregate }));
+}
+
 export function isInternalLexicalTrace(value: unknown): value is InternalLexicalTrace {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const trace = value as Record<string, unknown>;
-  const keys = [
-    "schema_version", "outcome", "total_duration_ms", "optional_duration_ms",
-    "evidence_probe_count", "prefix_probe_count", "stage_count", "candidate_count",
-    "result_count", "stages",
+  const executionKeys = [
+    "schema_version", "disposition", "evidence_probe_count", "matched_evidence_probe_count",
+    "prefix_probe_count", "prefix_expansion_count", "planned_lane_count",
+    "executed_lane_count", "zero_observation_lane_count", "saturated_lane_count",
+    "observation_count", "duplicate_observation_count",
+    "collection_cap_discarded_observation_count", "unique_candidate_count", "returned_count",
+    "result_limit", "retained_candidate_truncation_count", "candidate_limit",
+    "unique_candidate_limit_reached", "lane_kinds", "proof_fields",
   ];
-  if (Object.keys(trace).sort().join("\0") !== [...keys].sort().join("\0")
-    || trace.schema_version !== 1
-    || trace.outcome !== "complete"
-    || !isTraceNumber(trace.total_duration_ms)
-    || !isTraceNumber(trace.optional_duration_ms)
-    || !isTraceCount(trace.evidence_probe_count, 129)
-    || !isTraceCount(trace.prefix_probe_count, 8)
-    || !isTraceCount(trace.stage_count, 8)
-    || !isTraceCount(trace.candidate_count, 512)
-    || !isTraceCount(trace.result_count, 100)
-    || !Array.isArray(trace.stages)
-    || trace.stages.length !== trace.stage_count
-    || !trace.stages.every(isInternalLexicalTraceStage)) {
-    return false;
-  }
-  return trace.optional_duration_ms <= trace.total_duration_ms;
+  const internalKeys = [
+    ...executionKeys, "outcome", "total_duration_ms", "optional_duration_ms", "stage_count",
+    "candidate_count", "result_count", "stages",
+  ];
+  if (Object.keys(trace).sort().join("\0") !== [...internalKeys].sort().join("\0")) return false;
+  const {
+    outcome,
+    total_duration_ms: totalDurationMs,
+    optional_duration_ms: optionalDurationMs,
+    stage_count: stageCount,
+    candidate_count: candidateCount,
+    result_count: resultCount,
+    stages,
+    ...execution
+  } = trace;
+  return outcome === "complete"
+    && isTraceNumber(totalDurationMs)
+    && isTraceNumber(optionalDurationMs)
+    && optionalDurationMs <= totalDurationMs
+    && isTraceCount(stageCount, 8)
+    && candidateCount === execution.unique_candidate_count
+    && resultCount === execution.returned_count
+    && Array.isArray(stages)
+    && stages.length === stageCount
+    && stages.every(isInternalLexicalTraceStage)
+    && isWorkerLexicalExecution(execution);
 }
 
 function isInternalLexicalTraceStage(value: unknown): value is InternalLexicalTraceStage {
@@ -3302,11 +3708,13 @@ function isInternalLexicalTraceStage(value: unknown): value is InternalLexicalTr
   return Object.keys(stage).sort().join("\0") === [...keys].sort().join("\0")
     && kinds.includes(stage.kind as InternalLexicalTraceStageKind)
     && typeof stage.mandatory === "boolean"
-    && stage.status === "completed"
+    && (stage.status === "completed" || stage.status === "skipped")
+    && (stage.status !== "skipped"
+      || (stage.duration_ms === 0 && stage.output_count === 0 && stage.candidate_count === 0))
     && isTraceNumber(stage.duration_ms)
-    && isTraceCount(stage.input_count, 512)
-    && isTraceCount(stage.output_count, 512)
-    && isTraceCount(stage.candidate_count, 256);
+    && isTraceCount(stage.input_count, LEXICAL_CANDIDATE_LIMIT)
+    && isTraceCount(stage.output_count, LEXICAL_CANDIDATE_LIMIT)
+    && isTraceCount(stage.candidate_count, MAX_LEXICAL_OBSERVATION_COUNT);
 }
 
 function isTraceNumber(value: unknown): value is number {
@@ -3329,6 +3737,12 @@ function isBoundedNormalizedExact(value: unknown): value is string {
     && new TextEncoder().encode(value).byteLength <= 4_096;
 }
 
+function isBoundedUtf8String(value: unknown, maximumBytes: number, allowEmpty = false): value is string {
+  return typeof value === "string"
+    && (allowEmpty || value.length > 0)
+    && new TextEncoder().encode(value).byteLength <= maximumBytes;
+}
+
 function parseHeadingPathJson(value: unknown): string[] | null {
   if (typeof value !== "string") return null;
   let parsed: unknown;
@@ -3338,8 +3752,7 @@ function parseHeadingPathJson(value: unknown): string[] | null {
     return null;
   }
   return Array.isArray(parsed)
-    && parsed.length <= 64
-    && parsed.every((heading) => isBoundedString(heading, 1_024))
+    && parsed.every((heading) => typeof heading === "string")
     ? parsed
     : null;
 }
@@ -3368,7 +3781,7 @@ function parseDisplayFrontmatterJson(value: unknown): WorkerFrontmatter | null {
   const record = parsed as Record<string, unknown>;
   if (Object.keys(record).some((key) => key !== "title")) return null;
   if (record.title !== undefined
-    && (typeof record.title !== "string" || record.title.length > 1_024)) {
+    && !isBoundedUtf8String(record.title, 1_048_576, true)) {
     return null;
   }
   return record as WorkerFrontmatter;
@@ -3389,7 +3802,8 @@ function parsePropertyValueJson(value: string): PreparedPropertyValue | undefine
 function parseSearchRow(row: Record<string, unknown>): SearchCandidate {
   const headingPath = parseHeadingPathJson(row.heading_path_json);
   const frontmatter = parseDisplayFrontmatterJson(row.frontmatter_json);
-  if (!isBoundedString(row.chunk_id, 128)
+  if (!isBoundedString(row.source_key, 128)
+    || !isBoundedString(row.chunk_id, 128)
     || !isBoundedString(row.vault_id, 1_024)
     || row.vault_id.trim().length === 0
     || !isNormalizedVaultRelativePath(row.path)
@@ -3400,6 +3814,7 @@ function parseSearchRow(row: Record<string, unknown>): SearchCandidate {
     throw new Error("SQLite returned invalid stored metadata");
   }
   return {
+    source_key: row.source_key,
     chunk_id: row.chunk_id,
     vault_id: row.vault_id,
     path: row.path,

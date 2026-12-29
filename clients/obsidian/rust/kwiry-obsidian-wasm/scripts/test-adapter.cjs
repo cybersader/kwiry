@@ -89,6 +89,9 @@ const wasmOutput = cases.map((fixture) => {
     case "finalize_query":
       output = adapter.finalize_query(JSON.stringify(fixture.request));
       break;
+    case "finalize_lexical_v2_rank":
+      output = adapter.finalize_lexical_v2_rank(JSON.stringify(fixture.request));
+      break;
     default:
       throw new Error("unknown fixture operation");
   }
@@ -111,21 +114,31 @@ if (nativeJson !== wasmJson) {
 
 const byName = Object.fromEntries(wasmOutput.map((fixture) => [fixture.name, fixture.output]));
 if (byName["abi-identity"].abi_version !== 3
-  || byName["abi-identity"].source_preparation_schema_version !== 9
+  || byName["abi-identity"].source_preparation_schema_version !== 11
   // The shipped plugin compiles the portable PDF tier and never the enhanced
   // one. This is the artifact the user installs, so it is the right place to
   // assert it: a build that had picked up `native-pdf-extractor` would report
   // `enhanced` here, and one that had lost the reader would report `none`.
   || byName["abi-identity"].extraction_policy.pdf !== "portable"
+  || byName["abi-identity"].extraction_policy.html !== "portable"
   || byName["abi-identity"].format_identity_schema_version !== 1
-  || byName["abi-identity"].lexical_query_plan_schema_version !== 7
-  || byName["abi-identity"].fts5_match_plan_schema_version !== 6
+  || byName["abi-identity"].lexical_query_plan_schema_version !== 12
+  || byName["abi-identity"].fts5_match_plan_schema_version !== 11
+  || byName["abi-identity"].lexical_v2_rank_schema_version !== 2
   // Link behaviour is declared by the backend registry, so the shipped
   // artifact must carry it: a client that decides for itself silently refuses
   // every format admitted later.
   || byName["abi-identity"].section_link_formats.markdown !== true
   || byName["abi-identity"].section_link_formats.pdf !== false
   || byName["abi-identity"].section_link_formats.excel !== false
+  || byName["abi-identity"].section_link_formats.html !== false
+  || byName["html-source"].result.preparation.schema_version !== 11
+  || byName["html-source"].result.preparation.format !== "html"
+  || byName["html-source"].result.preparation.canonical_frontmatter.title !== "Canonical Portal"
+  || Object.keys(byName["html-source"].result.preparation.frontmatter).length !== 0
+  || byName["html-source"].result.preparation.chunks.some((chunk) => chunk.source_locator !== undefined)
+  || byName["html-source"].result.preparation.chunks.some((chunk) => chunk.chunk.links_out.length !== 0)
+  || !byName["html-source"].result.preparation.chunks.some((chunk) => chunk.content_role === "latent")
   || byName["ordinary-any-match"].result.execution_plan.stages[0].plan_id
     !== "lexical_exact_metadata_v3"
   || byName["ordinary-any-match"].result.execution_plan.stages[0].match_value !== undefined
@@ -136,11 +149,14 @@ if (byName["abi-identity"].abi_version !== 3
   || byName["allowlisted-explicit-match"].result.execution_plan.stages[0].plan_id
     !== "lexical_explicit_v3"
   || byName["no-evidence-empty"].result.execution_plan.disposition !== "empty_no_evidence"
-  || byName["bounded-prefix"].result.execution_plan.stages.at(-1).plan_id !== "lexical_prefix_v3"
-  || byName["bounded-prefix"].result.execution_plan.stages.at(-3).plan_id
-    !== "lexical_prefix_metadata_v3"
-  || JSON.stringify(byName["prefix-before-partial"].result.execution_plan.stages
-    .map((stage) => stage.plan_id)) !== JSON.stringify([
+  || !byName["bounded-prefix"].result.execution_plan.stages.some(
+    (stage) => stage.plan_id === "lexical_prefix_v3",
+  )
+  || !byName["bounded-prefix"].result.execution_plan.stages.some(
+    (stage) => stage.plan_id === "lexical_prefix_metadata_v3",
+  )
+  || JSON.stringify([...new Set(byName["prefix-before-partial"].result.execution_plan.stages
+    .map((stage) => stage.plan_id))]) !== JSON.stringify([
     "lexical_exact_metadata_v3",
     "lexical_exact_phrase_v3",
     "lexical_prefix_metadata_v3",
@@ -148,12 +164,19 @@ if (byName["abi-identity"].abi_version !== 3
     "lexical_prefix_v3",
     "lexical_partial_coverage_v3",
   ])
-  // The metadata half is scoped to the fields a note is named by; the text
-  // half carries the identical expansion set over everything.
-  || byName["prefix-before-partial"].result.execution_plan.stages[2].match_value
-    !== "{filename stem aliases title} : (\"orchard\" AND (\"adoption\"))"
-  || byName["prefix-before-partial"].result.execution_plan.stages[4].match_value
-    !== "{filename stem aliases title heading_text tags content} : (\"orchard\" AND (\"adoption\"))"
+  // Lexical-v2 emits field-coherent lanes. The source-identity and body lanes
+  // must carry the same bounded expansion without collapsing into one SQL plan.
+  || !byName["prefix-before-partial"].result.execution_plan.stages.some((stage) =>
+    stage.plan_id === "lexical_prefix_metadata_v3"
+      && stage.match_value === "{filename stem} : (\"orchard\" AND (\"adoption\"))")
+  || !byName["prefix-before-partial"].result.execution_plan.stages.some((stage) =>
+    stage.plan_id === "lexical_prefix_v3"
+      && stage.match_value === "{content} : (\"orchard\" AND (\"adoption\"))")
+  || !byName["prefix-before-partial"].result.execution_plan.stages.some((stage) =>
+    stage.plan_id === "lexical_partial_coverage_v3"
+      && stage.proof_field === "cross_field"
+      && stage.match_value
+        === "{filename stem aliases title heading_text tags content} : (\"orchard\" OR (\"adoption\"))")
   || byName["numeric-field-explicit"].result.plan.kind !== "explicit"
   || byName["natural-question"].result.plan.kind !== "ordinary"
   || byName["natural-parenthetical"].result.plan.kind !== "ordinary"
@@ -163,6 +186,11 @@ if (byName["abi-identity"].abi_version !== 3
   || byName["rfc-exact-identifier"].result.plan.terms[0] !== "rfc 9110"
   || byName["rfc-exact-identifier"].result.execution_plan.stages[0].required_identifiers[0]
     !== "rfc 9110"
+  || JSON.stringify(byName["rank-schema-two-standard-first"].result.ordered_candidate_ordinals)
+    !== JSON.stringify([1, 0])
+  || JSON.stringify(byName["rank-schema-two-standard-first"].result.selected_proof_kinds)
+    !== JSON.stringify(["cross_field_all_terms", "partial_coverage"])
+  || byName["rank-schema-one-rejected"].error.code !== "invalid_rerank_input"
   || byName["inert-sql-looking-query"].error.code !== "explicit_query_unsupported"
   || JSON.stringify(byName["inert-sql-looking-query"]).includes("DROP TABLE")
   || byName["invalid-source-envelope"].error.code !== "invalid_request"
@@ -180,14 +208,15 @@ if (byName["abi-identity"].abi_version !== 3
 // identity — including one produced by a half-applied extractor version bump — passed
 // the check on the shipped artifact.
 const PINNED_FORMAT_IDENTITIES = {
-  markdown: "b678d0ea2d77d7a79ccc79f4f8a3a1d96aed9bb98757afb1381e5661a1fb96f7",
+  markdown: "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
   text: "c89bb1c6cb87c1e6371d7d03956f1c6bf8bff605c847441c2c72d7599bbd464b",
-  base: "d3eeb5a8e3246a07f0c1e41782a7f61628921f43f7afdd722f3a060104e7e079",
+  base: "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
   canvas: "01eae3d6859de3287237e366b7fcd9f346dbab395453ef9422bcd67dc527858c",
   docx: "b4f9cff615a917e09d800c2784e17c836ef79cc767c49091818a7b1f8598a38e",
   pdf: "980924c70d64fc5de65ddc2141d043e9188f8856ec6196d30c0d5c11d363c3bc",
   excalidraw: "e1f6868bd320172f6b8d9afc3ac716e309499b065c62fa1b17ae4c2c09d98348",
   excel: "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
+  html: "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
 };
 const reportedIdentities = byName["abi-identity"].format_identities;
 if (JSON.stringify(Object.keys(reportedIdentities).sort())

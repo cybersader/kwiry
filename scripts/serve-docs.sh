@@ -13,56 +13,86 @@ require_command() {
   fi
 }
 
-serve_docs() {
-  local interface="$1"
-  exec miniserve \
-    --interfaces "$interface" \
-    --port "$port" \
-    --readme \
-    "$repo_root"
+case "$mode" in
+  local|tailnet|tailscale) ;;
+  unmount)
+    require_command tailscale
+    tailscale serve --set-path="$mount_path" off
+    printf 'Removed the Tailscale Serve mount at %s.\n' "$mount_path"
+    exit
+    ;;
+  *)
+    printf 'Usage: %s {local|tailnet|tailscale|unmount}\n' "$0" >&2
+    exit 2
+    ;;
+esac
+
+require_command miniserve
+require_command python3
+require_command git
+cd -- "$repo_root"
+
+interfaces=(--interfaces 127.0.0.1)
+if [[ "$mode" != local ]]; then
+  require_command tailscale
+  status="$(tailscale status --self --json)"
+  dns_name="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' <<< "$status")"
+  if [[ "$mode" == tailnet ]]; then
+    addresses="$(python3 -I -c '
+import ipaddress,json,sys
+networks = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
+addresses = []
+for raw in json.load(sys.stdin)["Self"].get("TailscaleIPs", []):
+    address = ipaddress.ip_address(raw)
+    if any(address.version == net.version and address in net for net in networks):
+        addresses.append(str(address))
+if not addresses:
+    sys.exit("No valid Tailscale address; refusing to serve docs")
+print("\n".join(dict.fromkeys(addresses)))
+' <<< "$status")"
+    interfaces=()
+    while IFS= read -r address; do
+      interfaces+=(--interfaces "$address")
+    done <<< "$addresses"
+  fi
+fi
+
+export_dir=""
+server_pid=""
+mounted=false
+cleanup() {
+  if [[ "$mounted" == true ]]; then
+    tailscale serve --set-path="$mount_path" off >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$server_pid" ]]; then
+    kill "$server_pid" >/dev/null 2>&1 || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$export_dir" ]]; then
+    python3 -I "$repo_root/scripts/export-docs.py" clean "$export_dir"
+  fi
 }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export_dir="$(mktemp -d "${TMPDIR:-/tmp}/kwiry-docs.XXXXXXXX")"
+python3 -I "$repo_root/scripts/export-docs.py" export "$export_dir"
+
+miniserve "${interfaces[@]}" --port "$port" --readme "$export_dir" &
+server_pid=$!
 
 case "$mode" in
   local)
-    require_command miniserve
     printf 'Kwiry docs: http://127.0.0.1:%s/\n' "$port"
-    serve_docs 127.0.0.1
     ;;
-
   tailnet)
-    require_command miniserve
-    require_command tailscale
-    require_command python3
-    dns_name="$(tailscale status --self --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
     printf 'Kwiry docs (tailnet): http://%s:%s/\n' "$dns_name" "$port"
-    serve_docs 0.0.0.0
     ;;
-
   tailscale)
-    require_command miniserve
-    require_command tailscale
-    require_command python3
-
-    server_pid=""
-    cleanup() {
-      tailscale serve --set-path="$mount_path" off >/dev/null 2>&1 || true
-      if [[ -n "$server_pid" ]]; then
-        kill "$server_pid" >/dev/null 2>&1 || true
-        wait "$server_pid" 2>/dev/null || true
-      fi
-    }
-    trap cleanup EXIT INT TERM
-
-    miniserve \
-      --interfaces 127.0.0.1 \
-      --port "$port" \
-      --readme \
-      "$repo_root" &
-    server_pid=$!
-
+    ready=false
     for _ in {1..50}; do
       if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
-        exec 3>&-
+        ready=true
         break
       fi
       if ! kill -0 "$server_pid" 2>/dev/null; then
@@ -71,24 +101,16 @@ case "$mode" in
       fi
       sleep 0.1
     done
-
+    if [[ "$ready" != true ]]; then
+      printf 'Docs server did not become ready on port %s.\n' "$port" >&2
+      exit 1
+    fi
+    mounted=true
     tailscale serve --bg --set-path="$mount_path" "http://127.0.0.1:$port"
-    dns_name="$(tailscale status --self --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
     printf 'Kwiry docs (tailnet HTTPS): https://%s%s/\n' "$dns_name" "$mount_path"
     printf 'Logo review: https://%s%s/docs/logo/kwiry-preview.html\n' "$dns_name" "$mount_path"
     printf 'Press Ctrl+C to stop the server and remove only the %s mount.\n' "$mount_path"
-
-    wait "$server_pid"
-    ;;
-
-  unmount)
-    require_command tailscale
-    tailscale serve --set-path="$mount_path" off
-    printf 'Removed the Tailscale Serve mount at %s.\n' "$mount_path"
-    ;;
-
-  *)
-    printf 'Usage: %s {local|tailnet|tailscale|unmount}\n' "$0" >&2
-    exit 2
     ;;
 esac
+
+wait "$server_pid"

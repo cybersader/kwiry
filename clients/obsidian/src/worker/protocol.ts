@@ -1,8 +1,29 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-export const WORKER_PROTOCOL_VERSION = 13 as const;
+export const WORKER_PROTOCOL_VERSION = 16 as const;
+/**
+ * The no-progress window for an ordinary request. It is not a wall-clock budget:
+ * every progress notice the Worker posts re-arms it, so a slow machine that is
+ * still advancing is never killed for being slow, while a Worker that stops
+ * advancing is still detected within this window.
+ */
 export const WORKER_REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * The first-signal window for `initialize`. Before its first progress notice the
+ * Worker must parse its own script and compile embedded WebAssembly, and neither
+ * step can report progress part-way through. On a contended desktop (a large
+ * vault still loading) that boot can exceed the ordinary window without anything
+ * being wrong, so it gets a longer one. Later steps re-arm the ordinary window.
+ */
+export const WORKER_INITIALIZE_TIMEOUT_MS = 120_000;
+/**
+ * Hard ceiling on one request however much progress it reports, so a Worker
+ * that keeps emitting notices without finishing still ends in an explicit
+ * timeout rather than an indefinite wait.
+ */
+export const WORKER_MAX_REQUEST_DURATION_MS = 15 * 60_000;
+export const WORKER_PROGRESS_KIND = "progress" as const;
 export const MAX_PENDING_REQUESTS = 16;
 export const MAX_BATCH_SOURCES = 16;
 export const MAX_SOURCE_CHANGES = 16;
@@ -11,6 +32,18 @@ export const MAX_BATCH_BYTES = 16 * 1024 * 1024;
 export const MAX_GENERATION_CHARACTERS = 128;
 export const MAX_QUERY_CHARACTERS = 4_096;
 export const MAX_SEARCH_HITS = 100;
+export const MAX_LEXICAL_LANE_COUNT = 42 as const;
+export const MAX_LEXICAL_CANDIDATES_PER_LANE = 256 as const;
+export const MAX_LEXICAL_OBSERVATION_COUNT =
+  MAX_LEXICAL_LANE_COUNT * MAX_LEXICAL_CANDIDATES_PER_LANE;
+export const LEXICAL_CANDIDATE_LIMIT = 512 as const;
+/**
+ * The distinct standard-source floor below which the bounded exploratory
+ * partial-coverage lane activates. Mirrors `kwiry_core::query::MIN_STANDARD_SOURCES`;
+ * the Rust adapter authors this value into every execution plan rather than
+ * letting TypeScript invent its own policy.
+ */
+export const MIN_STANDARD_SOURCES = 20 as const;
 export const MAX_RECONCILIATION_SOURCES = 200_000;
 export const MAX_RECONCILIATION_PLAN_PATHS = MAX_RECONCILIATION_SOURCES * 2;
 export const SOURCE_QUARANTINE_WARNING_CODE = "source_rejected" as const;
@@ -31,6 +64,7 @@ export const SOURCE_PREPARATION_DEFECT_FIELDS = [
   "mtime_nanos",
   "retrieval",
   "normalized_exact",
+  "canonical_frontmatter",
   "chunks_shape",
   "chunks_contents",
   "chunks_source_correlation",
@@ -53,7 +87,7 @@ export type SourcePreparationDefectField = typeof SOURCE_PREPARATION_DEFECT_FIEL
  * `PRAGMA user_version`). Any schema edit must bump it: an image whose value
  * differs from the running build's is not restorable.
  */
-export const CACHE_SCHEMA_VERSION = 11;
+export const CACHE_SCHEMA_VERSION = 12;
 export const INITIAL_BUILD_CHECKPOINT_RECORD_VERSION = 1 as const;
 export const INITIAL_BUILD_CHECKPOINT_IMAGE_VERSION = 1 as const;
 export const INITIAL_BUILD_CHECKPOINT_RECORD_KIND = "initial_build_checkpoint" as const;
@@ -79,6 +113,7 @@ export const SOURCE_FORMATS = [
   "pdf",
   "excalidraw",
   "excel",
+  "html",
 ] as const;
 export type SourceFormat = typeof SOURCE_FORMATS[number];
 
@@ -190,6 +225,7 @@ export type WorkerErrorCode =
   | "fts5_unavailable"
   | "source_rejected"
   | "explicit_query_unsupported"
+  | "invalid_field_control"
   | "invalid_query"
   | "invalid_query_plan"
   | "query_execution_failed"
@@ -408,9 +444,10 @@ export type WorkerRequest =
 
 export interface InitializeResult {
   rustAbiVersion: 3;
-  sourceSchemaVersion: 9;
-  querySchemaVersion: 7;
-  matchPlanSchemaVersion: 6;
+  sourceSchemaVersion: 11;
+  querySchemaVersion: 12;
+  matchPlanSchemaVersion: 11;
+  rankSchemaVersion: 2;
   sqliteVersion: "3.53.0";
   fts5Enabled: 1;
 }
@@ -419,6 +456,7 @@ export interface BuildResult {
   generation: string;
   documents: number;
   chunks: number;
+  zero_chunk_sources: number;
   database_bytes: number;
   database_byte_limit: number;
   quarantined_sources: number;
@@ -433,6 +471,7 @@ export interface StatusResult {
   staging_generation: string | null;
   documents: number;
   chunks: number;
+  zero_chunk_sources: number;
   active_database_bytes: number;
   staging_database_bytes: number;
   database_byte_limit: number;
@@ -486,18 +525,105 @@ export type CandidateWindowState = typeof CANDIDATE_WINDOW_STATES[number];
 
 /**
  * Closed evidence from the bounded in-plugin collector. `candidate_count` is the
- * number of candidate rows actually inspected, never a corpus/result total.
+ * number of unique authorized candidate identities retained for ranking, never a corpus/result total.
  */
 export interface WorkerCandidateWindow {
   state: CandidateWindowState;
   candidate_count: number;
-  candidate_limit: 512;
+  candidate_limit: typeof LEXICAL_CANDIDATE_LIMIT;
+}
+
+export const WORKER_LEXICAL_MATCH_QUALITIES = [
+  "standard_only", "mixed", "partial_only", "none",
+] as const;
+export type WorkerLexicalMatchQuality = typeof WORKER_LEXICAL_MATCH_QUALITIES[number];
+
+export type WorkerQueryPublicField =
+  | "name"
+  | "filename"
+  | "title"
+  | "alias"
+  | "heading"
+  | "tag"
+  | "body";
+
+export interface WorkerQueryPolicy {
+  profile_id: "lexical-v1" | "lexical-v2";
+  query_text: string;
+  scope: WorkerQueryPublicField | null;
+  emphasis: WorkerQueryPublicField | null;
+}
+
+export interface WorkerSourceGeneration {
+  documents: number;
+  chunks: number;
+  zero_chunk_sources: number;
+  source_format_counts: SourceFormatCounts;
+}
+
+export const WORKER_LEXICAL_LANE_KINDS = [
+  "lexical_explicit_v3",
+  "lexical_exact_metadata_v3",
+  "lexical_exact_phrase_v3",
+  "lexical_all_terms_v3",
+  "lexical_partial_coverage_v3",
+  "lexical_prefix_metadata_v3",
+  "lexical_prefix_v3",
+] as const;
+export type WorkerLexicalLaneKind = typeof WORKER_LEXICAL_LANE_KINDS[number];
+
+export const WORKER_LEXICAL_PROOF_FIELDS = [
+  "filename", "title", "alias", "heading", "tag", "body", "cross_field",
+] as const;
+export type WorkerLexicalProofField = typeof WORKER_LEXICAL_PROOF_FIELDS[number];
+
+export interface WorkerLexicalExecutionAggregate<
+  Key extends WorkerLexicalLaneKind | WorkerLexicalProofField =
+    WorkerLexicalLaneKind | WorkerLexicalProofField,
+> {
+  key: Key;
+  planned_lane_count: number;
+  executed_lane_count: number;
+  zero_observation_lane_count: number;
+  saturated_lane_count: number;
+  observation_count: number;
+  added_unique_count: number;
+  duplicate_observation_count: number;
+  collection_cap_discarded_observation_count: number;
+}
+
+export interface WorkerLexicalExecution {
+  schema_version: 1;
+  disposition: "explicit_bypass" | "ready" | "empty_no_evidence";
+  evidence_probe_count: number;
+  matched_evidence_probe_count: number;
+  prefix_probe_count: number;
+  prefix_expansion_count: number;
+  planned_lane_count: number;
+  executed_lane_count: number;
+  zero_observation_lane_count: number;
+  saturated_lane_count: number;
+  observation_count: number;
+  duplicate_observation_count: number;
+  collection_cap_discarded_observation_count: number;
+  unique_candidate_count: number;
+  returned_count: number;
+  result_limit: number;
+  retained_candidate_truncation_count: number;
+  candidate_limit: typeof LEXICAL_CANDIDATE_LIMIT;
+  unique_candidate_limit_reached: boolean;
+  lane_kinds: WorkerLexicalExecutionAggregate<WorkerLexicalLaneKind>[];
+  proof_fields: WorkerLexicalExecutionAggregate<WorkerLexicalProofField>[];
 }
 
 export interface SearchResult {
   generation: string;
   hits: WorkerSearchHit[];
   candidate_window: WorkerCandidateWindow;
+  lexical_match_quality: WorkerLexicalMatchQuality;
+  query_policy: WorkerQueryPolicy;
+  source_generation: WorkerSourceGeneration;
+  lexical_execution: WorkerLexicalExecution;
 }
 
 export interface DisposeResult {
@@ -857,6 +983,33 @@ export function isWorkerResponse(value: unknown): value is WorkerResponse {
     && isWorkerError(value.error);
 }
 
+/**
+ * A liveness notice the Worker posts while it is still working on `request_id`.
+ * It deliberately has no top-level `id`: it is never a response, and a reader
+ * that correlates responses by `id` must not mistake it for one.
+ */
+export interface WorkerProgressNotice {
+  version: typeof WORKER_PROTOCOL_VERSION;
+  kind: typeof WORKER_PROGRESS_KIND;
+  request_id: number;
+  operation: string;
+}
+
+/// Shape check only. The operation is deliberately not matched against the
+/// production operation list: the host correlates it with the pending request,
+/// which is the stronger check, and naming the list here would pull production
+/// operation names into builds that compile them out.
+export function isWorkerProgressNotice(value: unknown): value is WorkerProgressNotice {
+  return isRecord(value)
+    && hasExactKeys(value, ["version", "kind", "request_id", "operation"])
+    && value.version === WORKER_PROTOCOL_VERSION
+    && value.kind === WORKER_PROGRESS_KIND
+    && isRequestId(value.request_id)
+    && typeof value.operation === "string"
+    && value.operation.length > 0
+    && value.operation.length <= 64;
+}
+
 export function fixedWorkerError(
   code: WorkerErrorCode,
   stage: WorkerError["stage"],
@@ -882,6 +1035,7 @@ export function classifyWorkerCause(error: unknown): WorkerErrorCause {
   if (!(error instanceof Error)) return "internal";
   const name = error.name;
   if (name === "SQLite3Error" || name === "SqliteError") return "sqlite";
+  if (name === "QueryPlanRejectedError") return "plan_rejected";
   if (error instanceof RangeError) return "bounds_exceeded";
   return "internal";
 }
@@ -1056,13 +1210,15 @@ export function isInitializeResult(value: unknown): value is InitializeResult {
       "sourceSchemaVersion",
       "querySchemaVersion",
       "matchPlanSchemaVersion",
+      "rankSchemaVersion",
       "sqliteVersion",
       "fts5Enabled",
     ])
     && value.rustAbiVersion === 3
-    && value.sourceSchemaVersion === 9
-    && value.querySchemaVersion === 7
-    && value.matchPlanSchemaVersion === 6
+    && value.sourceSchemaVersion === 11
+    && value.querySchemaVersion === 12
+    && value.matchPlanSchemaVersion === 11
+    && value.rankSchemaVersion === 2
     && value.sqliteVersion === "3.53.0"
     && value.fts5Enabled === 1;
 }
@@ -1071,6 +1227,7 @@ const BUILD_RESULT_KEYS = [
   "generation",
   "documents",
   "chunks",
+  "zero_chunk_sources",
   "database_bytes",
   "database_byte_limit",
   "quarantined_sources",
@@ -1095,6 +1252,8 @@ function hasValidBuildResultFields(value: Record<string, unknown>): boolean {
   return isGeneration(value.generation)
     && isNonNegativeSafeInteger(value.documents)
     && isNonNegativeSafeInteger(value.chunks)
+    && isNonNegativeSafeInteger(value.zero_chunk_sources)
+    && value.zero_chunk_sources <= value.documents
     && isNonNegativeSafeInteger(value.database_bytes)
     && isPositiveSafeInteger(value.database_byte_limit)
     && value.database_bytes <= value.database_byte_limit
@@ -1284,6 +1443,7 @@ export function isStatusResult(value: unknown): value is StatusResult {
       "staging_generation",
       "documents",
       "chunks",
+      "zero_chunk_sources",
       "active_database_bytes",
       "staging_database_bytes",
       "database_byte_limit",
@@ -1300,6 +1460,8 @@ export function isStatusResult(value: unknown): value is StatusResult {
     && (value.staging_generation === null || isGeneration(value.staging_generation))
     && isNonNegativeSafeInteger(value.documents)
     && isNonNegativeSafeInteger(value.chunks)
+    && isNonNegativeSafeInteger(value.zero_chunk_sources)
+    && value.zero_chunk_sources <= value.documents
     && isNonNegativeSafeInteger(value.active_database_bytes)
     && isNonNegativeSafeInteger(value.staging_database_bytes)
     && isPositiveSafeInteger(value.database_byte_limit)
@@ -1313,17 +1475,183 @@ export function isStatusResult(value: unknown): value is StatusResult {
 
 export function isSearchResult(value: unknown): value is SearchResult {
   return isRecord(value)
-    && hasExactKeys(value, ["generation", "hits", "candidate_window"])
+    && hasExactKeys(value, [
+      "generation", "hits", "candidate_window", "lexical_match_quality", "query_policy",
+      "source_generation", "lexical_execution",
+    ])
     && isGeneration(value.generation)
     && Array.isArray(value.hits)
     && value.hits.length <= MAX_SEARCH_HITS
     && value.hits.every(isSearchHit)
     && isWorkerCandidateWindow(value.candidate_window)
+    && WORKER_LEXICAL_MATCH_QUALITIES.includes(
+      value.lexical_match_quality as WorkerLexicalMatchQuality,
+    )
+    && isWorkerQueryPolicy(value.query_policy)
+    && isWorkerSourceGeneration(value.source_generation)
+    && isWorkerLexicalExecution(value.lexical_execution)
     && value.candidate_window.candidate_count >= value.hits.length
-    && (value.candidate_window.state !== "candidate_limit_reached"
-      || value.candidate_window.candidate_count === value.candidate_window.candidate_limit)
+    && value.lexical_execution.unique_candidate_count === value.candidate_window.candidate_count
+    && value.lexical_execution.returned_count === value.hits.length
+    && (value.hits.length === 0
+      ? value.lexical_match_quality === "none"
+      : value.lexical_match_quality !== "none")
+    && value.lexical_execution.candidate_limit === value.candidate_window.candidate_limit
     && (value.candidate_window.state !== "more_available"
       || value.candidate_window.candidate_count > value.hits.length);
+}
+
+function isWorkerSourceGeneration(value: unknown): value is WorkerSourceGeneration {
+  return isRecord(value)
+    && hasExactKeys(value, ["documents", "chunks", "zero_chunk_sources", "source_format_counts"])
+    && isNonNegativeSafeInteger(value.documents)
+    && isNonNegativeSafeInteger(value.chunks)
+    && isNonNegativeSafeInteger(value.zero_chunk_sources)
+    && value.zero_chunk_sources <= value.documents
+    && isSourceFormatCounts(value.source_format_counts)
+    && indexedSourceCount(value.source_format_counts) === value.documents;
+}
+
+export function isWorkerLexicalExecution(value: unknown): value is WorkerLexicalExecution {
+  if (!isRecord(value)
+    || !hasExactKeys(value, [
+      "schema_version", "disposition", "evidence_probe_count", "matched_evidence_probe_count",
+      "prefix_probe_count", "prefix_expansion_count", "planned_lane_count",
+      "executed_lane_count", "zero_observation_lane_count", "saturated_lane_count",
+      "observation_count", "duplicate_observation_count",
+      "collection_cap_discarded_observation_count", "unique_candidate_count",
+      "returned_count", "result_limit", "retained_candidate_truncation_count",
+      "candidate_limit", "unique_candidate_limit_reached", "lane_kinds", "proof_fields",
+    ])
+    || value.schema_version !== 1
+    || (value.disposition !== "explicit_bypass"
+      && value.disposition !== "ready"
+      && value.disposition !== "empty_no_evidence")
+    || !boundedCount(value.evidence_probe_count, 129)
+    || !boundedCount(value.matched_evidence_probe_count, value.evidence_probe_count)
+    || !boundedCount(value.prefix_probe_count, 8)
+    || !boundedCount(value.prefix_expansion_count, 128)
+    || !boundedCount(value.planned_lane_count, MAX_LEXICAL_LANE_COUNT)
+    || !boundedCount(value.executed_lane_count, value.planned_lane_count)
+    || !boundedCount(value.zero_observation_lane_count, value.executed_lane_count)
+    || !boundedCount(value.saturated_lane_count, value.executed_lane_count)
+    || !boundedCount(value.observation_count, MAX_LEXICAL_OBSERVATION_COUNT)
+    || !boundedCount(value.duplicate_observation_count, value.observation_count)
+    || !boundedCount(value.collection_cap_discarded_observation_count, value.observation_count)
+    || !boundedCount(value.unique_candidate_count, LEXICAL_CANDIDATE_LIMIT)
+    || !boundedCount(value.returned_count, MAX_SEARCH_HITS)
+    || !boundedCount(value.result_limit, MAX_SEARCH_HITS) || value.result_limit < 1
+    || !boundedCount(value.retained_candidate_truncation_count, LEXICAL_CANDIDATE_LIMIT)
+    || value.candidate_limit !== LEXICAL_CANDIDATE_LIMIT
+    || typeof value.unique_candidate_limit_reached !== "boolean"
+    || value.unique_candidate_limit_reached
+      !== (value.unique_candidate_count === LEXICAL_CANDIDATE_LIMIT)
+    || value.returned_count > value.result_limit
+    || value.unique_candidate_count !== value.returned_count + value.retained_candidate_truncation_count
+    || value.observation_count !== value.unique_candidate_count
+      + value.duplicate_observation_count
+      + value.collection_cap_discarded_observation_count
+    || !isLexicalExecutionAggregates(value.lane_kinds, WORKER_LEXICAL_LANE_KINDS)
+    || !isLexicalExecutionAggregates(value.proof_fields, WORKER_LEXICAL_PROOF_FIELDS)) {
+    return false;
+  }
+  if (value.disposition === "empty_no_evidence") {
+    return value.planned_lane_count === 0
+      && value.executed_lane_count === 0
+      && value.observation_count === 0
+      && value.unique_candidate_count === 0
+      && value.returned_count === 0
+      && value.lane_kinds.length === 0
+      && value.proof_fields.length === 0;
+  }
+  const execution = value as unknown as WorkerLexicalExecution;
+  return value.planned_lane_count > 0
+    && aggregateTotalsMatch(value.lane_kinds, execution)
+    && aggregateTotalsMatch(value.proof_fields, execution);
+}
+
+function isLexicalExecutionAggregates(
+  value: unknown,
+  keys: readonly string[],
+): value is WorkerLexicalExecutionAggregate[] {
+  if (!Array.isArray(value) || value.length > keys.length) return false;
+  const seen = new Set<string>();
+  for (const aggregate of value) {
+    if (!isRecord(aggregate)
+      || !hasExactKeys(aggregate, [
+        "key", "planned_lane_count", "executed_lane_count", "zero_observation_lane_count",
+        "saturated_lane_count", "observation_count", "added_unique_count",
+        "duplicate_observation_count", "collection_cap_discarded_observation_count",
+      ])
+      || typeof aggregate.key !== "string"
+      || !keys.includes(aggregate.key)
+      || seen.has(aggregate.key)
+      || !boundedCount(aggregate.planned_lane_count, MAX_LEXICAL_LANE_COUNT)
+      || !boundedCount(aggregate.executed_lane_count, aggregate.planned_lane_count)
+      || !boundedCount(aggregate.zero_observation_lane_count, aggregate.executed_lane_count)
+      || !boundedCount(aggregate.saturated_lane_count, aggregate.executed_lane_count)
+      || !boundedCount(aggregate.observation_count, MAX_LEXICAL_OBSERVATION_COUNT)
+      || !boundedCount(aggregate.added_unique_count, LEXICAL_CANDIDATE_LIMIT)
+      || !boundedCount(aggregate.duplicate_observation_count, aggregate.observation_count)
+      || !boundedCount(
+        aggregate.collection_cap_discarded_observation_count,
+        aggregate.observation_count,
+      )
+      || aggregate.observation_count !== aggregate.added_unique_count
+        + aggregate.duplicate_observation_count
+        + aggregate.collection_cap_discarded_observation_count) {
+      return false;
+    }
+    seen.add(aggregate.key);
+  }
+  return true;
+}
+
+function aggregateTotalsMatch(
+  aggregates: WorkerLexicalExecutionAggregate[],
+  execution: WorkerLexicalExecution,
+): boolean {
+  const sum = (field: keyof Omit<WorkerLexicalExecutionAggregate, "key">) =>
+    aggregates.reduce((total, aggregate) => total + aggregate[field], 0);
+  return sum("planned_lane_count") === execution.planned_lane_count
+    && sum("executed_lane_count") === execution.executed_lane_count
+    && sum("zero_observation_lane_count") === execution.zero_observation_lane_count
+    && sum("saturated_lane_count") === execution.saturated_lane_count
+    && sum("observation_count") === execution.observation_count
+    && sum("added_unique_count") === execution.unique_candidate_count
+    && sum("duplicate_observation_count") === execution.duplicate_observation_count
+    && sum("collection_cap_discarded_observation_count")
+      === execution.collection_cap_discarded_observation_count;
+}
+
+function boundedCount(value: unknown, maximum: number): value is number {
+  return isNonNegativeSafeInteger(value) && value <= maximum;
+}
+
+function isWorkerQueryPolicy(value: unknown): value is WorkerQueryPolicy {
+  if (!isRecord(value)
+    || !hasExactKeys(value, ["profile_id", "query_text", "scope", "emphasis"])
+    || (value.profile_id !== "lexical-v1" && value.profile_id !== "lexical-v2")
+    || !isBoundedString(value.query_text, MAX_QUERY_CHARACTERS)
+    || !isWorkerQueryPublicFieldOrNull(value.scope)
+    || !isWorkerQueryPublicFieldOrNull(value.emphasis)) {
+    return false;
+  }
+  return value.profile_id === "lexical-v2"
+    || (value.scope === null && value.emphasis === null);
+}
+
+function isWorkerQueryPublicFieldOrNull(
+  value: unknown,
+): value is WorkerQueryPublicField | null {
+  return value === null
+    || value === "name"
+    || value === "filename"
+    || value === "title"
+    || value === "alias"
+    || value === "heading"
+    || value === "tag"
+    || value === "body";
 }
 
 function isWorkerCandidateWindow(value: unknown): value is WorkerCandidateWindow {
@@ -1331,8 +1659,15 @@ function isWorkerCandidateWindow(value: unknown): value is WorkerCandidateWindow
     && hasExactKeys(value, ["state", "candidate_count", "candidate_limit"])
     && CANDIDATE_WINDOW_STATES.includes(value.state as CandidateWindowState)
     && isNonNegativeSafeInteger(value.candidate_count)
-    && value.candidate_limit === 512
+    && (value.state !== "candidate_limit_reached" || value.candidate_count > 0)
+    && value.candidate_limit === LEXICAL_CANDIDATE_LIMIT
     && value.candidate_count <= value.candidate_limit;
+}
+
+export function isPublicHeadingPath(value: unknown): value is string[] {
+  return Array.isArray(value)
+    && value.length <= 64
+    && value.every((heading) => isBoundedString(heading, 1_024));
 }
 
 function isSearchHit(value: unknown): value is WorkerSearchHit {
@@ -1356,21 +1691,22 @@ function isSearchHit(value: unknown): value is WorkerSearchHit {
     && (value.coverage === "indexed-complete" || value.coverage === "indexed-partial")
     && (value.locator === null || isSourceLocator(value.locator))
     && locatorMatchesFormat(value.locator as SourceLocator | null, value.format)
-    && Array.isArray(value.heading_path)
-    && value.heading_path.length <= 64
-    && value.heading_path.every((heading) => isBoundedString(heading, 1_024))
+    && isPublicHeadingPath(value.heading_path)
     && typeof value.score === "number"
     && Number.isFinite(value.score)
     // Excerpts are hydrated only after final hit selection from the stored
     // canonical chunk content. They never participate in MATCH, BM25, or ordering.
     && isBoundedString(value.excerpt, 16_384, true)
-    && isFrontmatter(value.frontmatter);
+    && isFrontmatter(value.frontmatter, value.format);
 }
 
-function isFrontmatter(value: unknown): value is WorkerFrontmatter {
+function isFrontmatter(value: unknown, format: unknown): value is WorkerFrontmatter {
   return isRecord(value)
     && Object.keys(value).every((key) => key === "title")
-    && (value.title === undefined || isBoundedString(value.title, 1_024, true));
+    && (value.title === undefined
+      || (format === "html"
+        ? isBoundedUtf8String(value.title, 1_048_576, true)
+        : isBoundedString(value.title, 1_024, true)));
 }
 
 export function isSourceFormat(value: unknown): value is SourceFormat {
@@ -1486,6 +1822,7 @@ export function isWorkerError(value: unknown): value is WorkerError {
     "fts5_unavailable",
     "source_rejected",
     "explicit_query_unsupported",
+    "invalid_field_control",
     "invalid_query",
     "invalid_query_plan",
     "query_execution_failed",
@@ -1556,6 +1893,12 @@ export function isBoundedString(value: unknown, maximum: number, allowEmpty = fa
   return typeof value === "string"
     && value.length <= maximum
     && (allowEmpty || value.length > 0);
+}
+
+function isBoundedUtf8String(value: unknown, maximumBytes: number, allowEmpty = false): value is string {
+  return typeof value === "string"
+    && (allowEmpty || value.length > 0)
+    && new TextEncoder().encode(value).byteLength <= maximumBytes;
 }
 
 function isNormalizedVaultRelativePath(value: unknown): value is string {

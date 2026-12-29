@@ -10,6 +10,7 @@ export const SOURCE_FORMATS = [
   "pdf",
   "excalidraw",
   "excel",
+  "html",
 ] as const;
 
 export type SourceFormat = typeof SOURCE_FORMATS[number];
@@ -23,6 +24,7 @@ export const EXTRACTABLE_SOURCE_FORMATS = [
   "pdf",
   "excalidraw",
   "excel",
+  "html",
 ] as const satisfies readonly SourceFormat[];
 
 export type ExtractableSourceFormat = typeof EXTRACTABLE_SOURCE_FORMATS[number];
@@ -34,7 +36,7 @@ const EXTRACTABLE_SOURCE_FORMAT_SET: ReadonlySet<SourceFormat> = new Set(
 // Mirrors kwiry_core::source::SOURCE_PREPARATION_SCHEMA_VERSION. This belongs in
 // the policy fingerprint so a preparation-schema change always invalidates a
 // cache even when the enabled extension set is unchanged.
-export const SOURCE_PREPARATION_SCHEMA_VERSION = 9 as const;
+export const SOURCE_PREPARATION_SCHEMA_VERSION = 11 as const;
 
 /**
  * Mirrors `kwiry_core::policy::extraction_policy_fingerprint()` for a portable
@@ -49,7 +51,7 @@ export const SOURCE_PREPARATION_SCHEMA_VERSION = 9 as const;
  * this constant equals what the adapter reports, so the mirror cannot drift.
  */
 export const EXTRACTION_POLICY_FINGERPRINT =
-  "15c0642d97954a127fc6cb7a929dd4e2361a679cf6f251c47b4e99668cb26b8a" as const;
+  "a8c00357bd4da3a9b7f2b76a46605e2e3eef275f1220cd500916687709989061" as const;
 
 /**
  * Mirrors `kwiry_core::policy::FORMAT_IDENTITY_SCHEMA_VERSION`.
@@ -79,6 +81,7 @@ export const EXTRACTION_PROFILES: Readonly<Record<SourceFormat, ExtractionProfil
   pdf: "portable",
   excalidraw: "portable",
   excel: "portable",
+  html: "portable",
 });
 
 /**
@@ -103,14 +106,15 @@ export const EXTRACTION_PROFILES: Readonly<Record<SourceFormat, ExtractionProfil
  * `FORMAT_IDENTITIES` entry.
  */
 export const EXTRACTOR_VERSIONS: Readonly<Record<SourceFormat, number>> = Object.freeze({
-  markdown: 1,
+  markdown: 2,
   text: 1,
-  base: 1,
+  base: 2,
   canvas: 1,
   docx: 1,
   pdf: 1,
   excalidraw: 1,
   excel: 1,
+  html: 4,
 });
 
 /**
@@ -133,14 +137,15 @@ export const EXTRACTOR_VERSIONS: Readonly<Record<SourceFormat, number>> = Object
  * added in Rust cannot go missing here.
  */
 export const FORMAT_IDENTITIES: Readonly<Record<SourceFormat, string>> = Object.freeze({
-  markdown: "b678d0ea2d77d7a79ccc79f4f8a3a1d96aed9bb98757afb1381e5661a1fb96f7",
+  markdown: "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
   text: "c89bb1c6cb87c1e6371d7d03956f1c6bf8bff605c847441c2c72d7599bbd464b",
-  base: "d3eeb5a8e3246a07f0c1e41782a7f61628921f43f7afdd722f3a060104e7e079",
+  base: "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
   canvas: "01eae3d6859de3287237e366b7fcd9f346dbab395453ef9422bcd67dc527858c",
   docx: "b4f9cff615a917e09d800c2784e17c836ef79cc767c49091818a7b1f8598a38e",
   pdf: "980924c70d64fc5de65ddc2141d043e9188f8856ec6196d30c0d5c11d363c3bc",
   excalidraw: "e1f6868bd320172f6b8d9afc3ac716e309499b065c62fa1b17ae4c2c09d98348",
   excel: "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
+  html: "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
 });
 
 /** The identity a row of `format` must carry to be reusable by this build. */
@@ -153,7 +158,7 @@ export function formatIdentity(format: SourceFormat): string {
 }
 
 export const IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION =
-  "Indexes enabled, extractable sources from the active vault. Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, and Excel are available. PDF and Excel are off by default because a page is parsed and laid out rather than read, so a reference library costs far more to index than authored notes. This profile is lexical-only and never reads the daemon token.";
+  "Indexes enabled, extractable sources from the active vault. Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone HTML are available. PDF and Excel are off by default; HTML is on by default. This profile is lexical-only and never reads the daemon token.";
 
 export interface EnabledSourceFormats {
   markdown: boolean;
@@ -164,6 +169,7 @@ export interface EnabledSourceFormats {
   pdf: boolean;
   excalidraw: boolean;
   excel: boolean;
+  html: boolean;
 }
 
 export const DEFAULT_ENABLED_SOURCE_FORMATS: Readonly<EnabledSourceFormats> = Object.freeze({
@@ -175,6 +181,7 @@ export const DEFAULT_ENABLED_SOURCE_FORMATS: Readonly<EnabledSourceFormats> = Ob
   pdf: false,
   excalidraw: true,
   excel: false,
+  html: true,
 });
 
 const FORMAT_BY_EXTENSION: Readonly<Record<string, SourceFormat>> = Object.freeze({
@@ -189,6 +196,8 @@ const FORMAT_BY_EXTENSION: Readonly<Record<string, SourceFormat>> = Object.freez
   pdf: "pdf",
   xlsx: "excel",
   xlsm: "excel",
+  html: "html",
+  htm: "html",
 });
 
 /** Classifies one normalized vault-relative path into the closed format set. */
@@ -225,6 +234,7 @@ export function normalizeEnabledSourceFormats(
     pdf: isSourceFormatEnabled("pdf", enabled),
     excalidraw: isSourceFormatEnabled("excalidraw", enabled),
     excel: isSourceFormatEnabled("excel", enabled),
+    html: isSourceFormatEnabled("html", enabled),
   };
 }
 
@@ -264,6 +274,7 @@ export const SECTION_LINK_FORMATS: Readonly<Record<SourceFormat, boolean>> = Obj
   pdf: false,
   excalidraw: false,
   excel: false,
+  html: false,
 });
 
 /**
@@ -294,6 +305,8 @@ export function sourceFormatDescription(format: SourceFormat): string {
       return "Extract text one section per page, recovering reading order from glyph positions. A page is navigation metadata, never searchable text, so PDF results carry no heading path. Encrypted documents are refused without being read, and a document using a font this profile cannot decode contributes no text at all rather than a partial reading. Off by default: pages are laid out rather than read, so a reference library costs far more to index than authored notes.";
     case "excel":
       return "Extract stored cell text, sheet and defined names, cached formula values, formula text, and classic comments. Hidden content, formulas, and comments remain searchable latent text; formulas are never evaluated and VBA is never opened. Off by default because workbooks can contribute many cell records.";
+    case "html":
+      return "Extract standalone UTF-8 HTML reader text and its canonical title. Metadata descriptions, document chrome, and hidden text remain searchable latent text; URLs are never dereferenced and embedded resources are never read. Section-link navigation is not supported.";
   }
 }
 

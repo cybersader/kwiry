@@ -17,11 +17,12 @@ use crate::policy::{
     extraction_profile_for, format_identity_fingerprint,
 };
 use crate::source::SOURCE_PREPARATION_SCHEMA_VERSION;
-pub use crate::source::source_key;
+#[cfg(test)]
+use crate::source::source_key;
 use crate::state::{read_json, write_json_atomic};
 
 pub const MANIFEST_VERSION: u32 = 5;
-pub const INDEX_FORMAT_VERSION: u32 = 12;
+pub const INDEX_FORMAT_VERSION: u32 = crate::source::NATIVE_INDEX_FORMAT;
 
 /// The record a generation's `manifest.json` holds.
 ///
@@ -409,6 +410,31 @@ impl ManifestFile {
         previous.clone()
     }
 
+    /// Whether re-reading `file` can only reproduce this row if its bytes still
+    /// hash to `content_hash`: every other input to preparation is unchanged.
+    pub(crate) fn reproducible_from(
+        &self,
+        file: &crate::model::DiscoveredFile,
+        registration_fingerprint: &str,
+    ) -> bool {
+        self.byte_length == file.byte_length
+            && self.mtime_nanos == file.mtime_nanos
+            && self.registration_fingerprint == registration_fingerprint
+            && self.identity_matches()
+    }
+
+    /// `FileIngestOutcome::clean_snapshot_input` for the outcome this row records.
+    pub(crate) fn clean_snapshot_input(&self) -> bool {
+        self.format == SourceFormat::Markdown
+            && self
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+            && self.outcome == ManifestFileOutcome::Indexed
+            && self.warning.is_none()
+            && self.coverage == crate::extract::ExtractionCoverage::IndexedComplete
+    }
+
     pub(crate) fn from_outcome(
         outcome: &FileIngestOutcome,
         registration_fingerprint: &str,
@@ -421,7 +447,11 @@ impl ManifestFile {
             FileOutcomeKind::TransientError => return None,
         };
         Some((
-            source_key(&outcome.vault_id, &outcome.path),
+            crate::source::room_source_key(
+                &outcome.vault_id,
+                outcome.room.as_deref(),
+                &outcome.path,
+            ),
             Self {
                 vault_id: outcome.vault_id.clone(),
                 path: outcome.path.clone(),
@@ -463,7 +493,7 @@ pub fn registration_fingerprint(vault: &VaultRegistration) -> String {
         &mut digest,
         vault.room.as_deref().unwrap_or_default().as_bytes(),
     );
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 fn update_component(digest: &mut Sha256, bytes: &[u8]) {
@@ -536,10 +566,10 @@ mod tests {
         // Deliberately unchanged. The Tantivy schema is untouched: it stores
         // `source_format` as a plain field, not as per-format columns, so no
         // format's rows changed shape.
-        assert_eq!(INDEX_FORMAT_VERSION, 12);
+        assert_eq!(INDEX_FORMAT_VERSION, 13);
         // Deliberately unchanged. `SourcePreparation` did not change shape;
         // only the manifest record around it did.
-        assert_eq!(crate::source::SOURCE_PREPARATION_SCHEMA_VERSION, 9);
+        assert_eq!(crate::source::SOURCE_PREPARATION_SCHEMA_VERSION, 11);
         // The identity shape is new, so its schema starts at 1. It is core: a
         // fourth component would bump this and invalidate everything, which is
         // what lets the per-format digest stay at exactly three facts.
@@ -557,6 +587,7 @@ mod tests {
         // change masquerade as a re-registration and corrupt the meaning of a
         // field that gates re-ingest for an unrelated reason.
         let vault = VaultRegistration {
+            snapshot_id: None,
             id: "vault".to_owned(),
             path: std::path::PathBuf::from("/vault"),
             room: None,
@@ -564,6 +595,28 @@ mod tests {
         assert_eq!(
             registration_fingerprint(&vault),
             registration_fingerprint(&vault)
+        );
+    }
+
+    #[test]
+    fn registration_fingerprints_are_pinned() {
+        let without_room = VaultRegistration {
+            snapshot_id: None,
+            id: "vault".to_owned(),
+            path: std::path::PathBuf::from("/vault"),
+            room: None,
+        };
+        assert_eq!(
+            registration_fingerprint(&without_room),
+            "5f4de830647efddac32b495d9bee67f4db94fea141f2a8dcb6791c0b6d04668e"
+        );
+        let with_room = VaultRegistration {
+            room: Some("room-1".to_owned()),
+            ..without_room
+        };
+        assert_eq!(
+            registration_fingerprint(&with_room),
+            "02b1c6b08bb7e950df1d387a61e84ad62e3e8a66159be120cadb8e573f434fe9"
         );
     }
 
@@ -785,6 +838,43 @@ mod tests {
 
     /// Two rows that both lack an identity must not match each other. This is
     /// the `None == None` trap the predicate is written to avoid.
+    /// A strict pass may skip preparing a source only while everything besides
+    /// its bytes is unchanged. The format identity matters most: a new extractor
+    /// version reads the same bytes differently.
+    #[test]
+    fn a_row_is_reproducible_only_under_the_identity_and_metadata_it_records() {
+        for format in [
+            SourceFormat::Markdown,
+            SourceFormat::Base,
+            SourceFormat::Html,
+        ] {
+            let row = file_of(format, "source");
+            let file = crate::model::DiscoveredFile {
+                absolute_path: "/fixture/source".into(),
+                relative_path: "source".into(),
+                extension: String::new(),
+                byte_length: row.byte_length,
+                mtime: 0,
+                mtime_nanos: row.mtime_nanos,
+            };
+            let registration = row.registration_fingerprint.clone();
+            assert!(row.reproducible_from(&file, &registration));
+            assert!(!row.reproducible_from(&file, "another registration"));
+
+            for identity in [None, Some("0".repeat(64))] {
+                let mut stale = row.clone();
+                stale.format_identity = identity;
+                assert!(!stale.reproducible_from(&file, &registration));
+            }
+            let mut resized = file.clone();
+            resized.byte_length += 1;
+            assert!(!row.reproducible_from(&resized, &registration));
+            let mut touched = file;
+            touched.mtime_nanos += 1;
+            assert!(!row.reproducible_from(&touched, &registration));
+        }
+    }
+
     #[test]
     fn two_absent_identities_do_not_match_each_other() {
         let mut left = file_of(SourceFormat::Markdown, "a.md");

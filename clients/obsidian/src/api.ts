@@ -8,8 +8,16 @@
 
 import { normalizeDaemonBaseUrl, normalizeDaemonToken } from "./credentials";
 import { SOURCE_FORMATS, type SourceFormat as PluginSourceFormat } from "./source-formats";
+import { isPublicHeadingPath } from "./worker/protocol";
 
 export type SearchMode = "lexical" | "semantic" | "hybrid";
+export type SearchPublicField = "name" | "filename" | "title" | "alias" | "heading" | "tag" | "body";
+
+export interface SearchQueryPolicyFacts {
+  lexical_profile: "none" | "lexical-v1" | "lexical-v2";
+  scope: SearchPublicField | null;
+  emphasis: SearchPublicField | null;
+}
 
 export interface SearchFilters {
   vault_id?: string;
@@ -82,6 +90,19 @@ export interface SearchResponse {
   next_cursor: string | null;
 }
 
+export type LexicalMatchQuality =
+  | "standard_only"
+  | "mixed"
+  | "partial_only"
+  | "none";
+export type DaemonLexicalMatchQuality = LexicalMatchQuality | "not_applicable";
+
+export interface SearchResponseWithPolicy {
+  response: SearchResponse;
+  queryPolicy: SearchQueryPolicyFacts | null;
+  lexicalMatchQuality: DaemonLexicalMatchQuality | null;
+}
+
 export interface DaemonModelStatus {
   name: string;
   version: string;
@@ -136,7 +157,7 @@ export interface Transport {
     method: string;
     headers: Record<string, string>;
     body?: string;
-  }): Promise<{ status: number; text: string }>;
+  }): Promise<{ status: number; text: string; headers?: Record<string, string> }>;
 }
 
 export interface KwiryClientOptions {
@@ -163,6 +184,10 @@ export class KwiryClient {
   }
 
   async search(request: SearchRequest): Promise<SearchResponse> {
+    return (await this.searchWithPolicy(request)).response;
+  }
+
+  async searchWithPolicy(request: SearchRequest): Promise<SearchResponseWithPolicy> {
     const body: SearchRequest = {
       q: request.q,
       mode: request.mode,
@@ -171,7 +196,12 @@ export class KwiryClient {
     if (request.filters && Object.keys(request.filters).length > 0) {
       body.filters = request.filters;
     }
-    return parseSearchResponse(await this.call("POST", "/v0/search", body));
+    const result = await this.callWithMetadata("POST", "/v0/search", body);
+    return {
+      response: parseSearchResponse(result.body),
+      queryPolicy: parseSearchPolicyHeaders(result.headers),
+      lexicalMatchQuality: parseLexicalMatchQualityHeader(result.headers),
+    };
   }
 
   async status(): Promise<DaemonStatus> {
@@ -193,6 +223,15 @@ export class KwiryClient {
     body?: unknown,
     authenticated = true,
   ): Promise<unknown> {
+    return (await this.callWithMetadata(method, path, body, authenticated)).body;
+  }
+
+  private async callWithMetadata(
+    method: string,
+    path: string,
+    body?: unknown,
+    authenticated = true,
+  ): Promise<{ body: unknown; headers: Record<string, string> }> {
     const headers: Record<string, string> = {};
     if (authenticated) {
       headers["Authorization"] = `Bearer ${normalizeDaemonToken(this.tokenProvider())}`;
@@ -201,7 +240,7 @@ export class KwiryClient {
       headers["Content-Type"] = "application/json";
     }
 
-    let response: { status: number; text: string };
+    let response: { status: number; text: string; headers?: Record<string, string> };
     try {
       response = await this.transport({
         url: `${this.baseUrl}${path}`,
@@ -229,12 +268,20 @@ export class KwiryClient {
     if (parsed === undefined) {
       throw invalidResponse("Daemon returned an invalid response.");
     }
-    return parsed;
+    return { body: parsed, headers: response.headers ?? {} };
   }
 }
 
 function parseSearchResponse(value: unknown): SearchResponse {
-  if (!isExactRecord(value, ["hits", "next_cursor"]) || !Array.isArray(value.hits)) {
+  if (!isRecord(value)) throw invalidResponse("Daemon returned an invalid search response.");
+  const keys = Object.keys(value).sort().join("\0");
+  const legacyKeys = ["hits", "next_cursor"].sort().join("\0");
+  const currentKeys = ["extraction_policy_fingerprint", "hits", "next_cursor"].sort().join("\0");
+  if ((keys !== legacyKeys && keys !== currentKeys)
+    || !Array.isArray(value.hits)
+    || (keys === currentKeys
+      && (typeof value.extraction_policy_fingerprint !== "string"
+        || !/^[0-9a-f]{64}$/u.test(value.extraction_policy_fingerprint)))) {
     throw invalidResponse("Daemon returned an invalid search response.");
   }
   if (value.hits.length > MAX_HITS) {
@@ -246,6 +293,54 @@ function parseSearchResponse(value: unknown): SearchResponse {
     throw invalidResponse("Daemon returned an invalid search cursor.");
   }
   return { hits, next_cursor: nextCursor };
+}
+
+function parseSearchPolicyHeaders(
+  headers: Record<string, string>,
+): SearchQueryPolicyFacts | null {
+  const profile = responseHeader(headers, "x-kwiry-lexical-profile");
+  const scope = responseHeader(headers, "x-kwiry-field-scope");
+  const emphasis = responseHeader(headers, "x-kwiry-field-emphasis");
+  if (profile === null && scope === null && emphasis === null) return null;
+  if ((profile !== "none" && profile !== "lexical-v1" && profile !== "lexical-v2")
+    || !isSearchPublicFieldOrNone(scope)
+    || !isSearchPublicFieldOrNone(emphasis)) {
+    throw invalidResponse("Daemon returned invalid query-policy headers.");
+  }
+  return {
+    lexical_profile: profile,
+    scope: scope === "none" ? null : scope,
+    emphasis: emphasis === "none" ? null : emphasis,
+  };
+}
+
+function parseLexicalMatchQualityHeader(
+  headers: Record<string, string>,
+): DaemonLexicalMatchQuality | null {
+  const value = responseHeader(headers, "x-kwiry-lexical-match-quality");
+  if (value === null) return null;
+  if (value === "standard_only" || value === "mixed" || value === "partial_only"
+    || value === "none" || value === "not_applicable") {
+    return value;
+  }
+  throw invalidResponse("Daemon returned an invalid lexical match-quality header.");
+}
+
+function responseHeader(headers: Record<string, string>, name: string): string | null {
+  const entry = Object.entries(headers)
+    .find(([candidate]) => candidate.toLowerCase() === name);
+  return entry?.[1] ?? null;
+}
+
+function isSearchPublicFieldOrNone(value: string | null): value is SearchPublicField | "none" {
+  return value === "none"
+    || value === "name"
+    || value === "filename"
+    || value === "title"
+    || value === "alias"
+    || value === "heading"
+    || value === "tag"
+    || value === "body";
 }
 
 function parseSearchHit(value: unknown): SearchHit {
@@ -270,8 +365,7 @@ function parseSearchHit(value: unknown): SearchHit {
     || !isSourceLocator(value.locator)
     || !locatorMatchesFormat(value.locator, value.format)
     || !Array.isArray(value.heading_path)
-    || value.heading_path.length > 64
-    || !value.heading_path.every((heading) => isBoundedString(heading, MAX_SHORT_TEXT_CHARACTERS))
+    || !value.heading_path.every((heading) => typeof heading === "string")
     || typeof value.score !== "number"
     || !Number.isFinite(value.score)
     || !isBoundedString(value.excerpt, MAX_EXCERPT_CHARACTERS, true)
@@ -285,10 +379,10 @@ function parseSearchHit(value: unknown): SearchHit {
     format: value.format,
     coverage: value.coverage,
     locator: value.locator,
-    heading_path: value.heading_path,
+    heading_path: isPublicHeadingPath(value.heading_path) ? value.heading_path : [],
     score: value.score,
     excerpt: value.excerpt,
-    frontmatter: parseFrontmatter(value.frontmatter),
+    frontmatter: parseFrontmatter(value.frontmatter, value.format),
   };
 }
 
@@ -300,7 +394,8 @@ function isSourceFormat(value: unknown): value is SourceFormat {
     || value === "docx"
     || value === "pdf"
     || value === "excalidraw"
-    || value === "excel";
+    || value === "excel"
+    || value === "html";
 }
 
 function isExtractionCoverage(value: unknown): value is ExtractionCoverage {
@@ -346,7 +441,7 @@ function locatorMatchesFormat(locator: SourceLocator | null, format: SourceForma
   }
 }
 
-function parseFrontmatter(value: unknown): Frontmatter {
+function parseFrontmatter(value: unknown, format: SourceFormat): Frontmatter {
   if (!isRecord(value)) {
     throw invalidResponse("Daemon returned invalid frontmatter.");
   }
@@ -354,7 +449,13 @@ function parseFrontmatter(value: unknown): Frontmatter {
   if (Object.keys(value).some((key) => !allowed.includes(key))) {
     throw invalidResponse("Daemon returned invalid frontmatter.");
   }
-  for (const key of ["title", "description", "status", "date"] as const) {
+  if (value.title !== undefined
+    && !(format === "html"
+      ? isBoundedUtf8String(value.title, 1_048_576, true)
+      : isBoundedString(value.title, MAX_SHORT_TEXT_CHARACTERS, true))) {
+    throw invalidResponse("Daemon returned invalid frontmatter.");
+  }
+  for (const key of ["description", "status", "date"] as const) {
     const field = value[key];
     if (field !== undefined && !isBoundedString(field, MAX_SHORT_TEXT_CHARACTERS, true)) {
       throw invalidResponse("Daemon returned invalid frontmatter.");
@@ -505,6 +606,8 @@ function safeApiMessage(code: string): string {
     case "index_not_ready":
     case "index_building":
       return "The selected backend does not have a ready index.";
+    case "invalid_field_control":
+      return "The field control is unavailable for the selected search mode.";
     case "invalid_query":
       return "The query is not valid for the selected backend.";
     case "invalid_filter":
@@ -540,6 +643,12 @@ function isBoundedString(value: unknown, maximum: number, allowEmpty = false): v
   return typeof value === "string"
     && value.length <= maximum
     && (allowEmpty || value.length > 0);
+}
+
+function isBoundedUtf8String(value: unknown, maximumBytes: number, allowEmpty = false): value is string {
+  return typeof value === "string"
+    && (allowEmpty || value.length > 0)
+    && new TextEncoder().encode(value).byteLength <= maximumBytes;
 }
 
 function isNonNegativeInteger(value: unknown): value is number {

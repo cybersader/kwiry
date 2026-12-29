@@ -6,9 +6,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[path = "support/format_matrix_fixtures.rs"]
+mod format_matrix_fixtures;
+
+use format_matrix_fixtures::{STANDARD_PATH, format_matrix_fixtures, standard_markdown};
 use kwiry_core::{
-    Frontmatter, PropertyValue, SourceDescriptor, SourceFormat, SourcePreparation,
-    SourcePreparationKind, prepare_source_buffer,
+    ExtractionProfile, Frontmatter, PropertyValue, SourceDescriptor, SourceFormat,
+    SourcePreparation, SourcePreparationKind, prepare_source_buffer,
 };
 
 const LINK_COUNT: usize = 5_000;
@@ -19,7 +23,7 @@ const PROPERTY_ARRAY_COUNT: usize = 1_200;
 const PROPERTY_MAP_DEPTH: usize = 32;
 const BASE_SOURCE: &str = include_str!("fixtures/base/well-formed.base");
 const CANVAS_SOURCE: &str = include_str!("fixtures/canvas/well-formed.canvas");
-const FIXTURE_COUNT: usize = 16;
+const FIXTURE_COUNT: usize = 26;
 
 struct Fixture {
     file_name: &'static str,
@@ -27,35 +31,77 @@ struct Fixture {
 }
 
 #[test]
-fn writes_real_source_preparation_goldens() {
+fn real_source_preparations_match_goldens() {
     let fixtures = fixtures();
     assert_eq!(fixtures.len(), FIXTURE_COUNT);
 
-    let output_directory = output_directory();
-    fs::create_dir_all(&output_directory).expect("create golden fixture directory");
+    // Tests compare and never write tracked files. Regenerating is an
+    // explicit, separate act: `KWIRY_REGENERATE_GOLDENS=1`.
+    let regenerate = std::env::var_os("KWIRY_REGENERATE_GOLDENS").is_some_and(|v| v == "1");
+    let directory = fixture_directory();
+    let expected_names: BTreeSet<_> = fixtures.iter().map(|f| f.file_name.to_owned()).collect();
+    let json_names = || -> BTreeSet<String> {
+        fs::read_dir(&directory)
+            .expect("read golden fixture directory")
+            .map(|entry| entry.expect("read golden fixture entry"))
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|entry| entry.file_name().into_string().expect("UTF-8 fixture name"))
+            .collect()
+    };
+    if regenerate {
+        // A removed producer case must not leave a JSON file that the
+        // consumer suite keeps accepting.
+        for stale in json_names().difference(&expected_names) {
+            fs::remove_file(directory.join(stale))
+                .expect("remove stale source preparation fixture");
+        }
+    }
+    assert_eq!(json_names(), expected_names, "golden fixture inventory");
 
-    // A removed producer case must not leave an old JSON file that the consumer
-    // suite can continue accepting after Rust stops generating it.
-    remove_stale_json(&output_directory, &fixtures);
-
-    for fixture in &fixtures {
-        assert_adversarial_shape(fixture);
+    for mut fixture in fixtures {
+        assert_adversarial_shape(&fixture);
+        // The Obsidian goldens describe the portable producer. The simple PDF
+        // fixture is covered by both tiers: only its producer tag may differ.
+        if fixture.preparation.format == SourceFormat::Pdf {
+            let built_profile = if cfg!(feature = "native-pdf-extractor") {
+                ExtractionProfile::Enhanced
+            } else {
+                ExtractionProfile::Portable
+            };
+            assert_eq!(fixture.preparation.extraction_profile, built_profile);
+            fixture.preparation.extraction_profile = ExtractionProfile::Portable;
+        }
         let mut json = serde_json::to_string_pretty(&fixture.preparation)
             .expect("serialize source preparation fixture");
         json.push('\n');
-        fs::write(output_directory.join(fixture.file_name), json)
-            .expect("write source preparation fixture");
+        if regenerate {
+            fs::write(directory.join(fixture.file_name), &json)
+                .expect("write source preparation fixture");
+        }
+        let expected = fs::read_to_string(directory.join(fixture.file_name))
+            .expect("read source preparation fixture")
+            .replace("\r\n", "\n");
+        let first_difference = expected.lines().zip(json.lines()).position(|(a, b)| a != b);
+        assert!(
+            expected == json,
+            "golden drift in {} (first differing line: {:?}; expected {} bytes, generated {}); \
+             regenerate with KWIRY_REGENERATE_GOLDENS=1 and commit the JSON with the producer change",
+            fixture.file_name,
+            first_difference.map(|line| line + 1),
+            expected.len(),
+            json.len()
+        );
     }
+}
 
-    println!(
-        "generated {} source preparation fixtures in {}",
-        fixtures.len(),
-        output_directory.display()
-    );
+/// Git may check text fixtures out with CRLF on Windows, which would change
+/// their hashes and lengths. The goldens describe the committed bytes.
+fn checked_out_text(source: &str) -> String {
+    source.replace("\r\n", "\n")
 }
 
 fn fixtures() -> Vec<Fixture> {
-    vec![
+    let mut fixtures = vec![
         prepare(
             "01-thousands-of-wikilinks.json",
             "Golden/Thousands of Wikilinks.md",
@@ -143,18 +189,50 @@ fn fixtures() -> Vec<Fixture> {
         prepare_format(
             "15-base-project-dashboard.json",
             "Golden/Project Dashboard.base",
-            BASE_SOURCE.to_owned(),
+            checked_out_text(BASE_SOURCE),
             Some("fixture-room"),
             SourceFormat::Base,
         ),
         prepare_format(
             "16-canvas-research-board.json",
             "Golden/Research Board.canvas",
-            CANVAS_SOURCE.to_owned(),
+            checked_out_text(CANVAS_SOURCE),
             Some("fixture-room"),
             SourceFormat::Canvas,
         ),
-    ]
+    ];
+    fixtures.extend(format_matrix_fixtures().into_iter().map(|fixture| {
+        assert_eq!(fixture.query.split_whitespace().count(), 3);
+        prepare_format_bytes(
+            matrix_file_name(fixture.format),
+            fixture.path,
+            fixture.bytes,
+            Some("fixture-room"),
+            fixture.format,
+        )
+    }));
+    fixtures.push(prepare_format_bytes(
+        "format-matrix-standard.json",
+        STANDARD_PATH,
+        standard_markdown(),
+        Some("fixture-room"),
+        SourceFormat::Markdown,
+    ));
+    fixtures
+}
+
+fn matrix_file_name(format: SourceFormat) -> &'static str {
+    match format {
+        SourceFormat::Markdown => "format-matrix-markdown.json",
+        SourceFormat::Text => "format-matrix-text.json",
+        SourceFormat::Base => "format-matrix-base.json",
+        SourceFormat::Canvas => "format-matrix-canvas.json",
+        SourceFormat::Docx => "format-matrix-docx.json",
+        SourceFormat::Pdf => "format-matrix-pdf.json",
+        SourceFormat::Excalidraw => "format-matrix-excalidraw.json",
+        SourceFormat::Excel => "format-matrix-excel.json",
+        SourceFormat::Html => "format-matrix-html.json",
+    }
 }
 
 fn prepare(file_name: &'static str, path: &str, source: String, room: Option<&str>) -> Fixture {
@@ -168,7 +246,16 @@ fn prepare_format(
     room: Option<&str>,
     format: SourceFormat,
 ) -> Fixture {
-    let bytes = source.as_bytes();
+    prepare_format_bytes(file_name, path, source.into_bytes(), room, format)
+}
+
+fn prepare_format_bytes(
+    file_name: &'static str,
+    path: &str,
+    bytes: Vec<u8>,
+    room: Option<&str>,
+    format: SourceFormat,
+) -> Fixture {
     let descriptor = SourceDescriptor {
         vault_id: "golden-vault".to_owned(),
         room: room.map(str::to_owned),
@@ -178,7 +265,7 @@ fn prepare_format(
         mtime: 1_785_253_671_659,
         mtime_nanos: 1_785_253_671_659_123_456,
     };
-    let preparation = prepare_source_buffer(&descriptor, bytes).expect("prepare golden source");
+    let preparation = prepare_source_buffer(&descriptor, &bytes).expect("prepare golden source");
     Fixture {
         file_name,
         preparation,
@@ -544,31 +631,22 @@ fn assert_adversarial_shape(fixture: &Fixture) {
                 Some(&PropertyValue::String("aaaaaaaaaaaaaaaa".to_owned()))
             );
         }
+        name if name.starts_with("format-matrix-") => {
+            assert_eq!(
+                fixture.preparation.schema_version,
+                kwiry_core::SOURCE_PREPARATION_SCHEMA_VERSION
+            );
+            assert_eq!(
+                fixture.preparation.coverage,
+                kwiry_core::ExtractionCoverage::IndexedComplete
+            );
+            assert!(!fixture.preparation.chunks.is_empty());
+        }
         _ => unreachable!("every fixture has an adversarial shape assertion"),
     }
 }
 
-fn remove_stale_json(output_directory: &Path, fixtures: &[Fixture]) {
-    let expected = fixtures
-        .iter()
-        .map(|fixture| fixture.file_name)
-        .collect::<BTreeSet<_>>();
-    for entry in fs::read_dir(output_directory).expect("read golden fixture directory") {
-        let path = entry.expect("read golden fixture entry").path();
-        let is_json = path
-            .extension()
-            .is_some_and(|extension| extension == "json");
-        let is_expected = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| expected.contains(name));
-        if is_json && !is_expected {
-            fs::remove_file(path).expect("remove stale source preparation fixture");
-        }
-    }
-}
-
-fn output_directory() -> PathBuf {
+fn fixture_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)

@@ -164,6 +164,7 @@ describe("desktop diagnostics export host", () => {
       dialog: dialogResult({ canceled: false, filePath: destination }),
     }));
 
+    expect(host.isAvailable()).toBe(true);
     await expect(host.save({ vaultRoot, chunks: chunks("safe") }))
       .resolves.toEqual({ kind: "saved" });
     expect(readFileSync(destination, "utf8")).toBe("safe");
@@ -171,6 +172,7 @@ describe("desktop diagnostics export host", () => {
 
     let iterated = false;
     const unavailable = createProductionDesktopDiagnosticsExportHost(() => null);
+    expect(unavailable.isAvailable()).toBe(false);
     await expect(unavailable.save({
       vaultRoot,
       chunks: (function* () {
@@ -179,6 +181,15 @@ describe("desktop diagnostics export host", () => {
       })(),
     })).resolves.toEqual({ kind: "unavailable" });
     expect(iterated).toBe(false);
+  });
+
+  it("looks for Electron at the first export, once, and never when it is created", async () => {
+    let looks = 0;
+    const host = createProductionDesktopDiagnosticsExportHost(() => { looks += 1; return null; });
+    expect(looks).toBe(0);
+    expect(host.isAvailable()).toBe(false);
+    await expect(host.save({ vaultRoot, chunks: chunks("safe") })).resolves.toEqual({ kind: "unavailable" });
+    expect(looks).toBe(1);
   });
 
   it("treats cancellation as a no-op before serialization or filesystem writes", async () => {

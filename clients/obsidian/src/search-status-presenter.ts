@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: 2026 cybersader
 // SPDX-License-Identifier: GPL-3.0-only
 
-import type { BackendStatus, CandidateWindowFacts } from "./backend";
+import {
+  DAEMON_HOST_UNAVAILABLE,
+  DAEMON_HOST_UNAVAILABLE_GUIDANCE,
+  type BackendStatus,
+  type CandidateWindowFacts,
+  type LexicalMatchQualityFacts,
+} from "./backend";
 import {
   emptyStateMessage,
   searchErrorEmptyState,
@@ -14,10 +20,12 @@ export type QueryStatusFacts =
   | { phase: "searching" }
   | {
     phase: "settled";
-    resultCount: number;
+    returnedSectionCount: number;
     displayedSourceCount: number;
     omittedObservedSourceCount: number;
     candidateWindow: CandidateWindowFacts;
+    lexicalMatchQuality: LexicalMatchQualityFacts;
+    sourceWindowSaturated: boolean;
   }
   | { phase: "error"; code: string; safeMessage: string };
 
@@ -68,22 +76,33 @@ export function presentQueryStatus(facts: QueryStatusFacts): QueryStatusPresenta
       };
     case "settled": {
       const windowText = candidateWindowText(facts.candidateWindow.state);
-      if (facts.resultCount === 0) {
+      if (facts.returnedSectionCount === 0) {
         return {
           state: "no-match",
           text: `No matches — ${windowText}`,
           busy: false,
         };
       }
-      const noun = facts.resultCount === 1 ? "result" : "results";
-      const sourceDisplayText = facts.omittedObservedSourceCount > 0
-        ? `${countedNoun(facts.displayedSourceCount, "source")} shown; `
-          + `${countedNoun(facts.omittedObservedSourceCount, "observed source")} `
+      const sectionText = countedNoun(facts.returnedSectionCount, "returned section");
+      const sourceDisplayText = `${countedNoun(facts.displayedSourceCount, "source")} shown; `;
+      const omittedSourceText = facts.omittedObservedSourceCount > 0
+        ? `${countedNoun(facts.omittedObservedSourceCount, "observed source")} `
           + "omitted by the source-row limit; "
         : "";
+      // Independent from `omittedSourceText` (an exact, locally-known count of
+      // observed sources the source-row limit dropped) and from `windowText`
+      // (the backend's own candidate-scan completeness). This warns instead
+      // that the fixed section-discovery window itself came back full, so
+      // sources ranked below it were never observed at all — their existence
+      // is unknown, not counted as zero.
+      const sourceWindowSaturationText = facts.sourceWindowSaturated
+        ? "additional sources may be unobserved beyond the search window; "
+        : "";
+      const matchQualityPrefix = lexicalMatchQualityPrefix(facts.lexicalMatchQuality);
       return {
         state: "results",
-        text: `${facts.resultCount} ${noun} returned — ${sourceDisplayText}${windowText}`,
+        text: `${matchQualityPrefix}${sectionText} — `
+          + `${sourceDisplayText}${omittedSourceText}${sourceWindowSaturationText}${windowText}`,
         busy: false,
       };
     }
@@ -96,6 +115,9 @@ export function presentQueryStatus(facts: QueryStatusFacts): QueryStatusPresenta
  * progress to assistive technology.
  */
 export function presentBackgroundIndex(status: BackendStatus): BackgroundIndexPresentation {
+  if (status.issue?.code === DAEMON_HOST_UNAVAILABLE.code) {
+    return { state: "attention", text: DAEMON_HOST_UNAVAILABLE_GUIDANCE };
+  }
   const text = progressLine(status);
   if (text === null) return { state: "quiet", text: "" };
   return {
@@ -104,6 +126,13 @@ export function presentBackgroundIndex(status: BackendStatus): BackgroundIndexPr
     // `formatIndexProgress`, which is the one place it is written.
     text: `Index · ${text}`,
   };
+}
+
+function lexicalMatchQualityPrefix(facts: LexicalMatchQualityFacts): string {
+  if (facts.availability !== "available") return "";
+  if (facts.value === "partial_only") return "Best-attempt partial matches: ";
+  if (facts.value === "mixed") return "Some partial matches included: ";
+  return "";
 }
 
 function countedNoun(count: number, noun: string): string {

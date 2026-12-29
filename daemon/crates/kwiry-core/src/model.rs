@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 #[cfg(feature = "native")]
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{
-    Deserialize, Deserializer, Serialize,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor},
 };
 
@@ -44,6 +45,14 @@ pub struct Config {
     pub indexing: IndexingConfig,
     #[serde(default)]
     pub vaults: Vec<VaultRegistration>,
+    /// Optional resource-lifecycle holder. Absent means the daemon never
+    /// contacts a lifecycle authority (the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<HolderSettings>,
+    /// Runtime-only locations that must stay outside OpenClast room trees.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub openclast_state_paths: Vec<PathBuf>,
 }
 
 #[cfg(feature = "native")]
@@ -56,6 +65,8 @@ impl Default for Config {
             semantic: SemanticConfig::default(),
             indexing: IndexingConfig::default(),
             vaults: Vec::new(),
+            holder: None,
+            openclast_state_paths: Vec::new(),
         }
     }
 }
@@ -77,6 +88,7 @@ impl Config {
             || self.server != next.server
             || self.auth != next.auth
             || self.semantic != next.semantic
+            || self.holder != next.holder
     }
 }
 
@@ -98,6 +110,9 @@ pub enum HostProfile {
 #[cfg(feature = "native")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerConfig {
+    /// Require profile negotiation on the only search route.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile_required: bool,
     #[serde(default)]
     pub profile: HostProfile,
     #[serde(default = "default_bind")]
@@ -109,6 +124,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             profile: HostProfile::Desktop,
+            profile_required: false,
             bind: default_bind(),
         }
     }
@@ -137,6 +153,45 @@ pub struct OpenClastAuthConfig {
     pub jwks_file: PathBuf,
     #[serde(default = "default_capability_ttl_seconds")]
     pub max_token_ttl_seconds: u64,
+    /// Exact, bytewise workload subjects. Never put user identities here.
+    #[serde(default)]
+    pub workload_subject_allowlist: Vec<String>,
+    /// Unix seconds, set only after the issuer confirms its workload transition.
+    /// None preserves the legacy branch until the operator coordinates cutover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_identity_accept_until: Option<u64>,
+}
+
+/// The lifecycle authority's wire profile a holder speaks. Each value maps to
+/// one profile in the daemon's composition layer.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HolderProfile {
+    #[serde(rename = "openclast")]
+    OpenClast,
+}
+
+/// `[holder]`: this daemon as a holder of authority-listed resources.
+///
+/// Key material is never inline: the holder key, its enrollment record and the
+/// durable holder state live in `state_dir`, a private directory outside the
+/// data directory and every registered tree. Timing knobs the protocol leaves
+/// to the holder are optional and bounded.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HolderSettings {
+    pub profile: HolderProfile,
+    /// The authority's lifecycle base URL, exactly as enrolled.
+    pub issuer: String,
+    /// Absolute path of the private holder directory (key, enrollment, state).
+    pub state_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_skew_allowance_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stale_serve_seconds: Option<u32>,
 }
 
 #[cfg(feature = "native")]
@@ -185,6 +240,8 @@ pub struct IndexingConfig {
     pub audit_bytes_per_pass: u64,
     #[serde(default = "default_racy_window_millis")]
     pub racy_window_millis: u64,
+    #[serde(default = "default_max_stale_serve_seconds")]
+    pub max_stale_serve_seconds: u64,
 }
 
 #[cfg(feature = "native")]
@@ -195,8 +252,14 @@ impl Default for IndexingConfig {
             audit_sources_per_pass: default_audit_sources_per_pass(),
             audit_bytes_per_pass: default_audit_bytes_per_pass(),
             racy_window_millis: default_racy_window_millis(),
+            max_stale_serve_seconds: default_max_stale_serve_seconds(),
         }
     }
+}
+
+#[cfg(feature = "native")]
+const fn default_max_stale_serve_seconds() -> u64 {
+    3600
 }
 
 #[cfg(feature = "native")]
@@ -217,6 +280,8 @@ const fn default_racy_window_millis() -> u64 {
 #[cfg(feature = "native")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VaultRegistration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<SnapshotId>,
     #[serde(rename = "vault_id")]
     pub id: String,
     pub path: PathBuf,
@@ -224,10 +289,59 @@ pub struct VaultRegistration {
     pub room: Option<String>,
 }
 
+/// Opaque producer label. It identifies a supplied snapshot, not an authorization grant.
+#[cfg(feature = "native")]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SnapshotId(String);
+
+#[cfg(feature = "native")]
+impl SnapshotId {
+    pub fn is_live_check_label(&self) -> bool {
+        valid_lower_sha256(&self.0)
+    }
+
+    pub(crate) const INVALID: &'static str =
+        "snapshot_id must be 1 to 128 ASCII letters, digits, or . _ : -";
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[cfg(feature = "native")]
+impl std::str::FromStr for SnapshotId {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if (1..=128).contains(&value.len())
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(Self::INVALID)
+        }
+    }
+}
+
+#[cfg(feature = "native")]
+impl<'de> Deserialize<'de> for SnapshotId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)
+            .map_err(|_| serde::de::Error::custom(Self::INVALID))?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 // This is a call-stack safety boundary for maliciously recursive YAML, not a content-policy
 // limit. Cardinality and value sizes remain governed only by the accepted source-file bytes, so
 // legitimate large properties cannot repeat the links_out incident by tripping an invented cap.
 pub(crate) const MAX_PROPERTY_NESTING_DEPTH: usize = 64;
+
+// Text written out in a source always fits: it cannot exceed the source-file bytes. Only YAML
+// references that repeat a long value many times can reach this.
+const MAX_PROPERTY_TEXT_BYTES: usize = 2 * MAX_FILE_BYTES as usize;
 
 #[derive(Debug, Clone)]
 pub enum PropertyValue {
@@ -267,31 +381,54 @@ impl<'de> Deserialize<'de> for PropertyValue {
     where
         D: Deserializer<'de>,
     {
-        PropertyValueSeed { depth: 0 }.deserialize(deserializer)
+        let text_left = Cell::new(MAX_PROPERTY_TEXT_BYTES);
+        PropertyValueSeed {
+            depth: 0,
+            text_left: &text_left,
+        }
+        .deserialize(deserializer)
     }
 }
 
-struct PropertyValueSeed {
+struct PropertyValueSeed<'a> {
     depth: usize,
+    text_left: &'a Cell<usize>,
 }
 
-impl<'de> DeserializeSeed<'de> for PropertyValueSeed {
+impl<'de> DeserializeSeed<'de> for PropertyValueSeed<'_> {
     type Value = PropertyValue;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_any(PropertyValueVisitor { depth: self.depth })
+        deserializer.deserialize_any(PropertyValueVisitor {
+            depth: self.depth,
+            text_left: self.text_left,
+        })
     }
 }
 
-struct PropertyValueVisitor {
+struct PropertyValueVisitor<'a> {
     depth: usize,
+    text_left: &'a Cell<usize>,
 }
 
-impl PropertyValueVisitor {
-    fn child_seed<E>(&self) -> Result<PropertyValueSeed, E>
+impl<'a> PropertyValueVisitor<'a> {
+    fn charge_text<E>(&self, text: &str) -> Result<(), E>
+    where
+        E: de::Error,
+    {
+        let left = self
+            .text_left
+            .get()
+            .checked_sub(text.len())
+            .ok_or_else(|| E::custom("property text exceeds its expanded size limit"))?;
+        self.text_left.set(left);
+        Ok(())
+    }
+
+    fn child_seed<E>(&self) -> Result<PropertyValueSeed<'a>, E>
     where
         E: de::Error,
     {
@@ -302,11 +439,12 @@ impl PropertyValueVisitor {
         }
         Ok(PropertyValueSeed {
             depth: self.depth + 1,
+            text_left: self.text_left,
         })
     }
 }
 
-impl<'de> Visitor<'de> for PropertyValueVisitor {
+impl<'de> Visitor<'de> for PropertyValueVisitor<'_> {
     type Value = PropertyValue;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -359,6 +497,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     where
         E: de::Error,
     {
+        self.charge_text(value)?;
         Ok(PropertyValue::String(value.to_owned()))
     }
 
@@ -366,6 +505,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     where
         E: de::Error,
     {
+        self.charge_text(&value)?;
         Ok(PropertyValue::String(value))
     }
 
@@ -386,6 +526,7 @@ impl<'de> Visitor<'de> for PropertyValueVisitor {
     {
         let mut values = BTreeMap::new();
         while let Some(key) = map.next_key::<String>()? {
+            self.charge_text(&key)?;
             values.insert(key, map.next_value_seed(self.child_seed()?)?);
         }
         Ok(PropertyValue::Map(values))
@@ -420,6 +561,10 @@ impl PropertyBag {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &PropertyValue)> {
         self.properties.iter()
+    }
+
+    pub(crate) fn make_mut(&mut self) -> &mut BTreeMap<String, PropertyValue> {
+        Arc::make_mut(&mut self.properties)
     }
 
     #[cfg(test)]
@@ -502,6 +647,51 @@ fn property_string(value: &PropertyValue) -> Option<String> {
     }
 }
 
+/// A list the whole note owns. Every passage of the note points at one copy, so
+/// its memory grows with the note and not with the note times its passages. It
+/// serializes as a plain list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SharedList(Arc<Vec<String>>);
+
+impl SharedList {
+    #[cfg(test)]
+    pub(crate) fn shares_storage_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl From<Vec<String>> for SharedList {
+    fn from(values: Vec<String>) -> Self {
+        Self(Arc::new(values))
+    }
+}
+
+impl std::ops::Deref for SharedList {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedList {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedList {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Chunk {
     pub chunk_id: String,
@@ -511,7 +701,7 @@ pub struct Chunk {
     pub heading_path: Vec<String>,
     pub content: String,
     pub frontmatter: Frontmatter,
-    pub links_out: Vec<String>,
+    pub links_out: SharedList,
     pub mtime: u64,
     pub content_hash: String,
     pub chunking_version: u64,
@@ -521,7 +711,7 @@ pub struct Chunk {
 pub struct RetrievalMetadata {
     pub filename: String,
     pub stem: String,
-    pub aliases: Vec<String>,
+    pub aliases: SharedList,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -584,10 +774,37 @@ pub struct LexicalSearchRequest {
     pub vault_id: Option<String>,
 }
 
+/// SHA-256 of the exact source bytes from which the hit was indexed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentSha256(String);
+
+#[cfg(feature = "native")]
+pub fn valid_lower_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl ContentSha256 {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn from_stored(text: &str) -> Option<Self> {
+        valid_lower_sha256(text).then(|| Self(text.to_owned()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchHit {
+    /// Internal evidence only. Legacy wire hits carry no source proof.
+    #[serde(skip)]
+    pub content_sha256: Option<ContentSha256>,
     pub chunk_id: String,
     pub vault_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_id: Option<String>,
     pub path: String,
     pub heading_path: Vec<String>,
     pub format: SourceFormat,
@@ -596,6 +813,15 @@ pub struct SearchHit {
     pub score: f32,
     pub excerpt: String,
     pub frontmatter: Frontmatter,
+}
+
+#[cfg(feature = "native")]
+impl SearchHit {
+    pub fn require_content_sha256(&self) -> crate::Result<&ContentSha256> {
+        self.content_sha256
+            .as_ref()
+            .ok_or_else(|| crate::Error::Index("stored source hash is missing or invalid".into()))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -643,6 +869,7 @@ pub struct SourceFormatCounts {
     pub pdf: ExtractionCoverageCounts,
     pub excalidraw: ExtractionCoverageCounts,
     pub excel: ExtractionCoverageCounts,
+    pub html: ExtractionCoverageCounts,
 }
 
 impl SourceFormatCounts {
@@ -656,6 +883,7 @@ impl SourceFormatCounts {
             SourceFormat::Pdf => &mut self.pdf,
             SourceFormat::Excalidraw => &mut self.excalidraw,
             SourceFormat::Excel => &mut self.excel,
+            SourceFormat::Html => &mut self.html,
         };
         counts.record(coverage);
     }
@@ -669,6 +897,7 @@ impl SourceFormatCounts {
             + self.excalidraw.indexed_documents()
             + self.pdf.indexed_documents()
             + self.excel.indexed_documents()
+            + self.html.indexed_documents()
     }
 
     pub const fn total_sources(&self) -> usize {
@@ -680,6 +909,7 @@ impl SourceFormatCounts {
             + self.excalidraw.total_sources()
             + self.pdf.total_sources()
             + self.excel.total_sources()
+            + self.html.total_sources()
     }
 }
 
@@ -729,6 +959,7 @@ pub(crate) enum FileOutcomeKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileIngestOutcome {
     pub vault_id: String,
+    pub room: Option<String>,
     pub path: String,
     pub format: SourceFormat,
     /// The extractor tier that produced this outcome. Recorded on the manifest
@@ -743,6 +974,21 @@ pub(crate) struct FileIngestOutcome {
     pub retrieval: RetrievalMetadata,
     pub kind: FileOutcomeKind,
     pub warning: Option<IngestWarning>,
+}
+
+#[cfg(feature = "native")]
+impl FileIngestOutcome {
+    pub(crate) fn clean_snapshot_input(&self) -> bool {
+        self.format == SourceFormat::Markdown
+            && self
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+            && self.kind == FileOutcomeKind::Indexed
+            && self.warning.is_none()
+            && self.coverage == ExtractionCoverage::IndexedComplete
+            && self.content_hash.is_some()
+    }
 }
 
 #[cfg(all(test, feature = "native"))]
@@ -760,9 +1006,10 @@ mod tests {
         );
         counts.record(SourceFormat::Base, ExtractionCoverage::Quarantined);
         counts.record(SourceFormat::Canvas, ExtractionCoverage::Unreadable);
+        counts.record(SourceFormat::Html, ExtractionCoverage::Quarantined);
 
         assert_eq!(counts.indexed_documents(), 2);
-        assert_eq!(counts.total_sources(), 5);
+        assert_eq!(counts.total_sources(), 6);
         assert_eq!(
             serde_json::to_value(counts).unwrap(),
             serde_json::json!({
@@ -821,6 +1068,13 @@ mod tests {
                     "skipped-no-extractable-text": 0,
                     "unreadable": 0,
                     "quarantined": 0
+                },
+                "html": {
+                    "indexed-complete": 0,
+                    "indexed-partial": 0,
+                    "skipped-no-extractable-text": 0,
+                    "unreadable": 0,
+                    "quarantined": 1
                 }
             })
         );
@@ -831,6 +1085,7 @@ mod tests {
         let baseline = Config::default();
         let mut vault_change = baseline.clone();
         vault_change.vaults.push(VaultRegistration {
+            snapshot_id: None,
             id: "notes".into(),
             path: PathBuf::from("/vaults/notes"),
             room: None,

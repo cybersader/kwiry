@@ -4,6 +4,16 @@
   "documents": [
     {
       "scope": "allowed",
+      "path": "Heat pump - first winter.md",
+      "markdown": "Costs were lower than with oil."
+    },
+    {
+      "scope": "allowed",
+      "path": "site-ranking.md",
+      "markdown": "---\ntitle: \"SEO: where do I start?\"\n---\n\nA short list of first jobs."
+    },
+    {
+      "scope": "allowed",
       "path": "exact-title.md",
       "markdown": "---\ntitle: Exact Metadata Signal\n---\n\n# Exact title\nThe strongest metadata document."
     },
@@ -159,8 +169,18 @@
     },
     {
       "scope": "allowed",
+      "path": "adop-support.md",
+      "markdown": "# Synthetic stem support\nadop"
+    },
+    {
+      "scope": "allowed",
       "path": "pinnacle-target.md",
       "markdown": "---\ntitle: Quarry Zorbification\n---\n\nSynthetic selection target."
+    },
+    {
+      "scope": "allowed",
+      "path": "zorb-quar-lattice-complete.md",
+      "markdown": "# Complete synthetic evidence\nzorb quar lattice"
     },
     {
       "scope": "allowed",
@@ -261,6 +281,16 @@
       "scope": "allowed",
       "path": "pinnacle-decoy-19.md",
       "markdown": "---\ntitle: Quarry\n---\n\nSynthetic selection decoy zorbetic."
+    },
+    {
+      "scope": "allowed",
+      "path": "fallback-selected.md",
+      "markdown": "# Bounded fallback\namber basalt driftwood"
+    },
+    {
+      "scope": "allowed",
+      "path": "fallback-remaining-support.md",
+      "markdown": "# Remaining support\ncobalt"
     }
   ],
   "generated_documents": [
@@ -331,18 +361,50 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
           "path": "all-supported.md",
           "tier": "exact_phrase"
+        },
+        {
+          "path": "alpha-only.md",
+          "tier": "partial_coverage"
+        },
+        {
+          "path": "beta-only.md",
+          "tier": "partial_coverage"
         }
+      ]
+    },
+    {
+      "id": "fully-supported-long-query-fallback",
+      "query": "amber basalt cobalt driftwood",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "all_terms",
+        "partial_coverage"
       ],
-      "excluded_paths": [
-        "alpha-only.md",
-        "beta-only.md"
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "fallback-selected.md",
+          "tier": "partial_coverage"
+        },
+        {
+          "path": "fallback-remaining-support.md",
+          "tier": "partial_coverage"
+        }
       ]
     },
     {
@@ -397,13 +459,59 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
           "path": "natural-punctuation.md",
           "tier": "exact_phrase"
+        }
+      ]
+    },
+    {
+      "id": "lone-hyphen-is-text",
+      "query": "Heat pump - first winter",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "all_terms",
+        "partial_coverage"
+      ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "Heat pump - first winter.md",
+          "tier": "exact_metadata"
+        }
+      ]
+    },
+    {
+      "id": "colon-after-a-word-is-text",
+      "query": "SEO: where do I start?",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "all_terms",
+        "partial_coverage"
+      ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "site-ranking.md",
+          "tier": "exact_metadata"
         }
       ]
     },
@@ -417,8 +525,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -437,18 +547,24 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
           "path": "comma-separated.md",
           "tier": "all_terms"
+        },
+        {
+          "path": "alpha-only.md",
+          "tier": "partial_coverage"
+        },
+        {
+          "path": "beta-only.md",
+          "tier": "partial_coverage"
         }
-      ],
-      "excluded_paths": [
-        "alpha-only.md",
-        "beta-only.md"
       ]
     },
     {
@@ -466,12 +582,41 @@
         "prefix",
         "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
-      "prefix_expansions": 1,
+      "prefix_expansions": 2,
       "expected_paths": [
         {
           "path": "orchard-adoption.md",
           "tier": "prefix_metadata"
+        }
+      ]
+    },
+    {
+      "id": "sparse-three-term-prefix-aware-partial",
+      "query": "zorb quar lattice",
+      "scope": "allowed",
+      "limit": 20,
+      "assistance": "eligible",
+      "execution": "ready",
+      "stages": [
+        "exact_metadata",
+        "exact_phrase",
+        "prefix_metadata",
+        "all_terms",
+        "prefix",
+        "partial_coverage"
+      ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
+      "anchors": [],
+      "expected_paths": [
+        {
+          "path": "zorb-quar-lattice-complete.md",
+          "tier": "exact_phrase"
+        },
+        {
+          "path": "pinnacle-target.md",
+          "tier": "partial_coverage"
         }
       ]
     },
@@ -626,8 +771,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -646,8 +793,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -666,8 +815,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -686,8 +837,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -706,8 +859,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -726,8 +881,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -754,8 +911,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -898,8 +1057,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -918,8 +1079,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -940,8 +1103,10 @@
         "exact_phrase",
         "prefix_metadata",
         "all_terms",
-        "prefix"
+        "prefix",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -960,8 +1125,10 @@
       "stages": [
         "exact_metadata",
         "exact_phrase",
-        "all_terms"
+        "all_terms",
+        "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -1054,6 +1221,7 @@
         "all_terms",
         "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "expected_paths": [
         {
@@ -1147,6 +1315,7 @@
         "prefix",
         "partial_coverage"
       ],
+      "partial_condition": "if_fewer_than_minimum_standard_sources",
       "anchors": [],
       "prefix_expansions": 16,
       "expected_paths": [

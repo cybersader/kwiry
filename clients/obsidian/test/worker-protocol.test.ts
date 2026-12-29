@@ -8,20 +8,27 @@ import {
   INITIAL_BUILD_CHECKPOINT_IMAGE_VERSION,
   INITIAL_BUILD_CHECKPOINT_RECORD_KIND,
   INITIAL_BUILD_CHECKPOINT_RECORD_VERSION,
+  LEXICAL_CANDIDATE_LIMIT,
   MAX_EXPORT_BLOB_BYTES,
+  MAX_LEXICAL_LANE_COUNT,
+  MAX_LEXICAL_OBSERVATION_COUNT,
   MAX_QUERY_CHARACTERS,
   MAX_RECONCILIATION_SOURCES,
   MAX_SOURCE_BYTES,
   MAX_SOURCE_CHANGES,
   SOURCE_FORMATS,
   WORKER_PROTOCOL_VERSION,
+  classifyWorkerCause,
   emptyRestoreEvictionReport,
   emptySourceFormatCounts,
   emptySourceFormatTally,
   type SourceInput,
+  isInitializeResult,
+  isWorkerLexicalExecution,
   isWorkerResponse,
   parseWorkerRequest,
 } from "../src/worker/protocol";
+import { QueryPlanRejectedError } from "../src/worker/query-binder";
 
 const CACHE_IDENTITY = "0123456789abcdef".repeat(4);
 
@@ -29,6 +36,59 @@ function sourceFormatCounts(indexed = 0) {
   const counts = emptySourceFormatCounts();
   counts.markdown["indexed-complete"] = indexed;
   return counts;
+}
+
+function sourceGeneration(documents = 1, chunks = 1, zeroChunkSources = 0) {
+  return {
+    documents,
+    chunks,
+    zero_chunk_sources: zeroChunkSources,
+    source_format_counts: sourceFormatCounts(documents),
+  };
+}
+
+function candidateCount(value: unknown): number {
+  if (typeof value !== "object" || value === null || !("candidate_count" in value)) return 0;
+  const count = (value as { candidate_count?: unknown }).candidate_count;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+function lexicalExecution(candidateCount = 1, returnedCount = candidateCount) {
+  const empty = candidateCount === 0;
+  const aggregate = (key: string) => ({
+    key,
+    planned_lane_count: 1,
+    executed_lane_count: 1,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: candidateCount,
+    added_unique_count: candidateCount,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+  });
+  return {
+    schema_version: 1,
+    disposition: empty ? "empty_no_evidence" : "ready",
+    evidence_probe_count: 0,
+    matched_evidence_probe_count: 0,
+    prefix_probe_count: 0,
+    prefix_expansion_count: 0,
+    planned_lane_count: empty ? 0 : 1,
+    executed_lane_count: empty ? 0 : 1,
+    zero_observation_lane_count: 0,
+    saturated_lane_count: 0,
+    observation_count: candidateCount,
+    duplicate_observation_count: 0,
+    collection_cap_discarded_observation_count: 0,
+    unique_candidate_count: candidateCount,
+    returned_count: returnedCount,
+    result_limit: 100,
+    retained_candidate_truncation_count: candidateCount - returnedCount,
+    candidate_limit: 512,
+    unique_candidate_limit_reached: candidateCount === 512,
+    lane_kinds: empty ? [] : [aggregate("lexical_all_terms_v3")],
+    proof_fields: empty ? [] : [aggregate("cross_field")],
+  };
 }
 
 function exportEnvelope(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -103,6 +163,7 @@ function checkpointExportEnvelope(overrides: Record<string, unknown> = {}): Reco
     generation: "g1",
     documents: 1,
     chunks: 2,
+    zero_chunk_sources: 0,
     database_bytes: 65_536,
     database_byte_limit: 1024 * 1024,
     quarantined_sources: 0,
@@ -147,11 +208,10 @@ function source(path = "note.md", vaultId = "active"): SourceInput {
 }
 
 describe("Worker protocol", () => {
-  it("publishes protocol 13, cache schema 11, and the closed eight-format set", () => {
-    // Excel extends the transported format and locator unions. Cache schema 11
-    // widens only the sources-table format check and migrates schema 10 in place.
-    expect(WORKER_PROTOCOL_VERSION).toBe(13);
-    expect(CACHE_SCHEMA_VERSION).toBe(11);
+  it("publishes protocol 16, cache schema 12, and the closed nine-format set", () => {
+    // Protocol 16 adds closed lexical match quality without changing cache storage.
+    expect(WORKER_PROTOCOL_VERSION).toBe(16);
+    expect(CACHE_SCHEMA_VERSION).toBe(12);
     expect(SOURCE_FORMATS).toEqual([
       "markdown",
       "text",
@@ -161,7 +221,24 @@ describe("Worker protocol", () => {
       "pdf",
       "excalidraw",
       "excel",
+      "html",
     ]);
+  });
+
+  it("accepts only the fresh Rust query, FTS5 plan, and lexical rank identities", () => {
+    const fresh = {
+      rustAbiVersion: 3,
+      sourceSchemaVersion: 11,
+      querySchemaVersion: 12,
+      matchPlanSchemaVersion: 11,
+      rankSchemaVersion: 2,
+      sqliteVersion: "3.53.0",
+      fts5Enabled: 1,
+    };
+    expect(isInitializeResult(fresh)).toBe(true);
+    expect(isInitializeResult({ ...fresh, querySchemaVersion: 11 })).toBe(false);
+    expect(isInitializeResult({ ...fresh, matchPlanSchemaVersion: 10 })).toBe(false);
+    expect(isInitializeResult({ ...fresh, rankSchemaVersion: 1 })).toBe(false);
   });
 
   it("requires initialize to declare a sorted, duplicate-free enabled format set", () => {
@@ -218,9 +295,10 @@ describe("Worker protocol", () => {
     expect(request).toMatchObject({ operation: "add_source_batch" });
   });
 
-  it("accepts all six source formats and rejects open-ended format strings", () => {
+  it("accepts all nine source formats and rejects open-ended format strings", () => {
     for (const format of SOURCE_FORMATS) {
-      const candidate = source(`note.${format === "markdown" ? "md" : format}`);
+      const extension = format === "markdown" ? "md" : format === "excel" ? "xlsx" : format;
+      const candidate = source(`note.${extension}`);
       candidate.descriptor.format = format;
       expect(parseWorkerRequest({
         version: WORKER_PROTOCOL_VERSION,
@@ -231,7 +309,7 @@ describe("Worker protocol", () => {
       })).toMatchObject({ operation: "add_source_batch" });
     }
     const invalid = source();
-    (invalid.descriptor as { format: string }).format = "html";
+    (invalid.descriptor as { format: string }).format = "epub";
     expect(parseWorkerRequest({
       version: WORKER_PROTOCOL_VERSION,
       id: 1,
@@ -621,6 +699,7 @@ describe("Worker protocol", () => {
         generation: "g1",
         documents: 1,
         chunks: 2,
+        zero_chunk_sources: 0,
         database_bytes: 65_536,
         database_byte_limit: 1024 * 1024,
         quarantined_sources: 0,
@@ -679,6 +758,7 @@ describe("Worker protocol", () => {
         generation: "g1",
         documents: 1,
         chunks: 2,
+        zero_chunk_sources: 0,
         database_bytes: 65_536,
         database_byte_limit: 1024 * 1024,
         quarantined_sources: 0,
@@ -703,6 +783,7 @@ describe("Worker protocol", () => {
         generation: "g1",
         documents: 1,
         chunks: 2,
+        zero_chunk_sources: 0,
         database_bytes: 65_536,
         database_byte_limit: 1024 * 1024,
         quarantined_sources: 0,
@@ -778,7 +859,7 @@ describe("Worker protocol", () => {
       id: 1,
       operation: "export_generation",
       ok: true,
-      result: { generation: "g1", documents: 1, chunks: 1, database_bytes: 65_536, database_byte_limit: 1024 * 1024, quarantined_sources: 0, quarantine_fields: [], source_format_counts: sourceFormatCounts(1) },
+      result: { generation: "g1", documents: 1, chunks: 1, zero_chunk_sources: 0, database_bytes: 65_536, database_byte_limit: 1024 * 1024, quarantined_sources: 0, quarantine_fields: [], source_format_counts: sourceFormatCounts(1) },
     })).toBe(false);
     expect(isWorkerResponse({
       version: WORKER_PROTOCOL_VERSION,
@@ -835,8 +916,25 @@ describe("Worker protocol", () => {
     })).toBe(false);
   });
 
-  it("accepts only the protocol-10 structured query error vocabulary", () => {
-    const response = (code: string) => ({
+  it("classifies only fixed worker causes without retaining thrown text", () => {
+    const sqlite = new Error("unretained database detail");
+    sqlite.name = "SQLite3Error";
+    const plan = new QueryPlanRejectedError();
+    const bounds = new RangeError("unretained bound detail");
+    const internal = new Error("unretained internal detail");
+    for (const [error, cause] of [
+      [sqlite, "sqlite"],
+      [plan, "plan_rejected"],
+      [bounds, "bounds_exceeded"],
+      [internal, "internal"],
+    ] as const) {
+      expect(classifyWorkerCause(error)).toBe(cause);
+      expect(JSON.stringify(classifyWorkerCause(error))).not.toContain(error.message);
+    }
+  });
+
+  it("accepts only the protocol-16 structured query error vocabulary", () => {
+    const response = (code: string, failureCause?: string) => ({
       version: WORKER_PROTOCOL_VERSION,
       id: 1,
       operation: "search",
@@ -846,6 +944,7 @@ describe("Worker protocol", () => {
         stage: "query",
         message: "Safe query failure.",
         retryable: false,
+        ...(failureCause === undefined ? {} : { failureCause }),
       },
     });
     for (const code of [
@@ -857,6 +956,20 @@ describe("Worker protocol", () => {
     ]) {
       expect(isWorkerResponse(response(code)), code).toBe(true);
     }
+    for (const failureCause of [
+      "sqlite",
+      "plan_rejected",
+      "bounds_exceeded",
+      "internal",
+    ]) {
+      expect(isWorkerResponse(response("query_execution_failed", failureCause)), failureCause)
+        .toBe(true);
+    }
+    expect(isWorkerResponse(response("query_execution_failed", "unsupported_cause"))).toBe(false);
+    expect(isWorkerResponse({
+      ...response("query_execution_failed", "internal"),
+      extra: true,
+    })).toBe(false);
     expect(isWorkerResponse(response("query_rejected"))).toBe(false);
     expect(isWorkerResponse(response("private_adapter_code"))).toBe(false);
   });
@@ -867,7 +980,7 @@ describe("Worker protocol", () => {
       id: 1,
       operation: "apply_source_changes",
       ok: true,
-      result: { generation: "g2", documents: 1, chunks: 1, database_bytes: 65_536, database_byte_limit: 1024 * 1024, quarantined_sources: 0, quarantine_fields: [], source_format_counts: sourceFormatCounts(1) },
+      result: { generation: "g2", documents: 1, chunks: 1, zero_chunk_sources: 0, database_bytes: 65_536, database_byte_limit: 1024 * 1024, quarantined_sources: 0, quarantine_fields: [], source_format_counts: sourceFormatCounts(1) },
     })).toBe(true);
     expect(isWorkerResponse({
       version: WORKER_PROTOCOL_VERSION,
@@ -905,6 +1018,7 @@ describe("Worker protocol", () => {
       staging_generation: null,
       documents: 1,
       chunks: 2,
+      zero_chunk_sources: 0,
       active_database_bytes: 131_072,
       staging_database_bytes: 0,
       database_byte_limit: 1024 * 1024,
@@ -963,12 +1077,25 @@ describe("Worker protocol", () => {
           candidate_count: 1,
           candidate_limit: 512,
         },
+        lexical_match_quality: "standard_only",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: "query",
+          scope: null,
+          emphasis: null,
+        },
+        source_generation: sourceGeneration(),
+        lexical_execution: lexicalExecution(),
       },
     });
     expect(isWorkerResponse(response({ title: "Display title" }))).toBe(true);
     expect(isWorkerResponse(response({}))).toBe(true);
     expect(isWorkerResponse(response({ payload: "x".repeat(2 * 1024 * 1024) }))).toBe(false);
     expect(isWorkerResponse(response({ title: "x".repeat(1_025) }))).toBe(false);
+    const longHtmlTitle = response({ title: "x".repeat(4_097) });
+    longHtmlTitle.result.hits[0]!.format = "html";
+    longHtmlTitle.result.hits[0]!.path = "site/index.html";
+    expect(isWorkerResponse(longHtmlTitle)).toBe(true);
   });
 
   it("holds the multi-format search hit shape and bounded stored excerpt exactly", () => {
@@ -994,11 +1121,45 @@ describe("Worker protocol", () => {
       id: 1,
       operation: "search" as const,
       ok: true as const,
-      result: { ...result, candidate_window: candidateWindow },
+      result: {
+        ...result,
+        candidate_window: candidateWindow,
+        lexical_match_quality: Array.isArray(result.hits) && result.hits.length > 0
+          ? "standard_only"
+          : "none",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: "query",
+          scope: null,
+          emphasis: null,
+        },
+        source_generation: sourceGeneration(),
+        lexical_execution: lexicalExecution(
+          candidateWindow.candidate_count,
+          Array.isArray(result.hits) ? result.hits.length : 0,
+        ),
+      },
     });
 
     expect(isWorkerResponse(response({ generation: "g1", hits: [hit] }))).toBe(true);
     expect(isWorkerResponse(response({ generation: "g1", hits: [] }))).toBe(true);
+    const boundedHeadingPath = Array.from({ length: 64 }, (_, index) =>
+      index === 63 ? "h".repeat(1_024) : `h${index}`);
+    expect(isWorkerResponse(response({
+      generation: "g1",
+      hits: [{ ...hit, heading_path: boundedHeadingPath }],
+    }))).toBe(true);
+    for (const headingPath of [
+      Array.from({ length: 65 }, (_, index) => `h${index}`),
+      ["h".repeat(1_025)],
+      [""],
+      ["Heading", 42],
+    ]) {
+      expect(isWorkerResponse(response({
+        generation: "g1",
+        hits: [{ ...hit, heading_path: headingPath }],
+      }))).toBe(false);
+    }
     expect(isWorkerResponse({
       ...response({ generation: "g1", hits: [hit] }),
       result: {
@@ -1040,6 +1201,17 @@ describe("Worker protocol", () => {
       hits: [{ ...pdfHit, locator: null },
       ],
     }))).toBe(true);
+    const htmlHit = {
+      ...hit,
+      path: "site/index.htm",
+      format: "html",
+      locator: null,
+    };
+    expect(isWorkerResponse(response({ generation: "g1", hits: [htmlHit] }))).toBe(true);
+    expect(isWorkerResponse(response({
+      generation: "g1",
+      hits: [{ ...htmlHit, locator: { kind: "pdf_page", page: 1 } }],
+    }))).toBe(false);
     // Each locator kind pairs with exactly one format, in both directions.
     expect(isWorkerResponse(response({
       generation: "g1",
@@ -1063,6 +1235,61 @@ describe("Worker protocol", () => {
       generation: "g1",
       hits: [{ ...hit, excerpt: null }],
     }))).toBe(false);
+    const privateTrace = response({ generation: "g1", hits: [hit] });
+    (privateTrace.result as Record<string, unknown>).lexical_execution = {
+      ...privateTrace.result.lexical_execution,
+      query: "private query",
+    };
+    expect(isWorkerResponse(privateTrace)).toBe(false);
+    const privateGeneration = response({ generation: "g1", hits: [hit] });
+    (privateGeneration.result as Record<string, unknown>).source_generation = {
+      ...privateGeneration.result.source_generation,
+      path: "private.md",
+    };
+    expect(isWorkerResponse(privateGeneration)).toBe(false);
+  });
+
+  it("bounds lexical observations independently from retained candidates", () => {
+    const executionAt = (observationCount: number) => {
+      const discarded = observationCount - LEXICAL_CANDIDATE_LIMIT;
+      const aggregate = (key: "lexical_all_terms_v3" | "cross_field") => ({
+        key,
+        planned_lane_count: MAX_LEXICAL_LANE_COUNT,
+        executed_lane_count: MAX_LEXICAL_LANE_COUNT,
+        zero_observation_lane_count: 0,
+        saturated_lane_count: MAX_LEXICAL_LANE_COUNT,
+        observation_count: observationCount,
+        added_unique_count: LEXICAL_CANDIDATE_LIMIT,
+        duplicate_observation_count: 0,
+        collection_cap_discarded_observation_count: discarded,
+      });
+      return {
+        schema_version: 1,
+        disposition: "ready",
+        evidence_probe_count: 0,
+        matched_evidence_probe_count: 0,
+        prefix_probe_count: 0,
+        prefix_expansion_count: 0,
+        planned_lane_count: MAX_LEXICAL_LANE_COUNT,
+        executed_lane_count: MAX_LEXICAL_LANE_COUNT,
+        zero_observation_lane_count: 0,
+        saturated_lane_count: MAX_LEXICAL_LANE_COUNT,
+        observation_count: observationCount,
+        duplicate_observation_count: 0,
+        collection_cap_discarded_observation_count: discarded,
+        unique_candidate_count: LEXICAL_CANDIDATE_LIMIT,
+        returned_count: 100,
+        result_limit: 100,
+        retained_candidate_truncation_count: LEXICAL_CANDIDATE_LIMIT - 100,
+        candidate_limit: LEXICAL_CANDIDATE_LIMIT,
+        unique_candidate_limit_reached: true,
+        lane_kinds: [aggregate("lexical_all_terms_v3")],
+        proof_fields: [aggregate("cross_field")],
+      };
+    };
+
+    expect(isWorkerLexicalExecution(executionAt(MAX_LEXICAL_OBSERVATION_COUNT))).toBe(true);
+    expect(isWorkerLexicalExecution(executionAt(MAX_LEXICAL_OBSERVATION_COUNT + 1))).toBe(false);
   });
 
   it("requires closed truthful candidate-window facts on every search result", () => {
@@ -1075,12 +1302,21 @@ describe("Worker protocol", () => {
         generation: "g1",
         hits: [],
         candidate_window: candidateWindow,
+        lexical_match_quality: "none",
+        query_policy: {
+          profile_id: "lexical-v2",
+          query_text: "query",
+          scope: null,
+          emphasis: null,
+        },
+        source_generation: sourceGeneration(),
+        lexical_execution: lexicalExecution(candidateCount(candidateWindow), 0),
       },
     });
     for (const [state, candidateCount] of [
       ["exhausted", 0],
       ["more_available", 1],
-      ["candidate_limit_reached", 512],
+      ["candidate_limit_reached", 1],
       ["unknown", 0],
     ] as const) {
       expect(isWorkerResponse(response({

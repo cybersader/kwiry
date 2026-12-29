@@ -9,10 +9,15 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { buildPlugin } from "../esbuild.config.mjs";
 import { buildSyntheticXlsm } from "../scripts/webdriver-release-gate.mjs";
+import { buildStoredZip, parseStoredZip } from "../scripts/stored-zip.mjs";
+import { InPluginIndexController } from "../src/backends/in-plugin-index-controller";
+import { classifySourcePath } from "../src/source-formats";
 import {
   CACHE_SCHEMA_VERSION,
+  MAX_LEXICAL_OBSERVATION_COUNT,
   SOURCE_FORMATS,
   WORKER_PROTOCOL_VERSION,
+  isWorkerProgressNotice,
   isWorkerResponse,
 } from "../src/worker/protocol";
 
@@ -150,6 +155,123 @@ function sourceBytesWithFormat(path, format, bytes) {
       mtime_nanos: "1000001",
     },
     bytes,
+  };
+}
+
+// Raw fixtures, not SourcePreparation output. DOCX/PDF use the minimal native
+// format-matrix package shapes; Excel reuses the existing synthetic XLSM builder.
+function freshnessFormatBytes(format, term) {
+  const utf8 = (text) => Buffer.from(text, "utf8");
+  switch (format) {
+    case "markdown": return utf8(`# Orchard\n${term}`);
+    case "text": return utf8(`Orchard ${term}`);
+    case "base": return utf8(`views:\n  - type: table\n    name: ${term}\n`);
+    case "canvas": return utf8(JSON.stringify({
+      nodes: [{ id: "1111111111111111", type: "text", x: 0, y: 0, width: 320, height: 180, text: term }], edges: [],
+    }));
+    case "excalidraw": return utf8(JSON.stringify({
+      type: "excalidraw", version: 2,
+      elements: [{ id: "text00000000001", type: "text", originalText: term, text: term }], appState: {}, files: {},
+    }));
+    case "html": return utf8(`<!doctype html><html><body><p>${term}</p></body></html>`);
+    case "excel": return buildStoredZip(parseStoredZip(buildSyntheticXlsm()).map((entry) => ({
+      name: entry.name,
+      bytes: entry.name === "xl/sharedStrings.xml"
+        ? utf8(entry.bytes.toString("utf8").replace("macro boundary", term)) : entry.bytes,
+    })));
+    case "docx": return buildStoredZip([
+      { name: "[Content_Types].xml", bytes: utf8('<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>') },
+      { name: "_rels/.rels", bytes: utf8('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>') },
+      { name: "word/document.xml", bytes: utf8(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>${term}</w:t></w:r></w:p></w:body></w:document>`) },
+    ]);
+    case "pdf": {
+      const content = `BT /F1 12 Tf 1 0 0 1 72 700 Tm (${term}) Tj ET`;
+      const objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+      ];
+      let text = "%PDF-1.7\n";
+      const offsets = objects.map((object, index) => {
+        const offset = text.length;
+        text += `${index + 1} 0 obj\n${object}\nendobj\n`;
+        return offset;
+      });
+      const xref = text.length;
+      text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+      for (const offset of offsets) text += `${String(offset).padStart(10, "0")} 00000 n \n`;
+      return utf8(`${text}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+    }
+    default: throw new Error(`missing raw lifecycle fixture: ${format}`);
+  }
+}
+
+function freshnessWorkerPort(worker) {
+  let id = 0;
+  let staging = null;
+  let maximumStaging = 0;
+  const call = async (message) => {
+    const response = await request(worker, { ...message, id: ++id });
+    expect(response.ok, JSON.stringify(response.error)).toBe(true);
+    return response.result;
+  };
+  return {
+    call,
+    get maximumStaging() { return maximumStaging; },
+    initialize: (vaultId, policy, formats) => call({
+      operation: "initialize", vault_id: vaultId, source_policy_hash: policy, enabled_source_formats: formats,
+    }),
+    beginBuild: async (generation) => {
+      expect(staging).toBeNull();
+      staging = generation;
+      maximumStaging = Math.max(maximumStaging, 1);
+      return call({ operation: "begin_build", generation });
+    },
+    addSourceBatch: (generation, sources) => call({ operation: "add_source_batch", generation, sources }),
+    applySourceChanges: (generation, nextGeneration, upserts, removals) => call({
+      operation: "apply_source_changes", generation, next_generation: nextGeneration, upserts, removals,
+    }),
+    commitBuild: async (generation) => {
+      const result = await call({ operation: "commit_build", generation });
+      staging = null;
+      return result;
+    },
+    abortBuild: async (generation) => {
+      const result = await call({ operation: "abort_build", generation });
+      staging = null;
+      return result;
+    },
+  };
+}
+
+function freshnessSourceMap() {
+  const records = new Map();
+  const failing = new Set();
+  let listener = null;
+  return {
+    records, failing,
+    subscribe: (callback) => { listener = callback; return () => { listener = null; }; },
+    emit: (event) => listener?.(event),
+    listSourcePaths: () => [...records.keys()].filter((path) => classifySourcePath(path) !== null),
+    inspectSource: (path) => {
+      const format = classifySourcePath(path);
+      return records.has(path) && format !== null
+        ? { kind: "candidate", path, format, size: records.get(path).byteLength, mtime: 1 }
+        : { kind: "missing", path };
+    },
+    readSource: async (inspection) => {
+      if (failing.has(inspection.path)) throw new Error("synthetic unreadable source");
+      const bytes = records.get(inspection.path);
+      if (!bytes) return { kind: "missing", path: inspection.path };
+      if (bytes.byteLength !== inspection.size) return { kind: "stale", path: inspection.path };
+      const input = sourceBytesWithFormat(inspection.path, inspection.format, bytes);
+      input.descriptor.mtime = Math.floor(inspection.mtime / 1_000);
+      input.descriptor.mtime_nanos = (BigInt(inspection.mtime) * 1_000_000n).toString();
+      return { kind: "source", source: input };
+    },
+    readExcerptText: async (path) => ({ kind: "missing", path }),
   };
 }
 
@@ -1431,7 +1553,7 @@ describe("restored cache generation", () => {
 
   it.each([
     ["protocol_version", 1, "cache_version_mismatch"],
-    ["cache_schema_version", 7, "cache_version_mismatch"],
+    ["cache_schema_version", 11, "cache_version_mismatch"],
     ["chunking_version", 999, "cache_version_mismatch"],
     ["sqlite_version", "3.52.0", "cache_version_mismatch"],
     ["sqlite_wasm_sha256", "a".repeat(64), "cache_version_mismatch"],
@@ -1620,11 +1742,15 @@ describe("restored cache generation", () => {
   }, 120_000);
 
   it.each([
+    ["internal schema-11 cache", (db) => db.exec("PRAGMA user_version = 11"), "cache_version_mismatch"],
     ["internal user_version drift", (db) => db.exec(`PRAGMA user_version = ${CACHE_SCHEMA_VERSION + 1}`), "cache_version_mismatch"],
     ["extra schema object", (db) => db.exec("CREATE TABLE unexpected_cache_object(value TEXT)"), "cache_image_invalid"],
     ["invalid source inventory", (db) => db.exec("UPDATE sources SET content_hash = ''"), "cache_image_invalid"],
     ["per-source tally mismatch", (db) => db.exec("UPDATE sources SET chunk_count = chunk_count + 1"), "cache_image_invalid"],
     ["malformed heading JSON", (db) => db.exec("UPDATE chunks SET heading_path_json = 'not-json'"), "cache_image_invalid"],
+    ["non-string heading component", (db) => db.exec(
+      "UPDATE chunks SET heading_path_json = '[\"Heading\",42]'",
+    ), "cache_image_invalid"],
     ["negative property FTS rowid", (db) => {
       db.exec(
         "INSERT INTO source_property_text_fts(rowid, string_value) VALUES(-1, 'negative')",
@@ -1992,6 +2118,103 @@ describe("restored cache generation", () => {
 });
 
 describe("exact generated production Worker", () => {
+  it("freshness regression: raw-format controller lifecycle preserves old search until complete subtree recovery", async () => {
+    const worker = new Worker(nodeWorkerSource(workerSource), { eval: true });
+    const port = freshnessWorkerPort(worker);
+    const active = freshnessSourceMap();
+    const formats = [
+      ["markdown", "md"], ["text", "txt"], ["base", "base"], ["canvas", "canvas"],
+      ["docx", "docx"], ["pdf", "pdf"], ["excalidraw", "excalidraw"], ["excel", "xlsm"], ["html", "html"],
+    ];
+    expect(formats.map(([format]) => format).sort()).toEqual([...SOURCE_FORMATS].sort());
+    const pathsFor = (root) => formats.map(([format, extension]) => `${root}/nested/${format}.${extension}`).sort();
+    const populate = (root, term, emit = true) => {
+      for (const [format, extension] of formats) {
+        const path = `${root}/nested/${format}.${extension}`;
+        active.records.set(path, freshnessFormatBytes(format, term));
+        if (emit) active.emit({ kind: "upsert", path });
+      }
+    };
+    const searchPaths = async (query) => {
+      const result = await port.call({ operation: "search", query, limit: 20 });
+      return [...new Set(result.hits.map((hit) => hit.path))].sort();
+    };
+    const statuses = [];
+    const failures = [];
+    let generation = 0;
+    const controller = new InPluginIndexController({
+      source: active, worker: port, nextGeneration: () => `freshness-${++generation}`,
+      enabledSourceFormats: [...SOURCE_FORMATS],
+      limits: { maxStableReadAttempts: 1 },
+      onStatus: (entry) => statuses.push(entry), onFailure: (error) => failures.push(error),
+    });
+    try {
+      controller.start();
+      await controller.whenIdle();
+      populate("grove", "bloomtoken");
+      active.records.set("ledger.md", Buffer.from("garden ledger"));
+      active.emit({ kind: "upsert", path: "ledger.md" });
+      await controller.whenIdle();
+      expect(await searchPaths("bloomtoken")).toEqual(pathsFor("grove"));
+
+      for (const path of pathsFor("grove")) active.records.delete(path);
+      populate("orchard", "bloomtoken", false);
+      active.failing.add("ledger.md");
+      active.emit({ kind: "rescan" });
+      await controller.whenIdle();
+      expect(statuses.at(-1)).toMatchObject({ stage: "degraded", dirty: true, searchable: true });
+      expect(await searchPaths("bloomtoken")).toEqual(pathsFor("grove"));
+      active.failing.clear();
+      active.emit({ kind: "upsert", path: "ledger.md" });
+      await controller.whenIdle();
+      expect(await searchPaths("bloomtoken")).toEqual(pathsFor("orchard"));
+      expect(statuses.at(-1)).toMatchObject({ stage: "ready", dirty: false, unreadableSources: 0 });
+
+      // Per-file removal/recreation, all formats through actual raw extraction.
+      for (const path of pathsFor("orchard")) {
+        active.records.delete(path);
+        active.emit({ kind: "remove", path });
+      }
+      await controller.whenIdle();
+      expect(await searchPaths("bloomtoken")).toEqual([]);
+      populate("orchard", "harvesttoken");
+      await controller.whenIdle();
+      expect(await searchPaths("harvesttoken")).toEqual(pathsFor("orchard"));
+      expect(await searchPaths("bloomtoken")).toEqual([]);
+
+      // Supported -> unsupported -> supported admission, retaining raw text.
+      const supported = "orchard/nested/text.txt";
+      const unsupported = "orchard/nested/text.png";
+      const bytes = active.records.get(supported);
+      active.records.delete(supported);
+      active.records.set(unsupported, bytes);
+      active.emit({ kind: "remove", path: supported });
+      await controller.whenIdle();
+      expect(await searchPaths("harvesttoken")).toEqual(pathsFor("orchard").filter((path) => path !== supported));
+      active.records.delete(unsupported);
+      active.records.set(supported, bytes);
+      active.emit({ kind: "upsert", path: supported });
+      await controller.whenIdle();
+      expect(await searchPaths("harvesttoken")).toEqual(pathsFor("orchard"));
+
+      for (const path of pathsFor("orchard")) active.records.delete(path);
+      populate("meadow", "harvesttoken", false);
+      active.emit({ kind: "rescan" });
+      await controller.whenIdle();
+      expect(await searchPaths("harvesttoken")).toEqual(pathsFor("meadow"));
+      for (const path of pathsFor("meadow")) active.records.delete(path);
+      active.emit({ kind: "rescan" });
+      await controller.whenIdle();
+      expect(await searchPaths("harvesttoken")).toEqual([]);
+      expect(port.maximumStaging).toBe(1);
+      expect(failures).toEqual([]);
+    } finally {
+      controller.dispose();
+      await controller.whenDisposed();
+      try { await port.call({ operation: "dispose" }); } finally { await worker.terminate(); }
+    }
+  }, 120_000);
+
   it("initializes both WASM runtimes and publishes only complete generations", async () => {
     const worker = new Worker(nodeWorkerSource(workerSource), { eval: true });
     try {
@@ -1999,9 +2222,10 @@ describe("exact generated production Worker", () => {
         ok: true,
         result: {
           rustAbiVersion: 3,
-          sourceSchemaVersion: 9,
-          querySchemaVersion: 7,
-          matchPlanSchemaVersion: 6,
+          sourceSchemaVersion: 11,
+          querySchemaVersion: 12,
+          matchPlanSchemaVersion: 11,
+          rankSchemaVersion: 2,
           sqliteVersion: "3.53.0",
           fts5Enabled: 1,
         },
@@ -2056,6 +2280,18 @@ describe("exact generated production Worker", () => {
             state: "exhausted",
             candidate_count: 1,
             candidate_limit: 512,
+          },
+          source_generation: {
+            documents: 1,
+            chunks: 1,
+            zero_chunk_sources: 0,
+          },
+          lexical_execution: {
+            schema_version: 1,
+            disposition: "ready",
+            unique_candidate_count: 1,
+            returned_count: 1,
+            retained_candidate_truncation_count: 0,
           },
         },
       });
@@ -2151,11 +2387,13 @@ describe("exact generated production Worker", () => {
       expect(gallery.result.hits[0].excerpt.length).toBeGreaterThan(0);
       expect(gallery.result.hits[0].excerpt.length).toBeLessThanOrEqual(240);
 
-      await expect(request(worker, {
+      const configuration = await request(worker, {
         id: 6, operation: "search", query: "file.inFolder", limit: 20,
-      })).resolves.toMatchObject({
-        ok: true,
-        result: { hits: [{ path: "project-dashboard.base", locator: null }] },
+      });
+      expect(configuration).toMatchObject({ ok: true });
+      expect(configuration.result.hits[0]).toMatchObject({
+        path: "project-dashboard.base",
+        locator: null,
       });
       await expect(request(worker, { id: 7, operation: "status" })).resolves.toMatchObject({
         ok: true,
@@ -2171,6 +2409,87 @@ describe("exact generated production Worker", () => {
           },
         },
       });
+    } finally {
+      await worker.terminate();
+    }
+  }, 120_000);
+
+  it("projects HTML canonical title, primary text, and latent text through the generated Worker", async () => {
+    const html = [
+      "<!doctype html><html><head>",
+      "<title>Canonical Portal</title>",
+      "<meta name=\"description\" content=\"latentsummarytoken\">",
+      "</head><body>",
+      "<h1>Reader heading</h1><p>readerbodytoken</p>",
+      "<nav>chrometoken RFC-HTML-9001</nav>",
+      "</body></html>",
+    ].join("");
+    const worker = new Worker(nodeWorkerSource(workerSource), { eval: true });
+    try {
+      await request(worker, { id: 1, operation: "initialize", vault_id: "active-vault" });
+      await request(worker, { id: 2, operation: "begin_build", generation: "html-parity" });
+      await expect(request(worker, {
+        id: 3,
+        operation: "add_source_batch",
+        generation: "html-parity",
+        sources: [sourceWithFormat("site/index.htm", "html", html)],
+      })).resolves.toMatchObject({
+        ok: true,
+        result: {
+          documents: 1,
+          source_format_counts: { html: { "indexed-complete": 1 } },
+        },
+      });
+      await request(worker, { id: 4, operation: "commit_build", generation: "html-parity" });
+
+      for (const [id, query] of [
+        [5, "canonical portal"],
+        [6, "readerbodytoken"],
+        [7, "latentsummarytoken"],
+        [8, "chrometoken"],
+      ]) {
+        const response = await request(worker, { id, operation: "search", query, limit: 20 });
+        expect(response).toMatchObject({
+          ok: true,
+          result: { generation: "html-parity" },
+        });
+        expect(response.result.hits.length).toBeGreaterThan(0);
+        expect(response.result.hits.every((hit) =>
+          hit.path === "site/index.htm"
+          && hit.format === "html"
+          && hit.locator === null
+          && hit.frontmatter.title === "Canonical Portal")).toBe(true);
+      }
+
+      const exported = await request(worker, {
+        id: 9,
+        operation: "export_generation",
+        generation: "html-parity",
+        cache_identity: CACHE_IDENTITY,
+      });
+      const db = await openExportedImage(exported.result.bytes);
+      try {
+        expect(db.selectValue(
+          "SELECT title_text FROM sources WHERE path = 'site/index.htm'",
+        )).toBe("Canonical Portal");
+        expect(db.selectValue(
+          "SELECT count(*) FROM source_properties AS p JOIN sources AS s ON s.source_key = p.source_key WHERE s.path = 'site/index.htm'",
+        )).toBe(0);
+        expect(db.selectValue(
+          "SELECT count(*) FROM chunks AS c JOIN sources AS s ON s.source_key = c.source_key WHERE s.path = 'site/index.htm' AND c.locator_json IS NOT NULL",
+        )).toBe(0);
+        expect(db.selectValue(
+          "SELECT count(*) FROM chunks AS c JOIN sources AS s ON s.source_key = c.source_key WHERE s.path = 'site/index.htm' AND instr(c.content, 'Canonical Portal') > 0",
+        )).toBe(0);
+        const latentRows = db.selectObjects(
+          "SELECT c.heading_text, c.identifiers_json FROM chunks AS c JOIN sources AS s ON s.source_key = c.source_key WHERE s.path = 'site/index.htm' AND (instr(c.content, 'latentsummarytoken') > 0 OR instr(c.content, 'chrometoken') > 0)",
+        );
+        expect(latentRows.length).toBeGreaterThan(0);
+        expect(latentRows.every((row) => row.heading_text === "" && row.identifiers_json === "[]"))
+          .toBe(true);
+      } finally {
+        db.close();
+      }
     } finally {
       await worker.terminate();
     }
@@ -2309,14 +2628,17 @@ describe("exact generated production Worker", () => {
           ok: true,
           result: { generation: "canvas-restored", documents: 3, chunks: 13 },
         });
-        await expect(request(restoredWorker, {
+        const restoredSearch = await request(restoredWorker, {
           id: 3, operation: "search", query: "Research Cluster", limit: 20,
-        })).resolves.toMatchObject({
+        });
+        expect(restoredSearch).toMatchObject({
           ok: true,
-          result: {
-            generation: "canvas-restored",
-            hits: [{ path: "research-board.canvas", format: "canvas", locator: null }],
-          },
+          result: { generation: "canvas-restored" },
+        });
+        expect(restoredSearch.result.hits[0]).toMatchObject({
+          path: "research-board.canvas",
+          format: "canvas",
+          locator: null,
         });
       } finally {
         await restoredWorker.terminate();
@@ -2556,6 +2878,68 @@ describe("exact generated production Worker", () => {
     }
   }, 120_000);
 
+  it("bounds unrepresentable heading navigation after fresh and restored production search", async () => {
+    const heading = "h".repeat(1_025);
+    const worker = new Worker(nodeWorkerSource(workerSource), { eval: true });
+    let envelope;
+    try {
+      await buildActiveGeneration(worker, {
+        generation: "heading-bounds",
+        path: "neutral-heading.md",
+        text: `# ${heading}\ncedarlight body`,
+      });
+      await expect(request(worker, {
+        id: 5, operation: "search", query: "cedarlight", limit: 20,
+      })).resolves.toMatchObject({
+        ok: true,
+        result: {
+          generation: "heading-bounds",
+          hits: [{ path: "neutral-heading.md", heading_path: [] }],
+        },
+      });
+      const exported = await request(worker, {
+        id: 6,
+        operation: "export_generation",
+        generation: "heading-bounds",
+        cache_identity: CACHE_IDENTITY,
+      });
+      expect(exported).toMatchObject({ ok: true });
+      envelope = exported.result;
+    } finally {
+      await worker.terminate();
+    }
+
+    const durable = await openExportedImage(envelope.bytes);
+    try {
+      expect(durable.selectValue("SELECT heading_path_json FROM chunks LIMIT 1"))
+        .toBe(JSON.stringify([heading]));
+    } finally {
+      durable.close();
+    }
+
+    const restoredWorker = new Worker(nodeWorkerSource(workerSource), { eval: true });
+    try {
+      await request(restoredWorker, {
+        id: 1,
+        operation: "initialize",
+        vault_id: "active-vault",
+      });
+      await expect(request(restoredWorker, restoreFromExport(envelope, { id: 2 })))
+        .resolves.toMatchObject({ ok: true });
+      await expect(request(restoredWorker, {
+        id: 3, operation: "search", query: "cedarlight", limit: 20,
+      })).resolves.toMatchObject({
+        ok: true,
+        result: {
+          generation: "heading-bounds",
+          hits: [{ path: "neutral-heading.md", heading_path: [] }],
+        },
+      });
+    } finally {
+      await restoredWorker.terminate();
+    }
+  }, 120_000);
+
   it("names why a search failed without leaking what threw", async () => {
     // A query failure used to collapse into one catch-all code with the thrown
     // value discarded, so a sanitized report could not say anything about its
@@ -2717,6 +3101,94 @@ describe("exact generated production Worker", () => {
     }
   }, 120_000);
 
+  it("refuses malformed or noncanonical Rust-declared prefix probe fields", async () => {
+    const needle = "function isPreparedQuery(value) {";
+    const mutations = [
+      'probe.prefix_fields = ["title"];',
+      "delete probe.prefix_fields;",
+      'probe.prefix_fields = ["content", "content"];',
+      'probe.prefix_fields = ["content_identifiers"];',
+      'probe.unexpected_field = "content";',
+    ];
+    for (const [index, mutation] of mutations.entries()) {
+      const injected = guardWorkerSource.replace(
+        needle,
+        `${needle}\n  if (value?.plan?.query === "in:body ember cobalt marker") { const probe = value.probes?.find((candidate) => candidate.prefix_pattern !== null); if (probe) { ${mutation} } }`,
+      );
+      expect(injected).not.toBe(guardWorkerSource);
+      const worker = new Worker(nodeWorkerSource(injected), { eval: true });
+      try {
+        await buildActiveGeneration(worker, {
+          generation: `prefix-field-validator-${index}`,
+          path: "body-scope.md",
+          text: "ember cobalt marker",
+        });
+        await expect(request(worker, {
+          id: 5,
+          operation: "search",
+          query: "in:body ember cobalt marker",
+          limit: 20,
+        })).resolves.toMatchObject({ ok: false, error: { code: "invalid_query_plan" } });
+      } finally {
+        await worker.terminate();
+      }
+    }
+  }, 120_000);
+
+  it("rejects stale query and FTS5 execution schemas at their exact boundaries", async () => {
+    const cases = [{
+      query: "schemaqueryprobe",
+      needle: "function isPreparedQuery(value) {",
+      mutation: "value.plan.schema_version = 11;",
+    }, {
+      query: "schemaexecutionprobe",
+      needle: "function isFinalizedQuery(value) {",
+      mutation: "value.execution_plan.schema_version = 10;",
+    }];
+    for (const testCase of cases) {
+      const injected = guardWorkerSource.replace(
+        testCase.needle,
+        `${testCase.needle}\n  if (value?.plan?.query === "${testCase.query}") ${testCase.mutation}`,
+      );
+      expect(injected).not.toBe(guardWorkerSource);
+      const worker = new Worker(nodeWorkerSource(injected), { eval: true });
+      try {
+        await buildActiveGeneration(worker, {
+          generation: `stale-${testCase.query}`,
+          path: `${testCase.query}.md`,
+          text: testCase.query,
+        });
+        await expect(request(worker, {
+          id: 5, operation: "search", query: testCase.query, limit: 20,
+        })).resolves.toMatchObject({ ok: false, error: { code: "invalid_query_plan" } });
+      } finally {
+        await worker.terminate();
+      }
+    }
+  }, 120_000);
+
+  it("rejects stale lexical-v2 rank schema at the Rust boundary", async () => {
+    const needle = "function finalizeLexicalV2RankWithRust(input) {";
+    const injected = guardWorkerSource.replace(
+      needle,
+      `${needle}\n  input.schema_version = 1;`,
+    );
+    expect(injected).not.toBe(guardWorkerSource);
+    const worker = new Worker(nodeWorkerSource(injected), { eval: true });
+    try {
+      await buildActiveGeneration(worker, {
+        generation: "stale-rank-schema",
+        path: "rank-schema.md",
+        text: "zorb quarry",
+      });
+      await expect(request(worker, {
+        id: 5, operation: "search", query: "zorb quarry", limit: 20,
+      })).resolves.toMatchObject({ ok: false, error: { code: "invalid_query_plan" } });
+    } finally {
+      await worker.terminate();
+    }
+  }, 120_000);
+
   it("refuses a finalized execution plan corrupted across the exact validator boundary", async () => {
     const needle = "function isFinalizedQuery(value) {";
     const injected = guardWorkerSource.replace(
@@ -2795,6 +3267,35 @@ describe("exact generated production Worker", () => {
       await request(worker, { id: 4, operation: "commit_build", generation: "prefix-pair" });
       await expect(request(worker, {
         id: 5, operation: "search", query: "orchard adop", limit: 8,
+      })).resolves.toMatchObject({ ok: false, error: { code: "invalid_query_plan" } });
+    } finally {
+      await worker.terminate();
+    }
+  }, 120_000);
+
+  it("refuses drift between canonical prefix and partial term subsets", async () => {
+    const needle = "function isFinalizedQuery(value) {";
+    const injected = guardWorkerSource.replace(
+      needle,
+      `${needle}\n  if (value?.plan?.query === "zorb quar lattice") { const partial = value.plan.evidence_stages.find((stage) => stage.kind === "partial_coverage"); if (partial?.prefix_term_indexes?.length > 0) { const moved = partial.prefix_term_indexes.pop(); partial.required_term_indexes = [...partial.required_term_indexes, moved].sort((left, right) => left - right); } }`,
+    );
+    expect(injected).not.toBe(guardWorkerSource);
+    const worker = new Worker(nodeWorkerSource(injected), { eval: true });
+    try {
+      await request(worker, { id: 1, operation: "initialize", vault_id: "active-vault" });
+      await request(worker, { id: 2, operation: "begin_build", generation: "prefix-subsets" });
+      await request(worker, {
+        id: 3,
+        operation: "add_source_batch",
+        generation: "prefix-subsets",
+        sources: [
+          source("complete.md", "# Complete\nzorb quar lattice"),
+          source("target.md", "---\ntitle: Zorbification Quarries\n---\nSynthetic target"),
+        ],
+      });
+      await request(worker, { id: 4, operation: "commit_build", generation: "prefix-subsets" });
+      await expect(request(worker, {
+        id: 5, operation: "search", query: "zorb quar lattice", limit: 20,
       })).resolves.toMatchObject({ ok: false, error: { code: "invalid_query_plan" } });
     } finally {
       await worker.terminate();
@@ -2895,6 +3396,50 @@ describe("exact generated production Worker", () => {
         },
       });
       expect(JSON.stringify(rejected)).not.toMatch(/SELECT|secret_path|executionprobe/u);
+    } finally {
+      await worker.terminate();
+    }
+  }, 120_000);
+
+  it("keeps successful search results when only private trace stages are invalid", async () => {
+    const needle = "const finishedTrace = active.index.finishInternalLexicalTrace(trace);";
+    const injected = guardWorkerSource.replace(
+      needle,
+      `if (query === "stageguard" && trace.stages[0]) trace.stages[0].candidate_count = ${MAX_LEXICAL_OBSERVATION_COUNT + 1};\n    ${needle}`,
+    );
+    expect(injected).not.toBe(guardWorkerSource);
+    const worker = new Worker(nodeWorkerSource(injected), { eval: true });
+    try {
+      await buildActiveGeneration(worker, {
+        generation: "trace-fallback",
+        path: "trace-fallback.md",
+        text: "stageguard",
+      });
+      const response = await request(worker, {
+        id: 5,
+        operation: "search",
+        query: "stageguard",
+        limit: 20,
+      });
+
+      expect(response).toMatchObject({
+        ok: true,
+        result: {
+          hits: [{ path: "trace-fallback.md" }],
+          candidate_window: {
+            state: "exhausted",
+            candidate_count: 1,
+            candidate_limit: 512,
+          },
+          lexical_execution: {
+            observation_count: 2,
+            duplicate_observation_count: 1,
+            unique_candidate_count: 1,
+            returned_count: 1,
+          },
+        },
+      });
+      expect(isWorkerResponse(response)).toBe(true);
     } finally {
       await worker.terminate();
     }
@@ -3780,6 +4325,52 @@ describe("exact generated production Worker", () => {
         ok: false,
         error: { code: "invalid_request" },
       });
+    } finally {
+      await worker.terminate();
+    }
+  }, 120_000);
+});
+
+describe("Worker progress notices", () => {
+  it("reports each boot step and each prepared source before responding, never after", async () => {
+    const worker = new Worker(nodeWorkerSource(workerSource), { eval: true });
+    const messages = [];
+    worker.on("message", (message) => messages.push(message));
+    try {
+      await request(worker, { id: 1, operation: "initialize", vault_id: "active-vault" });
+      await request(worker, { id: 2, operation: "begin_build", generation: "g1" });
+      await expect(request(worker, {
+        id: 3,
+        operation: "add_source_batch",
+        generation: "g1",
+        sources: [
+          source("alpha.md", "first synthetic note"),
+          source("beta.md", "second synthetic note"),
+          source("gamma.md", "third synthetic note"),
+        ],
+      })).resolves.toMatchObject({ ok: true, result: { documents: 3 } });
+      await request(worker, { id: 4, operation: "dispose" });
+
+      const notices = messages.filter((message) => message?.kind === "progress");
+      for (const notice of notices) expect(isWorkerProgressNotice(notice)).toBe(true);
+      // Every notice precedes the response it belongs to: the host refuses a
+      // notice for a request that has already settled.
+      for (const notice of notices) {
+        const noticeAt = messages.indexOf(notice);
+        const responseAt = messages.findIndex((message) => message?.id === notice.request_id);
+        expect(responseAt).toBeGreaterThan(noticeAt);
+      }
+      const forRequest = (id, operation) => notices.filter((notice) => (
+        notice.request_id === id && notice.operation === operation
+      )).length;
+      // Five boot steps report as they complete, so a slow boot is not silent.
+      expect(forRequest(1, "initialize")).toBeGreaterThanOrEqual(5);
+      expect(forRequest(2, "begin_build")).toBe(0);
+      // One notice per prepared source, plus one for the index write.
+      expect(forRequest(3, "add_source_batch")).toBeGreaterThanOrEqual(4);
+      expect(forRequest(4, "dispose")).toBe(0);
+      // A notice carries no source identity.
+      expect(JSON.stringify(notices)).not.toMatch(/alpha|beta|gamma|synthetic/u);
     } finally {
       await worker.terminate();
     }

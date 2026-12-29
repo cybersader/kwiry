@@ -60,9 +60,9 @@ Native installers and packages are still planned. See [`docs/setup.md`](docs/set
 - Query modal, result rendering, status indication, and explicit lexical, semantic, and hybrid selection.
 - The token is read on demand and never persisted by the plugin.
 
-### D5B — no-daemon in-plugin lexical host — Published in beta.15; owner field acceptance pending
+### D5B — no-daemon in-plugin lexical host — Published; owner field acceptance pending
 
-- Beta.15 publishes the explicit **In-plugin · Lexical** profile alongside **Daemon** for desktops where policy or device constraints prohibit a native daemon. The in-plugin profile searches the active vault across the supported extractor set, with Excel disabled by default.
+- The explicit **In-plugin · Lexical** profile is published alongside **Daemon** for desktops where policy or device constraints prohibit a native daemon. It searches the active vault across Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`). HTML is enabled by default; PDF and Excel are the only default-off formats.
 - The first path proved thread-free fresh Tantivy indexes can run in WASM, but Tantivy 0.26.1's normal `IndexWriter` failed while spawning its segment-updater thread. The hard gate stopped before a fork or production integration.
 - The isolated official SQLite FTS5-WASM Gate 1 passed: the pinned runtime, FTS5 behavior, external-content synchronization, weighted BM25, query/excerpt behavior, transactional source replacement, rollback, integrity, and repeated close lifecycle were verified.
 - The separate one-file compatibility probe now passes automated packaging, protocol, real-Worker, privacy, corruption, deterministic-build, and 25-cycle lifecycle checks. CI enforces the Gate 1 baseline plus Gate 2 checks on Node 22 and 24. See [`bench/fts5-wasm-obsidian-probe/README.md`](bench/fts5-wasm-obsidian-probe/README.md).
@@ -74,13 +74,14 @@ Native installers and packages are still planned. See [`docs/setup.md`](docs/set
 
 See the historical Tantivy evidence in [`bench/tantivy-wasm/README.md`](bench/tantivy-wasm/README.md) and the selected sequence in [`docs/design/obsidian-lite.md`](docs/design/obsidian-lite.md).
 
-### D5C — relevance signals and configuration — Property projection published; ranking acceptance pending
+### D5C — relevance signals and configuration — Lexical-v2 field policy accepted for beta.27
 
-- Beta.15 publishes open recursive typed Obsidian properties/frontmatter as disposable derived state in native Tantivy and in-plugin SQLite.
-- Ordinary lexical search does not yet use the property bag for eligibility or scoring.
-- Future ranking policy is intended to remain bounded and outside note-authored metadata, but its configuration ownership, scopes/rules, field weights, hierarchy semantics, exclusions, and named-profile contract remain unresolved pending explicit semantics, deterministic limits, judged evidence, and owner review.
-- Open-default projection does not authorize unrestricted search or ranking exposure of private metadata. Any result-order change, profile/default, rule grammar, privacy boundary, evidence/explanation envelope, or degradation behavior remains separately owner-reviewed.
-- Query-assistance status is split: zero-result copy is implemented; field scopes remain conditionally authorized and design-gated; typo assistance remains prototype-only pending performance and limitation evidence.
+- Beta.15 publishes open recursive typed Obsidian properties/frontmatter as disposable derived state in native Tantivy and in-plugin SQLite. The property bag remains excluded from ordinary lexical eligibility and scoring.
+- The owner-approved 2026-08-24 amendment admits `lexical-v2` as the default desktop, in-plugin, and OpenClast lexical profile, with shared-Rust field-coherent text proofs, bounded cross-lane collection, and judged source-identity-over-body ordering. `lexical-v1` remains an explicit compatibility identity.
+- Beta.27 admits one strict leading `in:<field>` scope and one fixed leading `><field>` emphasis over the closed fields `name`, `filename`, `title`, `alias`, `heading`, `tag`, and `body`. The versioned profile owns the internal fixed values; arbitrary numeric boosts and sliders remain excluded.
+- Lexical accepts scope and emphasis. Hybrid accepts emphasis on its lexical leg and embeds stripped query text, but rejects strict scope. Semantic-only rejects lexical controls. Unsupported combinations fail explicitly without fallback.
+- Open-default property projection does not authorize unrestricted search or ranking exposure of private metadata. Recency, properties, hierarchy, path, format, source-specific mappings, broader profile configuration, explanation envelopes, and any ability for metadata to cross lexical-v2 text-evidence bands remain unresolved and separately owner-reviewed.
+- Query-assistance status remains split: zero-result copy and the beta.27 field controls are accepted; typo assistance remains prototype-only pending performance and limitation evidence.
 
 ### D5D — daily-drive acceptance and distribution — Grouped UX published; acceptance pending
 
@@ -90,6 +91,12 @@ See the historical Tantivy evidence in [`bench/tantivy-wasm/README.md`](bench/ta
 See [`docs/roadmap/desktop-obsidian.md`](docs/roadmap/desktop-obsidian.md), [`docs/design/obsidian-lite.md`](docs/design/obsidian-lite.md), and [`clients/obsidian/README.md`](clients/obsidian/README.md).
 
 D5B is independent of IG-1 acceptance. Gates 1–4 are owner-accepted GO, and beta.15 publishes the Gate 5 lifecycle plus the owner-authorized durable warm start. Publication does not close owner field, performance, daily-drive, ranking, or distribution acceptance. IG-2 remains the next governed capability lane after IG-1 acceptance; shared durability/indexing work may proceed first because it does not widen enterprise authorization or modes.
+
+### D5E — Obsidian mobile app as a client of host search — Implemented, review pending
+
+- The plugin loads in the Obsidian mobile app without Node or Electron and searches only through a host. It never builds an index on a phone, whatever backend was saved on a desktop.
+- Mobile search needs a sync plugin in the app that offers host search. No such provider is available yet, so nobody can search from the mobile app today.
+- Verified with made-up notes only. A real phone test and the provider remain open. See [issue #179](https://github.com/cybersader/kwiry/issues/179) and [`clients/obsidian/README.md`](clients/obsidian/README.md#obsidian-mobile-app).
 
 ## Identity-governed enterprise retrieval
 
@@ -103,15 +110,21 @@ D5B is independent of IG-1 acceptance. Gates 1–4 are owner-accepted GO, and be
 
 The binding rules are in [`CONTRACT.md`](CONTRACT.md).
 
-### IG-1 — governed lexical OpenClast gateway — Kwiry enforcement implemented; companion integration pending
+### IG-1 — governed lexical OpenClast gateway — Foundation owner-accepted (2026-11-17); production enablement not yet authorized
+
+2026-11-21: The owner authorized a synthetic-notes pilot of governed search with platform-side verification of every result; real workspaces remain on the platform’s built-in search.
 
 - The committed Kwiry checkpoint verifies short-lived lexical-only capabilities, opens only request-authorized resource partitions, and computes BM25 statistics only from those partitions.
 - The companion OpenClast gateway must resolve live grants on every request, mint capabilities with a separate search key, and keep the internal capability and Kwiry address server-side.
-- Full IG-1 implementation and owner review remain pending until the companion OpenClast changes and real two-user/two-room witness are committed and verified together.
+- The synthetic two-user/two-room connected witness passed against OpenClast's engine-neutral search seam: live per-call scope, authorized-only partition access proved by an internal observer (absent from shipped builds), authorized-only BM25 equal to physical baselines, named provider errors with no fallback, credential privacy, and identical behavior between shipped and observer builds.
+- Room lifecycle is covered: explicitly enrolled random opaque room IDs, automatic audited retirement on room removal or replacement for every enrolled provider, fresh IDs on recreation with no inherited index, and a fail-closed migration from the earlier layout that never reactivates a retired room.
+- A signed resource without a searchable partition refuses the whole request (`503 resource_unavailable`), never a partial answer.
+- The owner accepted the foundation on 2026-11-17, conditional on OpenClast's resource identity being an engine-neutral primitive rather than Kwiry-specific wiring; that condition was verified. This acceptance does not authorize production enablement, real-content indexing, or in-flight revocation guarantees.
+- Follow-up: Kwiry's governed host profile is named `openclast`; it is a generic governed profile with OpenClast as its first issuer and should be renamed compatibly.
 
 See [`docs/openclast-ig1.md`](docs/openclast-ig1.md).
 
-### IG-2 — governed semantic and hybrid retrieval — Planned next
+### IG-2 — governed semantic and hybrid retrieval — Next; planning with OpenClast
 
 - Authorized vector candidate generation through physical partitions or an equivalently strong mandatory rowset boundary.
 - Authorized-only semantic ranking and hybrid fusion.
@@ -178,9 +191,9 @@ These tracks continue across the numbered gates:
 
 The D5B Tantivy-WASM checkpoint completed as a technical **NO-GO** for the normal incremental writer. The owner then selected official FTS5-WASM: Gate 1 is verified GO, the owner accepted the isolated one-file installed Obsidian/frozen-BRAT Gate 2 as GO, portable Rust Gate 3 is owner-accepted GO, and backend-neutral production integration Gate 4 is owner-accepted GO after the complete automated and installed disposable-vault witness. This remains independent of the OpenClast profile.
 
-The current enterprise owner checkpoint remains the **IG-1 foundation**. Acceptance means the enterprise lexical authorization model is suitable as the base for governed semantic/hybrid and read-only MCP work; it does **not** mean lexical-only enterprise search is the end state.
+The **IG-1 foundation** was owner-accepted on 2026-11-17. Acceptance means the enterprise lexical authorization model is suitable as the base for governed semantic/hybrid and read-only MCP work; it does **not** mean lexical-only enterprise search is the end state.
 
-Before beginning the next governed enterprise gate, confirm:
+The acceptance confirmed:
 
 1. the OpenClast/Kwiry authority split and exact resource model remain correct;
 2. request-authorized partition opening and authorized-only BM25 satisfy the intended security oracle;

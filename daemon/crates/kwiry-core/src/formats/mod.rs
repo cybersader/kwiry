@@ -5,6 +5,7 @@ mod canvas;
 mod docx;
 mod excalidraw;
 pub(crate) mod excel;
+mod html;
 mod markdown;
 mod ooxml;
 mod pdf;
@@ -13,10 +14,12 @@ mod text;
 use crate::extract::{ExtractedSource, ExtractionError, ExtractionNotice};
 use crate::format::SourceFormat;
 
+#[cfg(feature = "native")]
+pub(crate) use markdown::section_usage;
+
 #[cfg(feature = "internal-docx-extractor")]
 pub use docx::{
-    ContentRole, DocxCandidate, DocxProperties, ExtractionScope, SemanticSection,
-    extract_candidate_outcome,
+    DocxCandidate, DocxProperties, ExtractionScope, SemanticSection, extract_candidate_outcome,
 };
 
 #[cfg(feature = "internal-excel-extractor")]
@@ -53,6 +56,7 @@ pub fn extract_source(
         SourceFormat::Docx => Ok(docx::extract(bytes)),
         SourceFormat::Pdf => Ok(pdf::extract(bytes)),
         SourceFormat::Excel => Ok(excel::extract(bytes)),
+        SourceFormat::Html => html::extract(bytes),
     }
 }
 

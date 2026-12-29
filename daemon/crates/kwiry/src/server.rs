@@ -1,3 +1,5 @@
+mod live_check;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -10,32 +12,42 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 
 use kwiry_core::{
     ApiErrorEnvelope, ApiSearchRequest, ApiSearchResponse, Config, ConnectionDescriptor,
     DaemonState, DaemonStatus, DataRoot, HealthResponse, HostProfile, IndexFreshness,
-    IndexFreshnessBasis, IndexFreshnessState, IndexManager, Manifest, ManifestFileOutcome,
-    ModelStatus, Paths, Principal, ReconcileScope, Scope, SearchMode, SearchRuntime, VaultStatus,
-    bootstrap_desktop, build_index, load_config, write_connection_descriptor,
+    IndexFreshnessBasis, IndexFreshnessState, IndexManager, LexicalMatchQuality, Manifest,
+    ManifestFileOutcome, ModelStatus, Paths, Principal, ReconcileScope, Scope, SearchMode,
+    SearchRuntime, VaultStatus, bootstrap_desktop, build_index, load_config_for_paths,
+    probe_openclast_ingestion, write_connection_descriptor,
 };
 
 use crate::auth::{AuthState, require_auth};
-use crate::capability::CapabilityVerifier;
+use crate::capability::{CapabilityVerifier, ROOM_FORMAT};
 use crate::logging::Redacted;
 use crate::runtime::{ManagerHandle, spawn_manager};
-use crate::watcher::spawn_watcher;
+use crate::watcher::{ConfigGate, spawn_watcher};
 
 const INDEX_FRESHNESS_HEADER: &str = "x-kwiry-index-freshness";
 const GENERATION_HEADER: &str = "x-kwiry-generation";
+const LEXICAL_PROFILE_HEADER: &str = "x-kwiry-lexical-profile";
+const LEXICAL_MATCH_QUALITY_HEADER: &str = "x-kwiry-lexical-match-quality";
+const FIELD_SCOPE_HEADER: &str = "x-kwiry-field-scope";
+const FIELD_EMPHASIS_HEADER: &str = "x-kwiry-field-emphasis";
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    /// Present only on the dedicated listener. Reload failures close the gate.
+    live_gate: Option<Arc<ConfigGate>>,
     profile: HostProfile,
     runtime: SearchRuntime,
     status: Arc<RwLock<DaemonStatus>>,
+    /// The lifecycle holder's gate, when a holder is configured. Searches
+    /// stop the moment the holder fail-stops (H.45). The full per-resource
+    /// gate is not consulted yet (`HOLDINGS_SERVING_IMPLEMENTED` is false).
+    holder_gate: Option<kwiry_holdings::gate::ServingGate>,
 }
 
 enum StartupIdentity {
@@ -48,14 +60,33 @@ pub(crate) async fn serve(
     bind_override: Option<String>,
     semantic: bool,
 ) -> Result<()> {
-    let _logging = crate::logging::init(&paths.logs_dir())?;
+    let initial_config = load_config_for_paths(&paths)?;
+    if initial_config.server.profile_required {
+        // Even an unexpected dependency panic must not print private diagnostics.
+        crate::private_panic_hook();
+        return serve_configured(paths, bind_override, semantic, initial_config)
+            .await
+            .map_err(|_| anyhow!("the private search service could not start or continue"));
+    }
+    serve_configured(paths, bind_override, semantic, initial_config).await
+}
+
+async fn serve_configured(
+    paths: Paths,
+    bind_override: Option<String>,
+    semantic: bool,
+    initial_config: Config,
+) -> Result<()> {
+    let profile = initial_config.server.profile;
+    if profile == HostProfile::OpenClast {
+        probe_openclast_ingestion(&paths.data_dir, &initial_config.vaults)?;
+    }
+    let _logging = crate::logging::init(&paths.logs_dir(), initial_config.server.profile_required)?;
     tracing::info!(
         config = %paths.config.display(),
         data_dir = %paths.data_dir.display(),
         "starting kwiry daemon"
     );
-    let initial_config = load_config(&paths.config)?;
-    let profile = initial_config.server.profile;
     let (config, auth, identity) = match profile {
         HostProfile::Desktop => {
             let bootstrap = bootstrap_desktop(&paths)?;
@@ -81,8 +112,8 @@ pub(crate) async fn serve(
             let auth_config = initial_config.auth.openclast.as_ref().ok_or_else(|| {
                 anyhow!("openclast profile requires auth.openclast configuration")
             })?;
-            let verifier =
-                CapabilityVerifier::load(auth_config).map_err(|message| anyhow!(message))?;
+            let verifier = CapabilityVerifier::load(auth_config, &paths.data_dir)
+                .map_err(|message| anyhow!(message))?;
             (
                 initial_config,
                 AuthState::openclast(verifier),
@@ -99,17 +130,38 @@ pub(crate) async fn serve(
             "kwiry desktop profile accepts loopback bind addresses only: {address}"
         ));
     }
+    if config.server.profile_required
+        && (!address.ip().is_loopback()
+            || !matches!(ROOM_FORMAT, kwiry_core::OpenClastRoomFormat::Closed))
+    {
+        return Err(anyhow!(
+            "profile-required service needs a closed room-v1 build and isolated loopback"
+        ));
+    }
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("failed to bind {address}"))?;
 
-    let data_root = DataRoot::new(&paths.data_dir);
+    // A configured holder must admit the as-found data root before index
+    // preparation can remove staging or otherwise change that evidence.
+    let (holder, discarded) = match config.holder.clone() {
+        Some(settings) => {
+            let (holder, discarded) = crate::holdings::driver::HolderService::spawn(
+                settings,
+                config.clone(),
+                paths.data_dir.clone(),
+            )
+            .await?;
+            (Some(holder), discarded)
+        }
+        None => (None, DataRoot::new(&paths.data_dir).prepare()?),
+    };
     // A core-identity mismatch discards the whole generation here, and the
     // rebuild that follows is far larger than the per-format eviction reported
     // below — so it must not be the quieter of the two. The gate's message is
     // produced and then classified away inside `prepare`; this is where it is
     // handed back to the operator.
-    if let Some(discarded) = data_root.prepare()? {
+    if let Some(discarded) = discarded.filter(|_| !config.server.profile_required) {
         let generation = discarded.generation.as_deref().unwrap_or("<unreadable>");
         tracing::warn!(
             generation,
@@ -122,7 +174,12 @@ pub(crate) async fn serve(
         );
     }
 
+    let fail_stop = holder.as_ref().map(|holder| holder.fail_stop());
+
     let runtime = SearchRuntime::new();
+    if profile == HostProfile::OpenClast {
+        runtime.set_openclast_registrations(&config);
+    }
     let semantic_enabled = profile == HostProfile::Desktop && (semantic || config.semantic.enabled);
     if semantic_enabled && cfg!(not(feature = "semantic-onnx")) {
         return Err(anyhow!(
@@ -133,10 +190,18 @@ pub(crate) async fn serve(
     let status = Arc::new(RwLock::new(DaemonStatus::starting(env!(
         "CARGO_PKG_VERSION"
     ))));
+    let live_gate = config
+        .server
+        .profile_required
+        .then(|| Arc::new(ConfigGate::default()));
     let state = AppState {
+        live_gate: live_gate.clone(),
         profile,
         runtime: runtime.clone(),
         status: status.clone(),
+        holder_gate: holder
+            .as_ref()
+            .map(crate::holdings::driver::HolderService::gate),
     };
     let router = build_router(state, auth, profile);
     let local_address = listener.local_addr()?;
@@ -159,6 +224,9 @@ pub(crate) async fn serve(
         Err(error) => {
             let Some(server) = serving else {
                 // OpenClast is not serving yet; fail fast exactly as before.
+                if let Some(holder) = holder {
+                    holder.shutdown().await;
+                }
                 return Err(error);
             };
             // Desktop keeps the surface alive: health answers, search
@@ -188,7 +256,7 @@ pub(crate) async fn serve(
     // reindex that follows is explicable rather than mysterious.
     {
         let evictions = manager.open_evictions();
-        if !evictions.is_empty() {
+        if !evictions.is_empty() && !config.server.profile_required {
             let formats = evictions
                 .by_format
                 .iter()
@@ -220,15 +288,25 @@ pub(crate) async fn serve(
         *status.write().await = seeded;
     }
 
-    let (manager_handle, manager_task) = spawn_manager(manager);
-    // The watcher is armed before the boot pass so nothing observed while
-    // it runs is lost; the manager actor serializes the passes.
-    let watcher = spawn_watcher(
-        paths.clone(),
-        config.clone(),
-        manager_handle.clone(),
-        status.clone(),
-    )?;
+    let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());
+    // Preserve the ordinary startup ordering. The private gate remains closed
+    // until boot finishes and its watched configuration is checked below.
+    let start_watcher = || {
+        spawn_watcher(
+            paths.clone(),
+            config.clone(),
+            manager_handle.clone(),
+            status.clone(),
+            live_gate.clone(),
+        )
+    };
+    // On the private listener, do not race a stale boot pass against a reload.
+    // Its watcher arms, then checks the boot configuration before first admission.
+    let watcher = if live_gate.is_none() {
+        Some(start_watcher()?)
+    } else {
+        None
+    };
     if semantic_enabled {
         // Owner ruling (KWIRY-Q-0022): the embedding model loads in the
         // background; semantic and hybrid answer an honest mode_unavailable
@@ -245,7 +323,7 @@ pub(crate) async fn serve(
     // Boot reconciliation catches offline changes against a pre-existing
     // generation. A generation built moments ago in this same process has
     // none, so it publishes directly as current.
-    if freshly_built {
+    if freshly_built && config.server.profile == HostProfile::Desktop {
         let next = status_with_model(
             status_from_manifest(&config, &boot_manifest, &[], runtime.generation()),
             &status,
@@ -270,9 +348,10 @@ pub(crate) async fn serve(
                 .await;
                 *status.write().await = next;
             }
-            // A failed boot pass must not kill a daemon holding a complete
-            // serviceable generation: serve it, report degraded/stale, and
-            // let the watcher's retry and safety passes recover.
+            // OpenClast must not serve an inherited generation unless the
+            // boot pass checked its registrations and ingestion boundaries.
+            Err(error) if profile == HostProfile::OpenClast => return Err(error.into()),
+            // Desktop can serve its prior generation as degraded/stale.
             Err(error) => {
                 tracing::warn!(
                     error = %error,
@@ -291,6 +370,10 @@ pub(crate) async fn serve(
         }
     }
 
+    let watcher = match watcher {
+        Some(watcher) => watcher,
+        None => start_watcher()?,
+    };
     if let Some((listener, router)) = pending_server {
         serving = Some(spawn_server(listener, router));
     }
@@ -320,24 +403,58 @@ pub(crate) async fn serve(
         }
     }
 
-    let server_result = serving
-        .expect("the HTTP server is started in every non-degraded path")
-        .await;
+    let server = serving.expect("the HTTP server is started in every non-degraded path");
+    let served = serve_until_fail_stop(server, fail_stop).await;
     watcher.shutdown().await;
     let shutdown_result = shutdown_manager(manager_handle, manager_task).await;
-    server_result.context("HTTP server task failed")??;
+    if let Some(holder) = holder {
+        holder.shutdown().await;
+    }
+    match served {
+        Served::Stopped(server_result) => server_result.context("HTTP server task failed")??,
+        Served::FailStopped => {
+            return Err(anyhow!(crate::holdings::driver::FAIL_STOP_MESSAGE));
+        }
+    }
     shutdown_result?;
     tracing::info!("kwiry daemon stopped");
     Ok(())
+}
+
+type ServerTask = tokio::task::JoinHandle<std::result::Result<(), std::io::Error>>;
+
+enum Served {
+    Stopped(std::result::Result<std::result::Result<(), std::io::Error>, tokio::task::JoinError>),
+    FailStopped,
+}
+
+/// Runs the server until it stops or the holder fail-stops. On a fail-stop
+/// the server is aborted at once: no request is answered after it.
+async fn serve_until_fail_stop(
+    mut server: ServerTask,
+    fail_stop: Option<Arc<crate::holdings::driver::FailStop>>,
+) -> Served {
+    let Some(fail_stop) = fail_stop else {
+        return Served::Stopped(server.await);
+    };
+    tokio::select! {
+        result = &mut server => Served::Stopped(result),
+        () = fail_stop.wait() => {
+            server.abort();
+            let _ = server.await;
+            Served::FailStopped
+        }
+    }
 }
 
 fn spawn_server(
     listener: TcpListener,
     router: Router,
 ) -> tokio::task::JoinHandle<std::result::Result<(), std::io::Error>> {
+    let shutdown = ShutdownSignal::install();
     tokio::spawn(async move {
         axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown.wait())
             .await
     })
 }
@@ -354,7 +471,8 @@ async fn boot_index(
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || -> Result<(IndexManager, bool)> {
         let data_root = DataRoot::new(&data_dir);
-        let freshly_built = if data_root.active()?.is_none() {
+        let can_rebuild_identity = data_root.needs_room_identity_rebuild()?;
+        let freshly_built = if can_rebuild_identity || data_root.active()?.is_none() {
             build_index(&config, &data_dir)?;
             true
         } else {
@@ -446,23 +564,59 @@ fn install_semantic(_paths: &Paths, _runtime: &SearchRuntime) -> Result<()> {
 }
 
 pub(crate) fn build_router(state: AppState, auth: AuthState, profile: HostProfile) -> Router {
-    let mut protected = Router::new().route("/v0/search", post(search));
+    let required = state.live_gate.is_some();
+    let handler = if required {
+        post(live_check::search)
+    } else {
+        post(search)
+    };
+    let mut protected = Router::new().route("/v0/search", handler);
     if profile == HostProfile::Desktop {
         protected = protected.route("/v0/status", get(status));
     }
     protected = protected
         .method_not_allowed_fallback(method_not_allowed)
-        .route_layer(middleware::from_fn_with_state(auth, require_auth));
-    Router::new()
+        .route_layer(middleware::from_fn_with_state(
+            auth.with_runtime(state.runtime.clone())
+                .with_required_profile(required),
+            require_auth,
+        ));
+    if profile == HostProfile::OpenClast {
+        protected = protected.route_layer(middleware::from_fn(room_format_headers));
+    }
+    let router = Router::new()
         .route("/v0/health", get(health))
         .merge(protected)
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
-        .with_state(state)
+        .with_state(state);
+    if required {
+        router.layer(middleware::from_fn(live_check::no_store))
+    } else {
+        router
+    }
 }
 
-async fn health() -> Json<HealthResponse> {
-    Json(HealthResponse::default())
+async fn health(State(state): State<AppState>) -> Response {
+    if state.profile == HostProfile::OpenClast {
+        return (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            ROOM_FORMAT.health_body(),
+        )
+            .into_response();
+    }
+    Json(HealthResponse::default()).into_response()
+}
+
+async fn room_format_headers(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert("kwiry-id-scheme", HeaderValue::from_static("room-v1"));
+    headers.insert(
+        "kwiry-multi-room",
+        HeaderValue::from_static(ROOM_FORMAT.multi_room_header()),
+    );
+    response
 }
 
 async fn not_found() -> HttpError {
@@ -481,11 +635,26 @@ async fn status(State(state): State<AppState>) -> Json<DaemonStatus> {
     Json(state.status.read().await.clone())
 }
 
+fn check_holder_gate(state: &AppState) -> std::result::Result<(), HttpError> {
+    if state
+        .holder_gate
+        .as_ref()
+        .is_some_and(crate::holdings::driver::gate_revoked)
+    {
+        return Err(map_core_error(
+            kwiry_core::Error::ResourceUnavailable,
+            state.profile,
+        ));
+    }
+    Ok(())
+}
+
 async fn search(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     payload: std::result::Result<Json<ApiSearchRequest>, JsonRejection>,
 ) -> std::result::Result<Response, HttpError> {
+    check_holder_gate(&state)?;
     if principal.profile != state.profile || !principal.has_scope(Scope::Search) {
         return Err(HttpError::new(
             StatusCode::FORBIDDEN,
@@ -494,21 +663,23 @@ async fn search(
         ));
     }
     let Json(request) = payload.map_err(|error| {
-        HttpError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            error.body_text(),
-        )
+        let message = match state.profile {
+            HostProfile::Desktop => error.body_text(),
+            // The extractor's diagnostic can quote caller input.
+            HostProfile::OpenClast => {
+                "the request body could not be read as a search request".to_owned()
+            }
+        };
+        HttpError::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     })?;
+    let prepared_query = request
+        .prepare_query()
+        .map_err(|error| map_request_error(error, state.profile))?;
     let semantic_available =
         state.profile == HostProfile::Desktop && state.runtime.semantic_ready();
-    request.validate(semantic_available).map_err(|error| {
-        let status = match error.code {
-            "mode_unavailable" | "cursor_unavailable" => StatusCode::NOT_IMPLEMENTED,
-            _ => StatusCode::BAD_REQUEST,
-        };
-        HttpError::new(status, error.code, error.message)
-    })?;
+    request
+        .validate(semantic_available)
+        .map_err(|error| map_request_error(error, state.profile))?;
     if request.limit > principal.max_limit {
         return Err(HttpError::new(
             StatusCode::FORBIDDEN,
@@ -518,28 +689,33 @@ async fn search(
     }
 
     let runtime = state.runtime.clone();
-    let query = request.q.clone();
+    let mode = request.mode;
+    let limit = request.limit;
+    let filters = request.filters.clone();
+    let policy = prepared_query.policy.clone();
+    let lexical_query = prepared_query.lexical_query;
+    let semantic_query = prepared_query.semantic_query;
     let profile = state.profile;
     let resources = principal.resources.clone();
     // Semantic legs run ONNX inference; keep them off the async executor.
     let result = tokio::task::spawn_blocking(move || match profile {
-        HostProfile::Desktop => match request.mode {
+        HostProfile::Desktop => match mode {
             SearchMode::Lexical => {
-                runtime.search_filtered_with_generation(&query, request.limit, &request.filters)
+                runtime.search_filtered_with_generation(&lexical_query, limit, &filters)
             }
             SearchMode::Semantic => {
-                runtime.search_semantic_with_generation(&query, request.limit, &request.filters)
+                runtime.search_semantic_with_generation(&semantic_query, limit, &filters)
             }
-            SearchMode::Hybrid => {
-                runtime.search_hybrid_with_generation(&query, request.limit, &request.filters)
-            }
+            SearchMode::Hybrid => runtime.search_hybrid_prepared_with_generation(
+                &lexical_query,
+                &semantic_query,
+                limit,
+                &filters,
+            ),
         },
-        HostProfile::OpenClast => runtime.search_authorized_with_generation(
-            &query,
-            request.limit,
-            &request.filters,
-            &resources,
-        ),
+        HostProfile::OpenClast => {
+            runtime.search_authorized_with_generation(&lexical_query, limit, &filters, &resources)
+        }
     })
     .await
     .map_err(|_| {
@@ -549,21 +725,28 @@ async fn search(
             "the search task failed",
         )
     })?
-    .map_err(map_core_error)?;
+    .map_err(|error| map_core_error(error, state.profile))?;
     if state.profile == HostProfile::OpenClast {
         tracing::info!(
             jti = principal.jti.as_deref().unwrap_or("missing"),
-            subject = %subject_digest(&principal.subject),
-            actor = %principal.actor,
             resources = principal.resources.len(),
             results = result.hits.len(),
             "OpenClast search enforced"
         );
     }
 
-    let status = state.status.read().await;
-    let freshness =
-        response_freshness(&status, &result.generation, state.runtime.freshness_basis());
+    let freshness = match state.profile {
+        HostProfile::Desktop => {
+            let status = state.status.read().await;
+            response_freshness(&status, &result.generation, state.runtime.freshness_basis())
+        }
+        HostProfile::OpenClast => state
+            .runtime
+            .authorized_freshness(&request.filters, &principal.resources, &result.generation)
+            .map_err(|error| map_core_error(error, state.profile))?,
+    };
+    // A search that was admitted before a fail-stop cannot release its hits.
+    check_holder_gate(&state)?;
     let mut response = Json(ApiSearchResponse {
         hits: result.hits,
         next_cursor: None,
@@ -584,7 +767,57 @@ async fn search(
             )
         })?,
     );
+    let lexical_profile = if mode == SearchMode::Semantic {
+        "none"
+    } else {
+        policy.profile_id.as_str()
+    };
+    response.headers_mut().insert(
+        LEXICAL_PROFILE_HEADER,
+        policy_header_value(lexical_profile)?,
+    );
+    let lexical_match_quality = lexical_match_quality_header(mode, result.lexical_match_quality)?;
+    response.headers_mut().insert(
+        LEXICAL_MATCH_QUALITY_HEADER,
+        policy_header_value(lexical_match_quality)?,
+    );
+    response.headers_mut().insert(
+        FIELD_SCOPE_HEADER,
+        policy_header_value(policy.scope.map_or("none", |field| field.as_str()))?,
+    );
+    response.headers_mut().insert(
+        FIELD_EMPHASIS_HEADER,
+        policy_header_value(policy.emphasis.map_or("none", |field| field.as_str()))?,
+    );
     Ok(response)
+}
+
+fn lexical_match_quality_header(
+    mode: SearchMode,
+    quality: Option<LexicalMatchQuality>,
+) -> std::result::Result<&'static str, HttpError> {
+    match (mode, quality) {
+        (SearchMode::Lexical, Some(LexicalMatchQuality::StandardOnly)) => Ok("standard_only"),
+        (SearchMode::Lexical, Some(LexicalMatchQuality::Mixed)) => Ok("mixed"),
+        (SearchMode::Lexical, Some(LexicalMatchQuality::PartialOnly)) => Ok("partial_only"),
+        (SearchMode::Lexical, Some(LexicalMatchQuality::None)) => Ok("none"),
+        (SearchMode::Lexical, None) => Err(HttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "the lexical match quality was unavailable",
+        )),
+        (SearchMode::Semantic | SearchMode::Hybrid, _) => Ok("not_applicable"),
+    }
+}
+
+fn policy_header_value(value: &str) -> std::result::Result<HeaderValue, HttpError> {
+    HeaderValue::from_str(value).map_err(|_| {
+        HttpError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "the effective query policy could not be represented safely",
+        )
+    })
 }
 
 fn response_freshness(
@@ -604,16 +837,32 @@ fn response_freshness(
     IndexFreshness::new(state, basis)
 }
 
-fn subject_digest(subject: &str) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"kwiry-subject-log-v1\0");
-    digest.update(subject.as_bytes());
-    format!("{:x}", digest.finalize())
+fn map_request_error(error: kwiry_core::ApiRequestError, profile: HostProfile) -> HttpError {
+    let status = match error.code {
+        "mode_unavailable" | "cursor_unavailable" => StatusCode::NOT_IMPLEMENTED,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    let message = match (profile, error.code) {
+        // The shared hybrid default still applies; the governed profile requires explicit lexical mode.
+        (HostProfile::OpenClast, "mode_unavailable") => {
+            "mode is required and must be \"lexical\" in the openclast profile".to_owned()
+        }
+        (HostProfile::OpenClast, "invalid_filter") if error.contains_caller_text() => {
+            "the frontmatter filter key is not supported".to_owned()
+        }
+        _ => error.message,
+    };
+    HttpError::new(status, error.code, message)
 }
 
-fn map_core_error(error: kwiry_core::Error) -> HttpError {
+fn map_core_error(error: kwiry_core::Error, profile: HostProfile) -> HttpError {
     match error {
+        // Core diagnostics may contain query text, field names, or filter values.
         kwiry_core::Error::Query(message) => {
+            let message = match profile {
+                HostProfile::Desktop => message,
+                HostProfile::OpenClast => "the query could not be parsed or applied".to_owned(),
+            };
             HttpError::new(StatusCode::BAD_REQUEST, "invalid_query", message)
         }
         kwiry_core::Error::IndexBuilding => HttpError::new(
@@ -624,6 +873,16 @@ fn map_core_error(error: kwiry_core::Error) -> HttpError {
         kwiry_core::Error::SemanticUnavailable(message) => {
             HttpError::new(StatusCode::NOT_IMPLEMENTED, "mode_unavailable", message)
         }
+        kwiry_core::Error::UnavailableResourceIndexes(indexes) => {
+            let mut error = map_core_error(kwiry_core::Error::ResourceUnavailable, profile);
+            error.body.error.resource_indexes = Some(indexes);
+            error
+        }
+        kwiry_core::Error::ResourceUnavailable => HttpError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "resource_unavailable",
+            "an authorized resource is not available for search",
+        ),
         _ => HttpError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -695,27 +954,51 @@ async fn shutdown_manager(manager: ManagerHandle, task: tokio::task::JoinHandle<
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
+/// Process shutdown signal handlers installed synchronously before the server
+/// task is spawned or readiness is printed to stdout.
+///
+/// Installing `SIGTERM` lazily inside the spawned `axum::serve` future leaves
+/// a window after the readiness line is printed where an immediate `SIGTERM`
+/// still hits the OS default disposition (`SIG_DFL`) and kills the daemon before
+/// `axum::serve` polls its shutdown future.
+pub(crate) struct ShutdownSignal {
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignal {
+    pub(crate) fn install() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self {
+                interrupt: signal(SignalKind::interrupt())
+                    .expect("failed to install SIGINT handler"),
+                terminate: signal(SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler"),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn wait(mut self) {
+        tokio::select! {
+            _ = self.interrupt.recv() => {},
+            _ = self.terminate.recv() => {},
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn wait(self) {
         tokio::signal::ctrl_c()
             .await
             .expect("failed to install Ctrl-C handler");
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler")
-            .recv()
-            .await;
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
     }
 }
 
@@ -773,11 +1056,13 @@ mod tests {
         let jwks_file = directory.join("search.jwks.json");
         fs::write(&jwks_file, ED25519_JWKS).unwrap();
         OpenClastAuthConfig {
-            tenant_id: "tenant-a".into(),
+            tenant_id: "tenant_AAAAAAAAAAAAAAAAAAAA".into(),
             issuer: "issuer".into(),
             audience: "kwiry-search".into(),
             jwks_file,
             max_token_ttl_seconds: 60,
+            workload_subject_allowlist: Vec::new(),
+            legacy_identity_accept_until: None,
         }
     }
 
@@ -795,13 +1080,14 @@ mod tests {
             "iat": now,
             "nbf": now.saturating_sub(1),
             "exp": now + 60,
-            "tenant": "tenant-a",
+            "tenant": "tenant_AAAAAAAAAAAAAAAAAAAA",
             "actions": ["search:lexical"],
             "resources": [resource],
             "constraints": { "max_limit": max_limit }
         });
         let mut header = Header::new(Algorithm::EdDSA);
         header.kid = Some("ed01".into());
+        header.typ = None;
         encode(
             &header,
             &claims,
@@ -810,16 +1096,578 @@ mod tests {
         .unwrap()
     }
 
+    fn assert_open_room_headers(response: &Response) {
+        let headers = response.headers();
+        assert_eq!(
+            headers
+                .get_all("kwiry-id-scheme")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["room-v1"]
+        );
+        assert_eq!(
+            headers
+                .get_all("kwiry-multi-room")
+                .iter()
+                .collect::<Vec<_>>(),
+            ["open"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_open_health(app: &Router) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v0/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"status":"ok","id_scheme":"room-v1","multi_room":"open"}"#
+        );
+    }
+
     fn test_state() -> AppState {
         AppState {
+            live_gate: None,
             profile: HostProfile::Desktop,
             runtime: SearchRuntime::new(),
             status: Arc::new(RwLock::new(DaemonStatus::starting("0.1.0"))),
+            holder_gate: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn governed_search_live_check_safety_tick_rearms_missing_config_watch() {
+        exercise_config_safety_ticks(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn governed_search_live_check_safety_tick_keeps_unchanged_gate_open() {
+        exercise_config_safety_ticks(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn exercise_config_safety_ticks(start_without_parent: bool) {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        let directory = tempdir().unwrap();
+        let control = directory.path().join("control");
+        let paths = Paths::resolve(
+            Some(control.join("config.toml")),
+            Some(directory.path().join("data")),
+        )
+        .unwrap();
+        let room = directory.path().join("room");
+        fs::create_dir(&room).unwrap();
+        fs::write(room.join("note.md"), "marigold").unwrap();
+        let mut config = Config::default();
+        config.server.profile = HostProfile::OpenClast;
+        config.server.profile_required = true;
+        let mut auth = openclast_auth_config(directory.path());
+        auth.legacy_identity_accept_until = Some(0);
+        auth.workload_subject_allowlist = vec!["workload:synthetic-search".into()];
+        config.auth.openclast = Some(auth);
+        config.vaults.push(VaultRegistration {
+            id: "A".repeat(22),
+            path: room,
+            room: Some("B".repeat(22)),
+            snapshot_id: Some("a".repeat(64).parse().unwrap()),
+        });
+        kwiry_core::save_config(&paths.config, &config).unwrap();
+        let mut config = load_config_for_paths(&paths).unwrap();
+        let resource = config.resource_key(&config.vaults[0]).unwrap();
+        let gate = Arc::new(ConfigGate::default());
+        let mut state = test_state();
+        state.profile = HostProfile::OpenClast;
+        state.live_gate = Some(gate.clone());
+        state.runtime.set_openclast_registrations(&config);
+        let (mut index, _) = boot_index(&config, &paths, &state.runtime).await.unwrap();
+        index.reconcile(config.clone()).unwrap();
+        let (manager, actor) = spawn_manager(index, state.runtime.clone());
+        let search = || {
+            live_check::search(
+                State(state.clone()),
+                Extension(Principal {
+                    profile: HostProfile::OpenClast,
+                    resources: vec![resource.clone()],
+                    max_limit: 1,
+                    ..Principal::desktop()
+                }),
+                Request::post("/v0/search")
+                    .header("kwiry-profile", "live-check-v1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"q":"marigold","mode":"lexical","limit":1}"#))
+                    .unwrap(),
+            )
+        };
+        let wait_for_open = || async {
+            timeout(Duration::from_secs(5), async {
+                while !gate.open() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        let moved = directory.path().join("control-offline");
+        if start_without_parent {
+            fs::rename(&control, &moved).unwrap();
+        }
+        let (watcher, ticks) = crate::watcher::spawn_watcher_with_test_ticks(
+            paths.clone(),
+            config.clone(),
+            manager.clone(),
+            state.status.clone(),
+            gate.clone(),
+        );
+        if start_without_parent {
+            assert!(!gate.open());
+            let refused = search().await;
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let error: ApiErrorEnvelope =
+                serde_json::from_slice(&refused.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(error.error.code, "resource_unavailable");
+            assert_eq!(error.error.resource_indexes, None);
+            fs::rename(&moved, &control).unwrap();
+            ticks.send(()).await.unwrap();
+            wait_for_open().await;
+            assert_eq!(search().await.status(), StatusCode::OK);
+        } else {
+            assert!(gate.open());
+            for _ in 0..2 {
+                // Wait for each full room reconcile; no native events are delivered.
+                state.status.write().await.generation = None;
+                ticks.send(()).await.unwrap();
+                timeout(Duration::from_secs(5), async {
+                    while state.status.read().await.generation.is_none() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(gate.invalidations(), 0);
+                assert_eq!(search().await.status(), StatusCode::OK);
+            }
+            let new_label = "b".repeat(64);
+            config.vaults[0].snapshot_id = Some(new_label.parse().unwrap());
+            kwiry_core::save_config(&paths.config, &config).unwrap();
+            assert_eq!(gate.invalidations(), 0, "no config event was delivered");
+            ticks.send(()).await.unwrap();
+            timeout(Duration::from_secs(5), async {
+                while gate.invalidations() == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            wait_for_open().await;
+            let response = search().await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let answer: serde_json::Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(answer["resource_snapshots"][0]["snapshot_id"], new_label);
+        }
+        watcher.shutdown().await;
+        manager.shutdown().await.unwrap();
+        actor.await.unwrap();
+    }
+
+    /// A full pass reads every note under a live native watcher. Its own opens
+    /// must not overflow the watcher queue, close the gate, or start another
+    /// full pass; a real edit must still be picked up.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn governed_search_live_check_large_room_stays_open_across_safety_ticks() {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        const NOTES: usize = 2_000;
+        let directory = tempdir().unwrap();
+        let paths = Paths::resolve(
+            Some(directory.path().join("control").join("config.toml")),
+            Some(directory.path().join("data")),
+        )
+        .unwrap();
+        let room = directory.path().join("room");
+        for folder in 0..20 {
+            fs::create_dir_all(room.join(format!("f{folder:02}"))).unwrap();
+        }
+        for note in 0..NOTES {
+            let path = room.join(format!("f{:02}/note-{note:04}.md", note % 20));
+            fs::write(path, format!("marigold filler{note}\n")).unwrap();
+        }
+        let mut config = Config::default();
+        config.server.profile = HostProfile::OpenClast;
+        config.server.profile_required = true;
+        let mut auth = openclast_auth_config(directory.path());
+        auth.legacy_identity_accept_until = Some(0);
+        auth.workload_subject_allowlist = vec!["workload:synthetic-search".into()];
+        config.auth.openclast = Some(auth);
+        config.vaults.push(VaultRegistration {
+            id: "A".repeat(22),
+            path: room.clone(),
+            room: Some("B".repeat(22)),
+            snapshot_id: Some("a".repeat(64).parse().unwrap()),
+        });
+        kwiry_core::save_config(&paths.config, &config).unwrap();
+        let config = load_config_for_paths(&paths).unwrap();
+        let resource = config.resource_key(&config.vaults[0]).unwrap();
+        let gate = Arc::new(ConfigGate::default());
+        let mut state = test_state();
+        state.profile = HostProfile::OpenClast;
+        state.live_gate = Some(gate.clone());
+        state.runtime.set_openclast_registrations(&config);
+        let (mut index, _) = boot_index(&config, &paths, &state.runtime).await.unwrap();
+        index.reconcile(config.clone()).unwrap();
+        let (manager, actor) = spawn_manager(index, state.runtime.clone());
+        let search = |query: &'static str| {
+            live_check::search(
+                State(state.clone()),
+                Extension(Principal {
+                    profile: HostProfile::OpenClast,
+                    resources: vec![resource.clone()],
+                    max_limit: 1,
+                    ..Principal::desktop()
+                }),
+                Request::post("/v0/search")
+                    .header("kwiry-profile", "live-check-v1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"q":"{query}","mode":"lexical","limit":1}}"#
+                    )))
+                    .unwrap(),
+            )
+        };
+        // (hit count, freshness header) of a 200 answer.
+        let answer = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            let freshness = response.headers()[INDEX_FRESHNESS_HEADER]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let answer: serde_json::Value =
+                serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            (answer["hits"].as_array().unwrap().len(), freshness)
+        };
+        let current = || (1, "current; basis=strict_hash".to_owned());
+        let pass_finished = || async {
+            timeout(Duration::from_secs(20), async {
+                while state.status.read().await.generation.is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("pass finished");
+        };
+        // After a pass, nothing may follow it: no overflow, no invalidation,
+        // no back-to-back full pass on an unchanged room.
+        let settled = || async {
+            state.status.write().await.generation = None;
+            sleep(Duration::from_millis(1_500)).await;
+            assert_eq!(gate.invalidations(), 0, "the gate was closed");
+            assert!(gate.open());
+            assert!(
+                state.status.read().await.generation.is_none(),
+                "another pass ran on an unchanged room"
+            );
+        };
+
+        let (watcher, ticks) = crate::watcher::spawn_native_watcher_with_test_ticks(
+            paths.clone(),
+            config.clone(),
+            manager.clone(),
+            state.status.clone(),
+            gate.clone(),
+        );
+        assert!(gate.open());
+        assert_eq!(answer(search("marigold").await).await, current());
+        for _ in 0..3 {
+            state.status.write().await.generation = None;
+            ticks.send(()).await.unwrap();
+            pass_finished().await;
+            settled().await;
+            assert_eq!(answer(search("marigold").await).await, current());
+        }
+
+        // A real modification during steady state still makes the room
+        // non-current at once (before the debounced pass) and is picked up.
+        assert_eq!(answer(search("zinnia").await).await.0, 0);
+        fs::write(room.join("f07/note-0007.md"), "marigold zinnia\n").unwrap();
+        timeout(Duration::from_secs(2), async {
+            while answer(search("marigold").await).await == current() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the edit made the room non-current");
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let response = search("zinnia").await;
+                if response.status() == StatusCode::OK && answer(response).await == current() {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("edit became searchable");
+        settled().await;
+
+        watcher.shutdown().await;
+        manager.shutdown().await.unwrap();
+        actor.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn governed_search_live_check_holder_revocation_discards_staged_success() {
+        use kwiry_holdings::testkit::Rig;
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("room");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("note.md"), "marigold").unwrap();
+        let data = directory.path().join("data");
+        let mut config = Config::default();
+        config.server.profile = HostProfile::OpenClast;
+        config.auth.openclast = Some(openclast_auth_config(directory.path()));
+        config.vaults.push(VaultRegistration {
+            id: "garden".into(),
+            room: Some("orchard".into()),
+            snapshot_id: Some("a".repeat(64).parse().unwrap()),
+            path: root,
+        });
+        let resource = config.resource_key(&config.vaults[0]).unwrap();
+        build_index(&config, &data).unwrap();
+        let mut state = test_state();
+        state.profile = HostProfile::OpenClast;
+        state.live_gate = Some(Arc::new(ConfigGate::default()));
+        state.live_gate.as_ref().unwrap().validated(0);
+        let mut manager = IndexManager::open(config.clone(), &data, state.runtime.clone()).unwrap();
+        manager.reconcile(config).unwrap();
+        let mut rig = Rig::new(&directory.path().join("holder"));
+        state.holder_gate = Some(rig.gate());
+        let result = state
+            .runtime
+            .search_labeled_resource("marigold", 10, &resource)
+            .unwrap();
+        assert_eq!(result.hits.len(), 1);
+        let emit = || {
+            live_check::finish(
+                &state,
+                &resource,
+                &result.generation,
+                Json(&result.hits).into_response(),
+            )
+        };
+        assert!(emit().is_ok());
+        drop(rig.take_holder());
+        let refusal = emit().unwrap_err();
+        assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.body.error.resource_indexes, None);
+        manager.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_holder_fail_stop_aborts_the_server_and_reports_it() {
+        let fail_stop = Arc::new(crate::holdings::driver::FailStop::default());
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let server: ServerTask = tokio::spawn(async move {
+            let _guard = dropped_tx;
+            std::future::pending::<()>().await;
+            Ok(())
+        });
+        let tripper = fail_stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tripper.trip();
+        });
+        let served = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_until_fail_stop(server, Some(fail_stop)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(served, Served::FailStopped));
+        // The server task was aborted, not left running.
+        assert!(dropped_rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn without_a_holder_the_server_result_passes_through() {
+        let server: ServerTask = tokio::spawn(async { Ok(()) });
+        assert!(matches!(
+            serve_until_fail_stop(server, None).await,
+            Served::Stopped(Ok(Ok(())))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_revoked_holder_gate_refuses_every_search() {
+        use kwiry_holdings::testkit::Rig;
+        let directory = tempfile::tempdir().unwrap();
+        let mut rig = Rig::with_profile(
+            &directory.path().join("holder"),
+            crate::holdings::openclast_profile(),
+            "openclast-lifecycle/v1",
+        );
+        let gate = rig.gate();
+        drop(rig.take_holder());
+        assert!(crate::holdings::driver::gate_revoked(&gate));
+        let mut state = test_state();
+        state.holder_gate = Some(gate);
+        let app = build_router(
+            state,
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+        let response = app
+            .oneshot(
+                axum::http::Request::post("/v0/search")
+                    .header("authorization", "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        r#"{"q":"x","mode":"lexical","limit":5}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_search_admitted_before_holder_revocation_releases_no_results() {
+        use kwiry_holdings::testkit::Rig;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let directory = tempdir().unwrap();
+        let vault = directory.path().join("vault");
+        let data = directory.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("note.md"), "# Search\nrevocationprobe").unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data).unwrap();
+        let mut state = test_state();
+        let manager = IndexManager::open(config, &data, state.runtime.clone()).unwrap();
+        let mut rig = Rig::new(&directory.path().join("holder"));
+        state.holder_gate = Some(rig.gate());
+        let status = state.status.clone();
+        let request =
+            serde_json::from_str(r#"{"q":"revocationprobe","mode":"lexical","limit":5}"#).unwrap();
+
+        // Hold the freshness read so one poll takes the request through
+        // admission but cannot let it finish, regardless of search timing.
+        let hold = status.write().await;
+        let mut pending = std::pin::pin!(search(
+            State(state),
+            Extension(Principal::desktop()),
+            Ok(Json(request)),
+        ));
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        drop(rig.take_holder());
+        drop(hold);
+
+        let response = pending
+            .await
+            .expect_err("revoked search returned hits")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"error":{"code":"resource_unavailable","message":"an authorized resource is not available for search"}}"#
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[test]
+    fn unavailable_authorized_resource_is_an_explicit_nonrevealing_503() {
+        let error = map_core_error(
+            kwiry_core::Error::ResourceUnavailable,
+            HostProfile::OpenClast,
+        );
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.body.error.code, "resource_unavailable");
+        assert!(!error.body.error.message.contains("room"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_resource_indexes_are_exact_and_nonrevealing() {
+        let response = map_core_error(
+            kwiry_core::Error::UnavailableResourceIndexes(vec![0, 2]),
+            HostProfile::OpenClast,
+        )
+        .into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"error":{"code":"resource_unavailable","message":"an authorized resource is not available for search","resource_indexes":[0,2]}}"#
+        );
+    }
+
+    #[test]
+    fn lexical_match_quality_header_is_closed_and_mode_aware() {
+        fn value(mode: SearchMode, quality: Option<LexicalMatchQuality>) -> &'static str {
+            let Ok(value) = lexical_match_quality_header(mode, quality) else {
+                panic!("valid match quality must map to a header value");
+            };
+            value
+        }
+
+        for (quality, expected) in [
+            (LexicalMatchQuality::StandardOnly, "standard_only"),
+            (LexicalMatchQuality::Mixed, "mixed"),
+            (LexicalMatchQuality::PartialOnly, "partial_only"),
+            (LexicalMatchQuality::None, "none"),
+        ] {
+            assert_eq!(value(SearchMode::Lexical, Some(quality)), expected);
+        }
+        assert_eq!(value(SearchMode::Semantic, None), "not_applicable");
+        assert_eq!(
+            value(SearchMode::Hybrid, Some(LexicalMatchQuality::PartialOnly)),
+            "not_applicable"
+        );
+        let Err(error) = lexical_match_quality_header(SearchMode::Lexical, None) else {
+            panic!("missing lexical quality must fail closed");
+        };
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.body.error.code, "internal_error");
     }
 
     #[test]
     fn freshness_tracks_the_generation_and_reconciliation_state() {
+        assert!(
+            Principal::desktop().resources.is_empty(),
+            "desktop must take its explicit profile branch even with resources: []"
+        );
         let mut status = DaemonStatus::starting("0.1.0");
         status.generation = Some("generation-a".to_owned());
         status.dirty = false;
@@ -934,6 +1782,7 @@ mod tests {
         fs::write(vault.join("note.md"), "# Search\nshapeprobe").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault,
                 room: None,
@@ -950,9 +1799,11 @@ mod tests {
         status.dirty = false;
         let app = build_router(
             AppState {
+                live_gate: None,
                 profile: HostProfile::Desktop,
                 runtime,
                 status: Arc::new(RwLock::new(status)),
+                holder_gate: None,
             },
             AuthState::desktop("secret".to_owned()),
             HostProfile::Desktop,
@@ -966,7 +1817,7 @@ mod tests {
                     .header(AUTHORIZATION, "Bearer secret")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"q":"shapeprobe","mode":"lexical","limit":20}"#,
+                        r#"{"q":">body shapeprobe","mode":"lexical","limit":20}"#,
                     ))
                     .unwrap(),
             )
@@ -980,6 +1831,22 @@ mod tests {
         assert_eq!(
             response.headers().get(GENERATION_HEADER).unwrap(),
             generation.as_str()
+        );
+        assert_eq!(
+            response.headers().get(LEXICAL_PROFILE_HEADER).unwrap(),
+            "lexical-v2"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(LEXICAL_MATCH_QUALITY_HEADER)
+                .unwrap(),
+            "standard_only"
+        );
+        assert_eq!(response.headers().get(FIELD_SCOPE_HEADER).unwrap(), "none");
+        assert_eq!(
+            response.headers().get(FIELD_EMPHASIS_HEADER).unwrap(),
+            "body"
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -1025,6 +1892,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lexical_search_discloses_partial_only_best_attempts_in_a_header() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("target.md"), "amberstone birchwood dunefield").unwrap();
+        fs::write(vault.join("support.md"), "cedarleaf").unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config, &data, runtime.clone()).unwrap();
+        let generation = runtime.generation().unwrap();
+        let mut status = DaemonStatus::starting("0.1.0");
+        status.state = DaemonState::Ready;
+        status.generation = Some(generation);
+        status.dirty = false;
+        let app = build_router(
+            AppState {
+                live_gate: None,
+                profile: HostProfile::Desktop,
+                runtime,
+                status: Arc::new(RwLock::new(status)),
+                holder_gate: None,
+            },
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v0/search")
+                    .header(AUTHORIZATION, "Bearer secret")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"q":"amberstone birchwood cedarleaf dunefield","mode":"lexical","limit":20}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(LEXICAL_MATCH_QUALITY_HEADER)
+                .unwrap(),
+            "partial_only"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let response: ApiSearchResponse = serde_json::from_slice(&body).unwrap();
+        // The bounded exploratory partial pass surfaces every candidate that
+        // carries at least one optional term, not only the best-attempt
+        // preselected winner: target.md (three of the four terms) and
+        // support.md (one term) both surface, with more overlap ranking
+        // first.
+        assert_eq!(response.hits.len(), 2);
+        assert_eq!(response.hits[0].path, "target.md");
+        assert_eq!(response.hits[1].path, "support.md");
+        manager.shutdown().unwrap();
+    }
+
+    #[tokio::test]
     async fn unavailable_mode_uses_frozen_error_envelope() {
         let app = build_router(
             test_state(),
@@ -1047,6 +1986,37 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let error: ApiErrorEnvelope = serde_json::from_slice(&body).unwrap();
         assert_eq!(error.error.code, "mode_unavailable");
+    }
+
+    #[tokio::test]
+    async fn field_controls_are_rejected_by_mode_before_mode_availability() {
+        let app = build_router(
+            test_state(),
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+        for body in [
+            r#"{"q":"in:title Vendor7 meeting","mode":"hybrid","limit":20}"#,
+            r#"{"q":">body Vendor7 meeting","mode":"semantic","limit":20}"#,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v0/search")
+                        .header(AUTHORIZATION, "Bearer secret")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let error: ApiErrorEnvelope = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error.error.code, "invalid_field_control");
+        }
     }
 
     #[tokio::test]
@@ -1075,22 +2045,28 @@ mod tests {
         assert_eq!(error.error.code, "index_building");
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[tokio::test]
     async fn openclast_surface_has_no_desktop_auth_or_status_fallback() {
         let temporary = tempdir().unwrap();
         let auth_config = openclast_auth_config(temporary.path());
-        let verifier = CapabilityVerifier::load(&auth_config).unwrap();
+        let verifier = CapabilityVerifier::load(&auth_config, temporary.path()).unwrap();
         let resource = ResourceKey {
-            tenant_id: "tenant-a".into(),
-            vault_id: "fixture".into(),
-            room_id: "room-a".into(),
+            tenant_id: "tenant_AAAAAAAAAAAAAAAAAAAA".into(),
+            vault_id: "VaultOne_0123456789abc".into(),
+            room_id: "RoomAaaa_0123456789abc".into(),
         };
         let token = search_capability(&resource, 20);
         let app = build_router(
             AppState {
+                live_gate: None,
                 profile: HostProfile::OpenClast,
                 runtime: SearchRuntime::new(),
                 status: Arc::new(RwLock::new(DaemonStatus::starting("0.1.0"))),
+                holder_gate: None,
             },
             AuthState::openclast(verifier),
             HostProfile::OpenClast,
@@ -1107,6 +2083,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            health.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"status":"ok","id_scheme":"room-v1","multi_room":"open"}"#
+        );
 
         let status = app
             .clone()
@@ -1135,6 +2115,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(desktop_token.status(), StatusCode::UNAUTHORIZED);
+        assert_open_room_headers(&desktop_token); // N32: 401 inside admission component
 
         let semantic = app
             .oneshot(
@@ -1154,6 +2135,10 @@ mod tests {
         assert_eq!(error.error.code, "mode_unavailable");
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[tokio::test]
     async fn openclast_search_enforces_signed_resources_and_limit() {
         let temporary = tempdir().unwrap();
@@ -1163,33 +2148,45 @@ mod tests {
         fs::write(vault.join("note.md"), "# Search\nauthorizedprobe").unwrap();
         let auth_config = openclast_auth_config(temporary.path());
         let resource = ResourceKey {
-            tenant_id: "tenant-a".into(),
-            vault_id: "fixture".into(),
-            room_id: "room-a".into(),
+            tenant_id: "tenant_AAAAAAAAAAAAAAAAAAAA".into(),
+            vault_id: "VaultOne_0123456789abc".into(),
+            room_id: "RoomAaaa_0123456789abc".into(),
         };
         let mut config = Config::default();
         config.server.profile = HostProfile::OpenClast;
         config.auth.openclast = Some(auth_config.clone());
         config.vaults = vec![VaultRegistration {
+            snapshot_id: None,
             id: resource.vault_id.clone(),
             path: vault,
             room: Some(resource.room_id.clone()),
         }];
         build_index(&config, &data).unwrap();
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(config, &data, runtime.clone()).unwrap();
-        let generation = runtime.generation().unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config).unwrap();
+        let generation = runtime
+            .search_authorized_with_generation(
+                "authorizedprobe",
+                20,
+                &kwiry_core::SearchFilters::default(),
+                std::slice::from_ref(&resource),
+            )
+            .unwrap()
+            .generation;
         let mut status = DaemonStatus::starting("0.1.0");
         status.state = DaemonState::Ready;
         status.generation = Some(generation.clone());
         status.dirty = false;
         let app = build_router(
             AppState {
+                live_gate: None,
                 profile: HostProfile::OpenClast,
                 runtime,
                 status: Arc::new(RwLock::new(status)),
+                holder_gate: None,
             },
-            AuthState::openclast(CapabilityVerifier::load(&auth_config).unwrap()),
+            AuthState::openclast(CapabilityVerifier::load(&auth_config, temporary.path()).unwrap()),
             HostProfile::OpenClast,
         );
         let token = search_capability(&resource, 20);
@@ -1210,6 +2207,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["kwiry-id-scheme"], "room-v1");
         assert_eq!(
             response.headers().get(INDEX_FRESHNESS_HEADER).unwrap(),
             "current; basis=strict_hash"
@@ -1218,10 +2216,30 @@ mod tests {
             response.headers().get(GENERATION_HEADER).unwrap(),
             generation.as_str()
         );
+        assert_eq!(
+            response.headers().get(LEXICAL_PROFILE_HEADER).unwrap(),
+            "lexical-v2"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(LEXICAL_MATCH_QUALITY_HEADER)
+                .unwrap(),
+            "standard_only"
+        );
+        assert_eq!(response.headers().get(FIELD_SCOPE_HEADER).unwrap(), "none");
+        assert_eq!(
+            response.headers().get(FIELD_EMPHASIS_HEADER).unwrap(),
+            "none"
+        );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let response: ApiSearchResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(response.hits.len(), 1);
-        assert_eq!(response.hits[0].vault_id, "fixture");
+        assert_eq!(response.hits[0].vault_id, resource.vault_id);
+        assert_eq!(
+            response.hits[0].room_id.as_deref(),
+            Some(resource.room_id.as_str())
+        );
 
         let excessive_limit = app
             .oneshot(
@@ -1247,5 +2265,195 @@ mod tests {
         let error: ApiErrorEnvelope = serde_json::from_slice(&body).unwrap();
         assert_eq!(error.error.code, "limit_exceeded");
         manager.shutdown().unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn component_holdings_format_p1_to_p4_p9_p15_p17_p18_n32() {
+        let directory = tempdir().unwrap();
+        let data = directory.path().join("data");
+        let mut config = Config::default();
+        config.server.profile = HostProfile::OpenClast;
+        let mut auth_config = openclast_auth_config(directory.path());
+        auth_config.legacy_identity_accept_until = Some(0);
+        auth_config.workload_subject_allowlist = vec!["workload:synthetic-search".into()];
+        config.auth.openclast = Some(auth_config.clone());
+        for index in 0..256 {
+            let path = directory.path().join(format!("room-{index}"));
+            fs::create_dir(&path).unwrap();
+            if index < 7 {
+                fs::write(
+                    path.join("index.md"),
+                    format!("shared synthetic room {index}"),
+                )
+                .unwrap();
+            }
+            let (vault, room) = match index {
+                0 => (
+                    "VaultOne_0123456789abc".into(),
+                    "RoomAaaa_0123456789abc".into(),
+                ),
+                1 => (
+                    "VaultOne_0123456789abc".into(),
+                    "RoomBbbb_0123456789abc".into(),
+                ),
+                2 => (
+                    "VaultTwo_0123456789abc".into(),
+                    "RoomDddd_0123456789abc".into(),
+                ),
+                3 => (
+                    "VaultOne_0123456789abc".into(),
+                    "roomAaaa_0123456789abc".into(),
+                ),
+                4 => (
+                    "VaultOne_0123456789abc".into(),
+                    "RoomXxxx_0123456789abc".into(),
+                ),
+                5 => (
+                    "VaultOne_0123456789abc".into(),
+                    "RoomXxxx_0123456789abd".into(),
+                ),
+                _ => ("VaultTwo_0123456789abc".into(), format!("Room_{index:017}")),
+            };
+            config.vaults.push(VaultRegistration {
+                snapshot_id: None,
+                id: vault,
+                path,
+                room: Some(room),
+            });
+        }
+        let resources: Vec<_> = config
+            .vaults
+            .iter()
+            .map(|vault| config.resource_key(vault).unwrap())
+            .collect();
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        runtime.set_openclast_registrations(&config);
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let status = Arc::new(RwLock::new(DaemonStatus::starting("0.1.0")));
+        let verifier = CapabilityVerifier::load(&auth_config, &data).unwrap();
+        let epoch: u64 = fs::read_to_string(data.join("replay-epoch"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let app = build_router(
+            AppState {
+                live_gate: None,
+                profile: HostProfile::OpenClast,
+                runtime: runtime.clone(),
+                status: status.clone(),
+                holder_gate: None,
+            },
+            AuthState::openclast(verifier),
+            HostProfile::OpenClast,
+        );
+        assert_open_health(&app).await; // P17: populated generation
+        status.write().await.rebuilding = true;
+        assert_open_health(&app).await; // P17: rebuilding, not a production Holdings integration
+        let iat = loop {
+            let now = crate::capability::unix_time().unwrap();
+            if now > epoch {
+                break now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let sign = |set: &[ResourceKey], jti: usize| {
+            let mut set = set.to_vec();
+            set.sort();
+            let claims = json!({
+                "iss": "issuer", "aud": "kwiry-search", "sub": "workload:synthetic-search",
+                "jti": format!("component-{jti}"), "iat": iat, "nbf": iat, "exp": iat + 60,
+                "tenant": "tenant_AAAAAAAAAAAAAAAAAAAA", "actions": ["search:lexical"],
+                "resources": set, "constraints": {"max_limit": 20},
+            });
+            let mut header = Header::new(Algorithm::EdDSA);
+            header.kid = Some("ed01".into());
+            header.typ = Some("kwiry-cap+jwt".into());
+            encode(
+                &header,
+                &claims,
+                &EncodingKey::from_ed_der(ED25519_PRIVATE_DER),
+            )
+            .unwrap()
+        };
+        let request = |set: &[ResourceKey], jti, limit| {
+            Request::builder()
+                .method("POST")
+                .uri("/v0/search")
+                .header(AUTHORIZATION, format!("Bearer {}", sign(set, jti)))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"q":"shared", "mode":"lexical", "limit":limit}).to_string(),
+                ))
+                .unwrap()
+        };
+        for (jti, set, hits) in [
+            (1, resources[..1].to_vec(), 1),
+            (2, resources[..2].to_vec(), 2),
+            (3, resources[..3].to_vec(), 3),
+            (4, resources.clone(), 7),
+            (9, vec![resources[0].clone(), resources[3].clone()], 2),
+            (15, resources[4..=5].to_vec(), 2),
+        ] {
+            let response = app.clone().oneshot(request(&set, jti, 20)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "P{jti}");
+            assert_open_room_headers(&response);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let response: ApiSearchResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response.hits.len(), hits);
+            let ids: std::collections::BTreeSet<_> =
+                response.hits.iter().map(|hit| &hit.chunk_id).collect();
+            assert_eq!(ids.len(), hits); // P2 ties verifier admission to the real id derivation.
+            for hit in response.hits {
+                assert!(set.iter().any(|key| hit.vault_id == key.vault_id
+                    && hit.room_id.as_ref() == Some(&key.room_id)));
+                assert_eq!(hit.path, "index.md");
+            }
+        }
+        let response = app
+            .clone()
+            .oneshot(request(&resources[..2], 40, 21))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_open_room_headers(&response);
+        // R17: removing a registration refuses the whole set even while the
+        // prior generation still has that partition and a hit from another room.
+        config.vaults.remove(1);
+        runtime.set_openclast_registrations(&config);
+        let response = app.oneshot(request(&resources[..2], 41, 20)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_open_room_headers(&response);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            r#"{"error":{"code":"resource_unavailable","message":"an authorized resource is not available for search","resource_indexes":[1]}}"#
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_server_installs_sigterm_handler_before_returning() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = spawn_server(listener, Router::new());
+            // On a current-thread runtime the spawned server task has not been
+            // polled yet. Raising SIGTERM now reproduces a caller signaling the
+            // daemon right after reading its startup line: without eager
+            // handler installation, SIGTERM either kills the process or is lost
+            // before the shutdown future registers its listener.
+            let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
+            assert_eq!(rc, 0, "failed to deliver SIGTERM to self");
+            let served = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+                .await
+                .expect("server did not observe SIGTERM sent before first poll")
+                .expect("server task panicked");
+            served.expect("server returned an I/O error during graceful shutdown");
+        });
     }
 }

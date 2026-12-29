@@ -1,7 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -13,18 +14,23 @@ use crate::manifest::{INDEX_FORMAT_VERSION, Manifest};
 use crate::partition::GenerationLayout;
 use crate::state::{read_json, sync_directory, sync_tree, write_json_atomic};
 
-const LAYOUT_VERSION: u32 = 2;
+// The CURRENT pointer format is independent of the per-partition layout.
+pub(crate) const LAYOUT_VERSION: u32 = if crate::source::ROOM_INCLUSIVE_IDS {
+    3
+} else {
+    2
+};
 const RETAINED_GENERATIONS: usize = 3;
 static GENERATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "internal-storage-probe-test"))]
 thread_local! {
     static STORAGE_PROBE_TEST_FAULT: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
     };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "internal-storage-probe-test"))]
 fn inject_storage_probe_test_fault() -> Result<()> {
     STORAGE_PROBE_TEST_FAULT.with(|fault| {
         if fault.replace(false) {
@@ -39,6 +45,11 @@ fn inject_storage_probe_test_fault() -> Result<()> {
 #[derive(Debug, Clone)]
 pub struct DataRoot {
     root: PathBuf,
+    /// Published generations whose manifest this process has already parsed and
+    /// checked, with that file's length and modification time. A generation is
+    /// immutable once published, so publishing the next one need not parse every
+    /// retained manifest again. Never persisted: each start checks from scratch.
+    checked: Arc<Mutex<BTreeMap<String, (u64, SystemTime)>>>,
 }
 
 /// An active generation [`DataRoot::prepare`] refused and dropped, so the
@@ -54,14 +65,57 @@ pub struct DiscardedGeneration {
 
 impl DataRoot {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            checked: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.root
     }
 
-    pub fn acquire_writer_lock(&self) -> Result<DataRootLock> {
+    #[cfg(feature = "internal-storage-probe-test")]
+    #[doc(hidden)]
+    pub fn fail_next_storage_probe_for_test() {
+        STORAGE_PROBE_TEST_FAULT.with(|fault| fault.set(true));
+    }
+
+    /// Host check: the storage suitability steps [`Self::lock_writer`] runs at
+    /// startup (local filesystem, enforced exclusive locks, durable rename and
+    /// atomic pointer replacement), without creating the root or taking the
+    /// writer lock. The probe works in a `.storage-probe-*` directory that it
+    /// removes, and that startup sweeps if this process is killed mid-probe.
+    pub fn check_startup_storage(&self) -> Result<()> {
+        if !fs::metadata(&self.root)
+            .map_err(|error| io_error(&self.root, error))?
+            .is_dir()
+        {
+            return Err(Error::State(format!(
+                "data directory is not a directory: {}",
+                self.root.display()
+            )));
+        }
+        reject_known_network_filesystem(&self.root)?;
+        probe_storage_semantics(&self.root)
+    }
+
+    /// Whether another process holds the writer lock that startup takes. Never
+    /// creates the lock file; the lock is released before returning.
+    pub fn writer_lock_held(&self) -> Result<bool> {
+        let lock_path = self.root.join("daemon.lock");
+        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_error(&lock_path, error)),
+        };
+        Ok(file.try_lock_exclusive().is_err())
+    }
+
+    /// Takes the writer lock and probes storage before returning it, without
+    /// cleaning generations. Inspect the as-found index before calling
+    /// [`DataRootLock::prepare`].
+    pub fn lock_writer(&self) -> Result<DataRootLock> {
         fs::create_dir_all(&self.root).map_err(|error| io_error(&self.root, error))?;
         reject_known_network_filesystem(&self.root)?;
 
@@ -75,11 +129,42 @@ impl DataRoot {
             .map_err(|error| io_error(&lock_path, error))?;
         file.try_lock_exclusive()
             .map_err(|_| Error::LockHeld(lock_path.clone()))?;
-
-        self.remove_abandoned_probes()?;
         probe_storage_semantics(&self.root)?;
-        self.prepare_locked()?;
-        Ok(DataRootLock { file })
+
+        Ok(DataRootLock {
+            file,
+            root: self.clone(),
+        })
+    }
+
+    pub fn acquire_writer_lock(&self) -> Result<DataRootLock> {
+        let lock = self.lock_writer()?;
+        lock.prepare_storage()?;
+        Ok(lock)
+    }
+
+    /// Top-level entries that can hold a current, staged, or legacy index.
+    pub const INDEX_ENTRIES: [&str; 4] = ["current.json", "generations", "meta.json", "semantic"];
+
+    /// An empty generations directory, locks and other daemon state are not
+    /// evidence of an index. Any entry inside generations (even staging) is.
+    pub fn has_index_entries(&self) -> Result<bool> {
+        for name in Self::INDEX_ENTRIES {
+            let path = self.root.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if name == "generations" && metadata.is_dir() => {
+                    let mut entries =
+                        fs::read_dir(&path).map_err(|error| io_error(&path, error))?;
+                    if entries.next().is_some() {
+                        return Ok(true);
+                    }
+                }
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(io_error(&path, error)),
+            }
+        }
+        Ok(false)
     }
 
     /// Prepares the root and reports what it had to throw away.
@@ -92,9 +177,7 @@ impl DataRoot {
     /// per-format eviction announces itself by name. Returning the reason makes
     /// the blunt instrument at least as explicable as the precise one.
     pub fn prepare(&self) -> Result<Option<DiscardedGeneration>> {
-        let discarded = self.discarded_generation();
-        drop(self.acquire_writer_lock()?);
-        Ok(discarded)
+        self.lock_writer()?.prepare()
     }
 
     /// Why the active pointer is about to be discarded, when there is one and
@@ -153,20 +236,61 @@ impl DataRoot {
     }
 
     pub fn create_candidate_from(&self, source: &GenerationPaths) -> Result<CandidateGeneration> {
-        source.validate()?;
+        self.validate_once(source)?;
         let candidate = self.create_candidate()?;
-        if let Err(error) = copy_tree_contents(&source.root, &candidate.staging_dir) {
+        if let Err(error) = copy_tree_contents(&source.root, &candidate.staging_dir, true) {
             let _ = fs::remove_dir_all(&candidate.staging_dir);
             return Err(error);
         }
         Ok(candidate)
     }
 
+    /// [`GenerationPaths::validate`], except that a manifest this process has
+    /// already checked is not parsed again while the file is unchanged. The
+    /// index directories are opened every time.
+    fn validate_once(&self, paths: &GenerationPaths) -> Result<()> {
+        let stamp = fs::metadata(&paths.manifest_path)
+            .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)))
+            .map_err(|error| io_error(&paths.manifest_path, error))?;
+        let known = self
+            .checked
+            .lock()
+            .is_ok_and(|checked| checked.get(&paths.id) == Some(&stamp));
+        if known {
+            return paths.validate_indexes().map(drop);
+        }
+        paths.validate()?;
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.insert(paths.id.clone(), stamp);
+        }
+        Ok(())
+    }
+
     pub fn publish(&self, candidate: CandidateGeneration) -> Result<GenerationPaths> {
         self.publish_inner(candidate, None)
     }
 
+    /// Only the immediate predecessor is eligible for an automatic sealed
+    /// rebuild. Unknown/newer formats fail closed through `active()`.
+    pub fn needs_room_identity_rebuild(&self) -> Result<bool> {
+        if !crate::source::ROOM_INCLUSIVE_IDS {
+            return Ok(false);
+        }
+        let path = self.root.join("current.json");
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let current: CurrentGeneration = read_json(&path)?;
+        Ok(current.layout_version == 2 && current.index_format_version == INDEX_FORMAT_VERSION - 1)
+    }
+
     pub fn active(&self) -> Result<Option<GenerationPaths>> {
+        Ok(self.active_with_layout()?.map(|(paths, _)| paths))
+    }
+
+    pub(crate) fn active_with_layout(
+        &self,
+    ) -> Result<Option<(GenerationPaths, Option<GenerationLayout>)>> {
         let current_path = self.root.join("current.json");
         if !current_path.is_file() {
             return Ok(None);
@@ -177,8 +301,8 @@ impl DataRoot {
             current.generation.clone(),
             self.root.join("generations").join(&current.generation),
         );
-        paths.validate()?;
-        Ok(Some(paths))
+        let layout = paths.validated_layout()?;
+        Ok(Some((paths, layout)))
     }
 
     /// The index directory a **reader** may open, or a refusal.
@@ -214,7 +338,7 @@ impl DataRoot {
     ) -> Result<GenerationPaths> {
         let candidate_paths =
             GenerationPaths::new(candidate.id.clone(), candidate.staging_dir.clone());
-        candidate_paths.validate()?;
+        self.validate_once(&candidate_paths)?;
         sync_tree(&candidate.staging_dir)?;
         inject_publish_fault(fault, PublishFault::CandidateSynced)?;
 
@@ -313,9 +437,12 @@ impl DataRoot {
                 continue;
             }
             let paths = GenerationPaths::new(id, entry.path());
-            if paths.validate().is_ok() {
+            if self.validate_once(&paths).is_ok() {
                 valid.push(paths);
             }
+        }
+        if let Ok(mut checked) = self.checked.lock() {
+            checked.retain(|id, _| valid.iter().any(|paths| paths.id == *id));
         }
         valid.sort_by(|left, right| generation_order(&right.id).cmp(&generation_order(&left.id)));
         Ok(valid)
@@ -430,6 +557,21 @@ impl DataRoot {
 #[derive(Debug)]
 pub struct DataRootLock {
     file: File,
+    root: DataRoot,
+}
+
+impl DataRootLock {
+    /// Prepares the locked root and reports a discarded active generation.
+    pub fn prepare(&self) -> Result<Option<DiscardedGeneration>> {
+        let discarded = self.root.discarded_generation();
+        self.prepare_storage()?;
+        Ok(discarded)
+    }
+
+    fn prepare_storage(&self) -> Result<()> {
+        self.root.remove_abandoned_probes()?;
+        self.root.prepare_locked()
+    }
 }
 
 impl Drop for DataRootLock {
@@ -479,28 +621,62 @@ impl GenerationPaths {
     }
 
     fn validate(&self) -> Result<()> {
+        self.validated_layout().map(drop)
+    }
+
+    fn validated_layout(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
+        let manifest = Manifest::load(&self.manifest_path)?;
+        let layout = self.validate_indexes()?;
+        for file in manifest.recorded_files().values() {
+            match (&file.resource, &layout) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    return Err(Error::State(format!(
+                        "desktop generation contains resource-scoped manifest entries: {}",
+                        self.root.display()
+                    )));
+                }
+                (None, Some(_)) => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry is missing its resource: {}",
+                        file.path
+                    )));
+                }
+                // An entry whose resource is absent from the layout is retained
+                // source state whose content is deliberately withheld until the
+                // registration can be verified and reindexed.
+                (Some(resource), Some(_)) if resource.vault_id != file.vault_id => {
+                    return Err(Error::State(format!(
+                        "OpenClast manifest entry does not match its vault: {}",
+                        file.path
+                    )));
+                }
+                (Some(_), Some(_)) => {}
+            }
+        }
+        Ok(layout)
+    }
+
+    fn require_present(&self) -> Result<()> {
         if !is_generation_id(&self.id) || !self.root.is_dir() {
             return Err(Error::State(format!(
                 "generation is missing or invalid: {}",
                 self.root.display()
             )));
         }
-        let manifest = Manifest::load(&self.manifest_path)?;
+        Ok(())
+    }
+
+    /// Everything about a generation except its manifest rows.
+    fn validate_indexes(&self) -> Result<Option<GenerationLayout>> {
+        self.require_present()?;
         let has_desktop_index = self.index_dir.join("meta.json").is_file();
         let has_partition_layout = self.layout_path.is_file();
         match (has_desktop_index, has_partition_layout) {
             (true, false) => {
                 validate_index_dir(&self.index_dir)?;
-                if manifest
-                    .recorded_files()
-                    .values()
-                    .any(|file| file.resource.is_some())
-                {
-                    return Err(Error::State(format!(
-                        "desktop generation contains resource-scoped manifest entries: {}",
-                        self.root.display()
-                    )));
-                }
+                Ok(None)
             }
             (false, true) => {
                 let layout = GenerationLayout::load(&self.layout_path)?;
@@ -518,32 +694,13 @@ impl GenerationPaths {
                     }
                     validate_index_dir(&index_dir)?;
                 }
-                for file in manifest.recorded_files().values() {
-                    let Some(resource) = &file.resource else {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry is missing its resource: {}",
-                            file.path
-                        )));
-                    };
-                    if resource.vault_id != file.vault_id {
-                        return Err(Error::State(format!(
-                            "OpenClast manifest entry does not match its vault: {}",
-                            file.path
-                        )));
-                    }
-                    // An entry whose resource is absent from the layout is retained
-                    // source state whose content is deliberately withheld until the
-                    // registration can be verified and reindexed.
-                }
+                Ok(Some(layout))
             }
-            _ => {
-                return Err(Error::State(format!(
-                    "generation is incomplete or has ambiguous profile state: {}",
-                    self.root.display()
-                )));
-            }
+            _ => Err(Error::State(format!(
+                "generation is incomplete or has ambiguous profile state: {}",
+                self.root.display()
+            ))),
         }
-        Ok(())
     }
 }
 
@@ -598,6 +755,8 @@ fn inject_publish_fault(fault: Option<PublishFault>, step: PublishFault) -> Resu
     Ok(())
 }
 
+pub(crate) const GENERATED_ID_BYTES: usize = 94;
+
 fn generation_id() -> Result<String> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -607,11 +766,13 @@ fn generation_id() -> Result<String> {
     let mut random = [0_u8; 8];
     getrandom::fill(&mut random)
         .map_err(|error| Error::State(format!("could not generate generation ID: {error}")))?;
-    Ok(format!(
+    let id = format!(
         "g-{nanos:039}-{:010}-{sequence:020}-{:020}",
         std::process::id(),
         u64::from_le_bytes(random)
-    ))
+    );
+    debug_assert_eq!(id.len(), GENERATED_ID_BYTES);
+    Ok(id)
 }
 
 fn is_generation_id(id: &str) -> bool {
@@ -641,7 +802,43 @@ fn validate_index_dir(index_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree_contents(source: &Path, destination: &Path) -> Result<()> {
+/// Tantivy names every file of a segment `<32 hex digits>.<component>`, creates
+/// it with `create_new`, and never opens it for writing again. Everything else
+/// in an index directory (`meta.json`, `.managed.json`, lock files) is mutable
+/// or locked by inode and must stay private to its generation.
+fn is_segment_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(id, component)| {
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !component.is_empty()
+        })
+}
+
+#[cfg(all(test, unix))]
+thread_local! { static REFUSE_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// Shares one immutable segment file with the next generation instead of
+/// copying it. `false` means the caller must copy: the filesystem has no hard
+/// links or refused this one.
+#[cfg(unix)]
+fn link_segment(source: &Path, destination: &Path) -> bool {
+    #[cfg(test)]
+    if REFUSE_LINKS.get() {
+        return false;
+    }
+    fs::hard_link(source, destination).is_ok()
+}
+
+/// Windows refuses to delete a file that is mapped through any of its names, so
+/// a segment shared with the generation being served would keep every retired
+/// generation on disk. Copy there.
+#[cfg(not(unix))]
+fn link_segment(_: &Path, _: &Path) -> bool {
+    false
+}
+
+fn copy_tree_contents(source: &Path, destination: &Path, generation_root: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.file_type().is_symlink() {
         return Err(Error::State(format!(
@@ -650,7 +847,9 @@ fn copy_tree_contents(source: &Path, destination: &Path) -> Result<()> {
         )));
     }
     if metadata.is_file() {
-        fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        if !(is_segment_file(source) && link_segment(source, destination)) {
+            fs::copy(source, destination).map_err(|error| io_error(destination, error))?;
+        }
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -667,7 +866,10 @@ fn copy_tree_contents(source: &Path, destination: &Path) -> Result<()> {
         .map_err(|error| io_error(source, error))?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        copy_tree_contents(&entry.path(), &destination.join(entry.file_name()))?;
+        if generation_root && entry.file_name() == crate::partition::LABEL_SIDECAR {
+            continue;
+        }
+        copy_tree_contents(&entry.path(), &destination.join(entry.file_name()), false)?;
     }
     Ok(())
 }
@@ -677,7 +879,7 @@ fn probe_storage_semantics(root: &Path) -> Result<()> {
     let probe_dir = root.join(format!(".storage-probe-{probe_id}"));
     let result = (|| -> Result<()> {
         fs::create_dir(&probe_dir).map_err(|error| io_error(&probe_dir, error))?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "internal-storage-probe-test"))]
         inject_storage_probe_test_fault()?;
 
         let lock_path = probe_dir.join("lock");
@@ -1260,6 +1462,81 @@ mod tests {
             fs::read_to_string(clone.index_dir.join("segment")).unwrap(),
             "changed"
         );
+    }
+
+    const SEGMENT: &str = "0123456789abcdef0123456789abcdef.store";
+
+    #[test]
+    fn only_segment_files_are_shared() {
+        for (name, shared) in [
+            (SEGMENT, true),
+            ("0123456789abcdef0123456789abcdef.12.del", true),
+            ("meta.json", false),
+            (".managed.json", false),
+            (".tantivy-writer.lock", false),
+            ("0123456789abcdef0123456789abcdef", false),
+            ("0123456789abcdef0123456789abcdeg.store", false),
+        ] {
+            assert_eq!(is_segment_file(Path::new(name)), shared, "{name}");
+        }
+    }
+
+    /// A shared file is one inode under two names. Removing or replacing either
+    /// name must leave the other generation's bytes alone, and a filesystem that
+    /// refuses links must end with the same contents by copying.
+    #[cfg(unix)]
+    #[test]
+    fn segments_are_linked_or_copied_with_identical_contents() {
+        use std::os::unix::fs::MetadataExt;
+        for refuse in [false, true] {
+            let temporary = tempdir().unwrap();
+            let root = DataRoot::new(temporary.path());
+            let _lock = root.acquire_writer_lock().unwrap();
+            let candidate = complete_desktop_candidate(&root);
+            fs::write(candidate.index_dir.join(SEGMENT), "immutable").unwrap();
+            let active = root.publish(candidate).unwrap();
+
+            REFUSE_LINKS.set(refuse);
+            let clone = root.create_candidate_from(&active);
+            REFUSE_LINKS.set(false);
+            let clone = clone.unwrap();
+            let inode = |dir: &Path, name: &str| fs::metadata(dir.join(name)).unwrap().ino();
+            assert_eq!(
+                inode(&active.index_dir, SEGMENT) == inode(&clone.index_dir, SEGMENT),
+                !refuse
+            );
+            assert_ne!(
+                inode(&active.index_dir, "meta.json"),
+                inode(&clone.index_dir, "meta.json")
+            );
+            assert_eq!(
+                fs::read(clone.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+            fs::remove_file(clone.index_dir.join(SEGMENT)).unwrap();
+            assert_eq!(
+                fs::read(active.index_dir.join(SEGMENT)).unwrap(),
+                b"immutable"
+            );
+        }
+    }
+
+    /// The per-process memo may not hide a manifest that changed on disk.
+    #[test]
+    fn a_checked_manifest_that_changes_is_checked_again() {
+        let temporary = tempdir().unwrap();
+        let root = DataRoot::new(temporary.path());
+        let _lock = root.acquire_writer_lock().unwrap();
+        let first = publish_complete_desktop(&root);
+        let second = publish_complete_desktop(&root);
+        assert_eq!(root.valid_generations().unwrap().len(), 2);
+        fs::write(&first.manifest_path, "not-json").unwrap();
+        assert_eq!(
+            root.valid_generations().unwrap(),
+            std::slice::from_ref(&second)
+        );
+        fs::write(&second.manifest_path, "not-json").unwrap();
+        assert!(root.create_candidate_from(&second).is_err());
     }
 
     #[test]

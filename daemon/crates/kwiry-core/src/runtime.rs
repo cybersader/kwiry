@@ -1,34 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest, Sha256};
+
+use crate::status::{IndexFreshness, IndexFreshnessState};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
+#[cfg(test)]
 use tantivy::IndexWriter;
-use tantivy::collector::DocSetCollector;
 use tantivy::index::SegmentId;
-use tantivy::query::AllQuery;
-use tantivy::schema::{Field, Value};
-use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
+use tantivy::indexer::NoMergePolicy;
+use tantivy::schema::Field;
+use tantivy::{Index, IndexReader, ReloadPolicy, Term};
 
 use crate::api::SearchFilters;
-use crate::chunk::ingest_file;
+use crate::chunk::{ingest_file_unless_recorded, ingest_file_with_room_handle};
 use crate::error::{Error, Result};
 use crate::generation::{DataRoot, DataRootLock};
+#[cfg(test)]
+use crate::index::WRITER_MEMORY_BYTES;
 use crate::index::{
-    Fields, build_schema, chunk_document, open_index_dir, register_lexical_analyzer,
+    Fields, build_schema, chunk_document, index_writer, open_index_dir, partition_sources,
+    register_lexical_analyzer, source_matches,
 };
-use crate::manifest::{
-    EvictionReport, Manifest, ManifestFile, ManifestFileOutcome, registration_fingerprint,
-    source_key,
-};
+use crate::manifest::{EvictionReport, Manifest, ManifestFile, registration_fingerprint};
 use crate::model::{
-    Config, FileIngestOutcome, FileOutcomeKind, HostProfile, IndexFreshnessBasis, IngestWarning,
-    LexicalSearchRequest, PreparedChunk, ResourceKey, RetrievalMetadata, SearchHit,
+    Config, DiscoveredFile, FileIngestOutcome, FileOutcomeKind, HostProfile, IndexFreshnessBasis,
+    IngestWarning, LexicalSearchRequest, PreparedChunk, ResourceKey, RetrievalMetadata, SearchHit,
+    SnapshotId,
 };
-use crate::partition::{GenerationLayout, partition_index_dir};
+use crate::partition::{GenerationLayout, PartitionEvidence, partition_index_dir};
+use crate::ranking::LexicalMatchQuality;
 #[cfg(feature = "internal-d5c-preview")]
 use crate::ranking::RelevanceProfile;
 #[cfg(feature = "internal-d5c-preview")]
@@ -40,7 +46,10 @@ use crate::reconcile::{
     AuditBudget, ObservationDecision, ObservationPolicy, PartitionScope, ReadReason, ReconcilePlan,
     ReconcileScope, RetentionReason, SourceSignals, plan_observation,
 };
-use crate::search::{PartitionReader, search_partitions, search_reader};
+use crate::search::{
+    LexicalSearchOutcome, PartitionReader, search_partitions_with_quality, search_reader,
+    search_reader_with_quality,
+};
 #[cfg(feature = "internal-d5c-preview")]
 use crate::search::{ProfileExecution, search_partitions_with_profile, search_reader_with_profile};
 use crate::semantic::{
@@ -53,12 +62,25 @@ const HYBRID_CANDIDATES: usize = 100;
 /// The contract's permitted fusion formula, standard constant.
 const RRF_K: f64 = 60.0;
 
-const WRITER_MEMORY_BYTES: usize = 50_000_000;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationSearchResult {
+    /// Only resources actually opened for this request, even if none matched.
+    pub snapshot_ids: BTreeMap<ResourceKey, Option<SnapshotId>>,
     pub generation: String,
     pub hits: Vec<SearchHit>,
+    pub lexical_match_quality: Option<LexicalMatchQuality>,
+}
+
+impl GenerationSearchResult {
+    /// Check the complete participating set, not just resources appearing in hits.
+    pub fn require_snapshot_ids(&self) -> Result<()> {
+        if self.snapshot_ids.is_empty() || self.snapshot_ids.values().any(Option::is_none) {
+            return Err(Error::State(
+                "participating resource has no reader snapshot label".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -66,6 +88,8 @@ pub struct SearchRuntime {
     active: Arc<ArcSwapOption<ActiveSearchIndex>>,
     semantic: Arc<ArcSwapOption<SemanticRuntime>>,
     freshness_basis: Arc<AtomicU8>,
+    resource_freshness: Arc<Mutex<BTreeMap<ResourceKey, ResourceFreshness>>>,
+    registered_resources: Arc<ArcSwapOption<BTreeSet<ResourceKey>>>,
 }
 
 impl Default for SearchRuntime {
@@ -80,6 +104,8 @@ impl SearchRuntime {
             active: Arc::new(ArcSwapOption::empty()),
             semantic: Arc::new(ArcSwapOption::empty()),
             freshness_basis: Arc::new(AtomicU8::new(0)),
+            resource_freshness: Arc::new(Mutex::new(BTreeMap::new())),
+            registered_resources: Arc::new(ArcSwapOption::empty()),
         }
     }
 
@@ -141,14 +167,32 @@ impl SearchRuntime {
     ) -> Result<GenerationSearchResult> {
         let active = self.active.load_full().ok_or(Error::IndexBuilding)?;
         match active.as_ref() {
-            ActiveSearchIndex::Desktop(index) => Ok(GenerationSearchResult {
-                generation: index.generation.clone(),
-                hits: index.search(query, limit, filters)?,
-            }),
+            ActiveSearchIndex::Desktop(index) => {
+                let outcome = index.search_with_quality(query, limit, filters)?;
+                Ok(GenerationSearchResult {
+                    snapshot_ids: BTreeMap::new(),
+                    generation: index.generation.clone(),
+                    hits: outcome.hits,
+                    lexical_match_quality: Some(outcome.match_quality),
+                })
+            }
             ActiveSearchIndex::OpenClast(_) => Err(Error::Auth(
                 "openclast search requires an explicit authorized resource set".to_owned(),
             )),
         }
+    }
+
+    /// Apply an accepted OpenClast registration snapshot before reconciliation.
+    /// Old generation partitions are not proof that a tuple is still registered.
+    pub fn set_openclast_registrations(&self, config: &Config) {
+        debug_assert_eq!(config.server.profile, HostProfile::OpenClast);
+        self.registered_resources.store(Some(Arc::new(
+            config
+                .vaults
+                .iter()
+                .filter_map(|vault| config.resource_key(vault))
+                .collect(),
+        )));
     }
 
     pub fn search_authorized(
@@ -173,20 +217,15 @@ impl SearchRuntime {
         profile: &RelevanceProfile,
         query_time_epoch_seconds: u64,
     ) -> Result<Vec<SearchHit>> {
-        let active = self.active.load_full().ok_or(Error::IndexBuilding)?;
-        match active.as_ref() {
-            ActiveSearchIndex::Desktop(_) => Err(Error::Auth(
-                "authorized resource search is unavailable in the desktop profile".to_owned(),
-            )),
-            ActiveSearchIndex::OpenClast(index) => index.search_with_profile(
-                query,
-                limit,
-                filters,
-                resources,
-                profile,
-                query_time_epoch_seconds,
-            ),
-        }
+        let (index, opened) = self.open_authorized_snapshot(filters, resources)?;
+        index.search_with_profile(
+            query,
+            limit,
+            filters,
+            &opened,
+            profile,
+            query_time_epoch_seconds,
+        )
     }
 
     pub fn search_authorized_with_generation(
@@ -196,16 +235,23 @@ impl SearchRuntime {
         filters: &SearchFilters,
         resources: &[ResourceKey],
     ) -> Result<GenerationSearchResult> {
-        let active = self.active.load_full().ok_or(Error::IndexBuilding)?;
-        match active.as_ref() {
-            ActiveSearchIndex::Desktop(_) => Err(Error::Auth(
-                "authorized resource search is unavailable in the desktop profile".to_owned(),
-            )),
-            ActiveSearchIndex::OpenClast(index) => Ok(GenerationSearchResult {
-                generation: index.generation.clone(),
-                hits: index.search(query, limit, filters, resources)?,
-            }),
-        }
+        let (index, opened) = self.open_authorized_snapshot(filters, resources)?;
+        index.search_opened(&opened, query, limit, filters, resources)
+    }
+
+    /// Bind the signed resource to the acquired physical reader before ranking. Neither
+    /// registration nor the active pointer is consulted again for the result's label.
+    pub fn search_labeled_resource(
+        &self,
+        query: &str,
+        limit: usize,
+        resource: &ResourceKey,
+    ) -> Result<GenerationSearchResult> {
+        let filters = SearchFilters::default();
+        let resources = std::slice::from_ref(resource);
+        let (index, opened) = self.open_authorized_snapshot(&filters, resources)?;
+        index.require_live_reader(&opened, resource)?;
+        index.search_opened(&opened, query, limit, &filters, resources)
     }
 
     /// Semantic-only search: nearest chunks by embedding distance, then
@@ -239,8 +285,10 @@ impl SearchRuntime {
         let mut hits = active.hydrate(&ordered, filters, Some(query))?;
         hits.truncate(limit);
         Ok(GenerationSearchResult {
+            snapshot_ids: BTreeMap::new(),
             generation: active.generation.clone(),
             hits,
+            lexical_match_quality: None,
         })
     }
 
@@ -262,10 +310,20 @@ impl SearchRuntime {
         limit: usize,
         filters: &SearchFilters,
     ) -> Result<GenerationSearchResult> {
+        self.search_hybrid_prepared_with_generation(query, query, limit, filters)
+    }
+
+    pub fn search_hybrid_prepared_with_generation(
+        &self,
+        lexical_query: &str,
+        semantic_query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<GenerationSearchResult> {
         let active = self.require_desktop_index()?;
         let semantic = self.require_semantic()?;
-        let lexical = active.search(query, HYBRID_CANDIDATES, filters)?;
-        let neighbors = semantic.search(query, HYBRID_CANDIDATES)?;
+        let lexical = active.search(lexical_query, HYBRID_CANDIDATES, filters)?;
+        let neighbors = semantic.search(semantic_query, HYBRID_CANDIDATES)?;
 
         let lexical_ids: Vec<String> = lexical.iter().map(|hit| hit.chunk_id.clone()).collect();
         let semantic_ids: Vec<String> = neighbors.into_iter().map(|hit| hit.chunk_id).collect();
@@ -274,11 +332,13 @@ impl SearchRuntime {
             .into_iter()
             .map(|trace| (trace.chunk_id, trace.fused_score as f32))
             .collect();
-        let mut hits = active.hydrate(&ordered, filters, Some(query))?;
+        let mut hits = active.hydrate(&ordered, filters, Some(semantic_query))?;
         hits.truncate(limit);
         Ok(GenerationSearchResult {
+            snapshot_ids: BTreeMap::new(),
             generation: active.generation.clone(),
             hits,
+            lexical_match_quality: None,
         })
     }
 
@@ -309,6 +369,216 @@ impl SearchRuntime {
         self.freshness_basis.store(value, Ordering::Release);
     }
 
+    /// Watcher evidence is scoped to the vaults whose paths changed. Unknown
+    /// delivery scope (overflow/config change) conservatively covers all rooms.
+    pub fn mark_resources_dirty(&self, config: &Config, scope: &ReconcileScope) -> Result<()> {
+        if config.server.profile != HostProfile::OpenClast {
+            return Ok(());
+        }
+        let mut states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        for resource in covered_resources(config, scope) {
+            let state = states.entry(resource).or_default();
+            state.epoch = state
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| Error::State("resource freshness epoch exhausted".into()))?;
+            state.state = IndexFreshnessState::Stale;
+        }
+        Ok(())
+    }
+
+    fn begin_resource_pass(
+        &self,
+        config: &Config,
+        scope: &ReconcileScope,
+    ) -> Result<BTreeMap<ResourceKey, u64>> {
+        let mut states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        let mut epochs = BTreeMap::new();
+        for resource in covered_resources(config, scope) {
+            let state = states.entry(resource.clone()).or_default();
+            state.state = IndexFreshnessState::Reconciling;
+            epochs.insert(resource, state.epoch);
+        }
+        Ok(epochs)
+    }
+
+    fn finish_resource_pass(
+        &self,
+        epochs: BTreeMap<ResourceKey, u64>,
+        incomplete: &BTreeSet<ResourceKey>,
+        succeeded: bool,
+    ) -> Result<()> {
+        let mut states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        for resource in incomplete {
+            states.entry(resource.clone()).or_default().state = IndexFreshnessState::Stale;
+        }
+        for (resource, epoch) in epochs {
+            let state = states.entry(resource.clone()).or_default();
+            state.state = if succeeded && !incomplete.contains(&resource) && state.epoch == epoch {
+                IndexFreshnessState::Current
+            } else {
+                IndexFreshnessState::Stale
+            };
+        }
+        Ok(())
+    }
+
+    fn record_room_walks(
+        &self,
+        walks: &BTreeMap<ResourceKey, RoomWalkOutcome>,
+        max_stale_serve_seconds: u64,
+        started: Instant,
+        published: bool,
+    ) -> Result<()> {
+        let mut states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        for (resource, outcome) in walks {
+            let state = states.entry(resource.clone()).or_default();
+            if matches!(outcome, RoomWalkOutcome::Complete) {
+                if published {
+                    state.walk = RoomWalkState::Ready;
+                }
+            } else {
+                // Carry the first failure across retries. A restart must not
+                // give unverified rows a new grace period. An initial partial
+                // walk may serve only when it retained no unverified rows.
+                state.state = IndexFreshnessState::Stale;
+                let since = match state.walk {
+                    RoomWalkState::Ready => Some(started),
+                    RoomWalkState::Failed { since, .. } => since,
+                    RoomWalkState::Unchecked => match outcome {
+                        RoomWalkOutcome::Incomplete {
+                            retained_unverified: false,
+                        } if published => Some(started),
+                        _ => None,
+                    },
+                };
+                state.walk = RoomWalkState::Failed {
+                    since,
+                    grace: Duration::from_secs(max_stale_serve_seconds),
+                };
+            }
+        }
+        Ok(())
+    }
+
+    fn open_authorized_snapshot<'a>(
+        &self,
+        filters: &SearchFilters,
+        resources: &'a [ResourceKey],
+    ) -> Result<(Arc<PartitionedSearchIndex>, OpenedResources<'a>)> {
+        // Reopening clears evidence under this lock before replacing the
+        // snapshot. Never combine a superseded snapshot with a new proof.
+        let states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        let active = self.active.load_full().ok_or(Error::IndexBuilding)?;
+        let ActiveSearchIndex::OpenClast(index) = active.as_ref() else {
+            return Err(Error::Auth(
+                "authorized resource search is unavailable in the desktop profile".into(),
+            ));
+        };
+        let opened =
+            self.open_authorized_resources_with_state(index, filters, resources, &states)?;
+        Ok((index.clone(), opened))
+    }
+
+    fn open_authorized_resources_with_state<'a>(
+        &self,
+        index: &PartitionedSearchIndex,
+        filters: &SearchFilters,
+        resources: &'a [ResourceKey],
+        states: &BTreeMap<ResourceKey, ResourceFreshness>,
+    ) -> Result<OpenedResources<'a>> {
+        let registered = self.registered_resources.load();
+        let now = Instant::now();
+        index.open_resources(filters, resources, |resource| {
+            registered
+                .as_ref()
+                .is_none_or(|keys| keys.contains(resource))
+                && states
+                    .get(resource)
+                    .is_some_and(|state| state.is_servable(now))
+        })
+    }
+
+    /// Recheck the effective set at response time. A changed authorized revision
+    /// makes an already-running search stale; forbidden publications do not.
+    pub fn authorized_freshness(
+        &self,
+        filters: &SearchFilters,
+        resources: &[ResourceKey],
+        served_generation: &str,
+    ) -> Result<IndexFreshness> {
+        self.scoped_freshness(filters, resources, served_generation, None)
+    }
+
+    /// Recheck eligibility on the installed reader, never relabel the answering one.
+    pub fn labeled_resource_freshness(
+        &self,
+        resource: &ResourceKey,
+        served_generation: &str,
+    ) -> Result<IndexFreshness> {
+        self.scoped_freshness(
+            &SearchFilters::default(),
+            std::slice::from_ref(resource),
+            served_generation,
+            Some(resource),
+        )
+    }
+
+    fn scoped_freshness(
+        &self,
+        filters: &SearchFilters,
+        resources: &[ResourceKey],
+        served_generation: &str,
+        live_resource: Option<&ResourceKey>,
+    ) -> Result<IndexFreshness> {
+        // Read freshness before loading the active snapshot, under the same
+        // lock that finishes a pass. Otherwise a completed publication between
+        // those reads could label a superseded response current.
+        let states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        let active = self.active.load_full().ok_or(Error::IndexBuilding)?;
+        let ActiveSearchIndex::OpenClast(index) = active.as_ref() else {
+            return Err(Error::Auth(
+                "scoped freshness requires the openclast profile".into(),
+            ));
+        };
+        let effective = effective_resources(filters, resources);
+        let opened =
+            self.open_authorized_resources_with_state(index, filters, resources, &states)?;
+        if let Some(resource) = live_resource {
+            index.require_live_reader(&opened, resource)?;
+        }
+        let current_generation = index.scoped_generation(filters, resources)?;
+        let mut worst = IndexFreshnessState::Current;
+        for resource in effective {
+            let state = states
+                .get(resource)
+                .map_or(IndexFreshnessState::Stale, |state| state.state);
+            worst = worse_freshness(worst, state);
+        }
+        if current_generation != served_generation {
+            worst = worse_freshness(worst, IndexFreshnessState::Stale);
+        }
+        Ok(IndexFreshness::new(worst, self.freshness_basis()))
+    }
+
     pub fn generation(&self) -> Option<String> {
         self.active.load_full().map(|active| match active.as_ref() {
             ActiveSearchIndex::Desktop(index) => index.generation.clone(),
@@ -334,9 +604,27 @@ impl SearchRuntime {
         })
     }
 
+    pub fn active_room_identity_format(&self) -> bool {
+        matches!(self.active.load_full().as_deref(),
+            Some(ActiveSearchIndex::OpenClast(index))
+                if index.format == crate::manifest::INDEX_FORMAT_VERSION && crate::source::ROOM_INCLUSIVE_IDS)
+    }
+
     fn install_desktop(&self, generation: Arc<SearchIndex>) {
         self.active
             .store(Some(Arc::new(ActiveSearchIndex::Desktop(generation))));
+    }
+
+    fn install_reopened_openclast(&self, generation: Arc<PartitionedSearchIndex>) -> Result<()> {
+        let mut states = self
+            .resource_freshness
+            .lock()
+            .map_err(|_| Error::State("resource freshness lock poisoned".into()))?;
+        // An on-disk generation is not evidence that its rooms are still
+        // servable. Even a caller reusing a SearchRuntime must re-prove them.
+        states.clear();
+        self.install_openclast(generation);
+        Ok(())
     }
 
     fn install_openclast(&self, generation: Arc<PartitionedSearchIndex>) {
@@ -349,14 +637,149 @@ impl SearchRuntime {
     }
 }
 
+#[derive(Clone)]
+struct ResourceFreshness {
+    state: IndexFreshnessState,
+    epoch: u64,
+    walk: RoomWalkState,
+}
+
+enum RoomWalkOutcome {
+    Complete,
+    Incomplete { retained_unverified: bool },
+}
+
+#[derive(Clone, Copy)]
+enum RoomWalkState {
+    Unchecked,
+    Ready,
+    Failed {
+        since: Option<Instant>,
+        grace: Duration,
+    },
+}
+
+impl ResourceFreshness {
+    fn is_servable(&self, now: Instant) -> bool {
+        match self.walk {
+            RoomWalkState::Failed { since, grace } => {
+                since.is_some_and(|start| now.saturating_duration_since(start) < grace)
+            }
+            RoomWalkState::Ready => true,
+            RoomWalkState::Unchecked => false,
+        }
+    }
+}
+
+impl Default for ResourceFreshness {
+    fn default() -> Self {
+        Self {
+            state: IndexFreshnessState::Stale,
+            epoch: 0,
+            walk: RoomWalkState::Unchecked,
+        }
+    }
+}
+
+fn covered_resources(config: &Config, scope: &ReconcileScope) -> BTreeSet<ResourceKey> {
+    config
+        .vaults
+        .iter()
+        .filter_map(|vault| config.resource_key(vault))
+        .filter(|resource| match scope {
+            ReconcileScope::Full => true,
+            ReconcileScope::Paths(paths) => paths.iter().any(|(id, _)| id == &resource.vault_id),
+            ReconcileScope::RoomPaths(paths) => paths.iter().any(|(key, _)| key == resource),
+        })
+        .collect()
+}
+
+fn effective_resources<'a>(
+    filters: &SearchFilters,
+    resources: &'a [ResourceKey],
+) -> BTreeSet<&'a ResourceKey> {
+    resources
+        .iter()
+        .filter(|resource| matches_resource_filters(filters, resource))
+        .collect()
+}
+
+fn matches_resource_filters(filters: &SearchFilters, resource: &ResourceKey) -> bool {
+    filters
+        .vault_id
+        .as_deref()
+        .is_none_or(|id| id == resource.vault_id)
+        && filters
+            .room
+            .as_deref()
+            .is_none_or(|room| room == resource.room_id)
+}
+
+fn worse_freshness(a: IndexFreshnessState, b: IndexFreshnessState) -> IndexFreshnessState {
+    fn rank(state: IndexFreshnessState) -> u8 {
+        match state {
+            IndexFreshnessState::Current => 0,
+            IndexFreshnessState::Reconciling => 1,
+            IndexFreshnessState::Stale => 2,
+            IndexFreshnessState::Unavailable => 3,
+        }
+    }
+    if rank(a) >= rank(b) { a } else { b }
+}
+
+// All binary lengths/counts use u64-LE, never platform-sized integers.
+fn digest_bytes(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+/// Transitional v1 revision. Compact serde JSON has deterministic struct field
+/// order and includes every persisted ManifestFile field (including optional
+/// fields according to their on-disk serde rules). Rows are source_key ordered,
+/// framed separately from their keys, and counted. No global timestamp/revision
+/// participates. Adding a persisted field automatically adds it to this digest.
+fn resource_revision(manifest: &Manifest, resource: &ResourceKey) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    digest_bytes(&mut digest, b"kwiry-resource-revision-v1");
+    for version in [
+        u64::from(manifest.manifest_version),
+        u64::from(manifest.index_format_version),
+        manifest.chunking_version,
+        u64::from(manifest.preparation_schema_version),
+        u64::from(manifest.format_identity_schema_version),
+    ] {
+        digest.update(version.to_le_bytes());
+    }
+    let files: Vec<_> = manifest
+        .files
+        .iter()
+        .filter(|(_, file)| file.resource.as_ref() == Some(resource))
+        .collect();
+    digest.update((files.len() as u64).to_le_bytes());
+    for (key, file) in files {
+        digest_bytes(&mut digest, key.as_bytes());
+        let bytes = serde_json::to_vec(file)
+            .map_err(|_| Error::State("resource revision serialization failed".into()))?;
+        digest_bytes(&mut digest, &bytes);
+    }
+    Ok(digest.finalize().into())
+}
+
 enum ActiveSearchIndex {
     Desktop(Arc<SearchIndex>),
     OpenClast(Arc<PartitionedSearchIndex>),
 }
 
+struct ReaderPartition {
+    index_dir: PathBuf,
+    revision: [u8; 32],
+    snapshot_id: Option<SnapshotId>,
+}
+
 struct PartitionedSearchIndex {
+    format: u32,
     generation: String,
-    partition_dirs: BTreeMap<ResourceKey, PathBuf>,
+    partitions: BTreeMap<ResourceKey, ReaderPartition>,
     /// Lazy per-resource readers. A partition is opened only after a
     /// request's authorized resource intersection selects it, then cached
     /// for the lifetime of this immutable generation; a generation swap
@@ -366,11 +789,52 @@ struct PartitionedSearchIndex {
     readers: std::sync::Mutex<BTreeMap<ResourceKey, Arc<SearchIndex>>>,
 }
 
+type OpenedResources<'a> = BTreeMap<&'a ResourceKey, Arc<SearchIndex>>;
+
+fn partition_readers<'a>(opened: &'a OpenedResources<'_>) -> Vec<PartitionReader<'a>> {
+    opened
+        .iter()
+        .map(|(resource, partition)| PartitionReader {
+            index: &partition.index,
+            fields: &partition.fields,
+            reader: &partition.reader,
+            resource,
+        })
+        .collect()
+}
+
+fn search_opened_with_quality(
+    opened: &OpenedResources<'_>,
+    query: &str,
+    limit: usize,
+    filters: &SearchFilters,
+) -> Result<LexicalSearchOutcome> {
+    // Test-only: hold an opened reader while a new generation publishes.
+    #[cfg(all(feature = "internal-stall-hook-test", debug_assertions))]
+    crate::stall_hook::pause_opened_reader();
+    search_partitions_with_quality(&partition_readers(opened), query, limit, filters)
+}
+
 impl PartitionedSearchIndex {
+    #[cfg(test)]
     fn open(active: &crate::generation::GenerationPaths) -> Result<Self> {
-        let layout = GenerationLayout::load(&active.layout_path)?;
-        let mut partition_dirs = BTreeMap::new();
+        let (manifest, _) = Manifest::load(&active.manifest_path)?.adopt();
+        Self::from_layout(
+            active,
+            GenerationLayout::load_generation(active)?,
+            &manifest,
+        )
+    }
+
+    /// `manifest` is the one this generation was published with.
+    fn from_layout(
+        active: &crate::generation::GenerationPaths,
+        layout: GenerationLayout,
+        manifest: &Manifest,
+    ) -> Result<Self> {
+        let mut partitions = BTreeMap::new();
         for partition in layout.partitions {
+            let revision = resource_revision(manifest, &partition.resource)?;
             let index_dir = partition_index_dir(&active.partitions_dir, &partition.resource);
             if !index_dir.join("meta.json").is_file() {
                 return Err(Error::State(format!(
@@ -378,8 +842,15 @@ impl PartitionedSearchIndex {
                     partition.partition_id
                 )));
             }
-            if partition_dirs
-                .insert(partition.resource.clone(), index_dir)
+            if partitions
+                .insert(
+                    partition.resource.clone(),
+                    ReaderPartition {
+                        index_dir,
+                        revision,
+                        snapshot_id: partition.snapshot_id,
+                    },
+                )
                 .is_some()
             {
                 return Err(Error::State(format!(
@@ -392,9 +863,106 @@ impl PartitionedSearchIndex {
         }
         Ok(Self {
             generation: active.id.clone(),
-            partition_dirs,
+            format: manifest.index_format_version,
+            partitions,
             readers: std::sync::Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Open the complete effective set in signed order before query work.
+    /// Retain the verified handles, but report all unavailable signed indexes
+    /// together, whether registration, expiry or reader opening failed.
+    fn open_resources<'a>(
+        &self,
+        filters: &SearchFilters,
+        resources: &'a [ResourceKey],
+        is_available: impl Fn(&ResourceKey) -> bool,
+    ) -> Result<OpenedResources<'a>> {
+        let mut indexes = Vec::new();
+        let mut opened = BTreeMap::new();
+        for (index, resource) in resources.iter().enumerate() {
+            if !matches_resource_filters(filters, resource) {
+                continue;
+            }
+            let reader = self
+                .partitions
+                .get(resource)
+                .filter(|_| is_available(resource))
+                .and_then(|p| self.authorized_reader(resource, &p.index_dir).ok());
+            if let Some(reader) = reader {
+                opened.insert(resource, reader);
+            } else {
+                indexes.push(index);
+            }
+        }
+        if indexes.is_empty() {
+            Ok(opened)
+        } else if crate::source::ROOM_INCLUSIVE_IDS {
+            Err(Error::UnavailableResourceIndexes(indexes))
+        } else {
+            Err(Error::ResourceUnavailable)
+        }
+    }
+
+    fn require_live_reader(
+        &self,
+        opened: &OpenedResources<'_>,
+        resource: &ResourceKey,
+    ) -> Result<()> {
+        let label = self
+            .partitions
+            .get(resource)
+            .and_then(|p| p.snapshot_id.as_ref());
+        if !opened.contains_key(resource) || !label.is_some_and(|id| id.is_live_check_label()) {
+            return Err(Error::UnavailableResourceIndexes(vec![0]));
+        }
+        Ok(())
+    }
+
+    fn search_opened(
+        &self,
+        opened: &OpenedResources<'_>,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+        resources: &[ResourceKey],
+    ) -> Result<GenerationSearchResult> {
+        let snapshot_ids = opened
+            .keys()
+            .map(|&key| (key.clone(), self.partitions[key].snapshot_id.clone()))
+            .collect();
+        let outcome = search_opened_with_quality(opened, query, limit, filters)?;
+        Ok(GenerationSearchResult {
+            snapshot_ids,
+            generation: self.scoped_generation(filters, resources)?,
+            hits: outcome.hits,
+            lexical_match_quality: Some(outcome.match_quality),
+        })
+    }
+
+    fn scoped_generation(
+        &self,
+        filters: &SearchFilters,
+        resources: &[ResourceKey],
+    ) -> Result<String> {
+        let effective = effective_resources(filters, resources);
+        let mut digest = Sha256::new();
+        digest.update(b"L");
+        digest.update((effective.len() as u64).to_le_bytes());
+        for resource in effective {
+            let partition = self
+                .partitions
+                .get(resource)
+                .ok_or(Error::ResourceUnavailable)?;
+            for field in [&resource.tenant_id, &resource.vault_id, &resource.room_id] {
+                digest_bytes(&mut digest, field.as_bytes());
+            }
+            digest_bytes(&mut digest, &partition.revision);
+        }
+        Ok(format!(
+            "v1-{}",
+            crate::encode_lower_hex(&digest.finalize())
+        ))
     }
 
     fn authorized_reader(
@@ -406,25 +974,22 @@ impl PartitionedSearchIndex {
             .readers
             .lock()
             .map_err(|_| Error::Index("partition reader cache mutex poisoned".to_owned()))?;
+        // A cached reader must not make a removed partition servable.
+        if !index_dir.join("meta.json").is_file() {
+            readers.remove(resource);
+            return Err(Error::ResourceUnavailable);
+        }
         if let Some(reader) = readers.get(resource) {
             return Ok(reader.clone());
         }
-        let partition = match SearchIndex::open(self.generation.clone(), index_dir) {
-            Ok(partition) => partition,
-            // The generation directory was pruned while this stale reader
-            // was still installed: a typed retriable state, not an
-            // internal error. The next generation swap resolves it.
-            Err(_) if !index_dir.join("meta.json").is_file() => {
-                return Err(Error::IndexBuilding);
-            }
-            Err(error) => return Err(error),
-        };
+        let partition = SearchIndex::open(self.generation.clone(), index_dir)?;
         partition.source_key_field()?;
         let partition = Arc::new(partition);
         readers.insert(resource.clone(), partition.clone());
         Ok(partition)
     }
 
+    #[cfg(test)]
     fn search(
         &self,
         query: &str,
@@ -432,45 +997,21 @@ impl PartitionedSearchIndex {
         filters: &SearchFilters,
         resources: &[ResourceKey],
     ) -> Result<Vec<SearchHit>> {
-        let mut selected = Vec::new();
-        let mut unique = BTreeSet::new();
-        for resource in resources {
-            if !unique.insert(resource) {
-                continue;
-            }
-            if filters
-                .vault_id
-                .as_deref()
-                .is_some_and(|vault_id| vault_id != resource.vault_id)
-                || filters
-                    .room
-                    .as_deref()
-                    .is_some_and(|room| room != resource.room_id)
-            {
-                continue;
-            }
-            let Some(index_dir) = self.partition_dirs.get(resource) else {
-                continue;
-            };
-            selected.push((resource, index_dir));
-        }
+        Ok(self
+            .search_with_quality(query, limit, filters, resources)?
+            .hits)
+    }
 
-        let opened = selected
-            .into_iter()
-            .map(|(resource, index_dir)| {
-                Ok((resource, self.authorized_reader(resource, index_dir)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let readers = opened
-            .iter()
-            .map(|(resource, partition)| PartitionReader {
-                index: &partition.index,
-                fields: &partition.fields,
-                reader: &partition.reader,
-                resource,
-            })
-            .collect::<Vec<_>>();
-        search_partitions(&readers, query, limit, filters)
+    #[cfg(test)]
+    fn search_with_quality(
+        &self,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+        resources: &[ResourceKey],
+    ) -> Result<LexicalSearchOutcome> {
+        let opened = self.open_resources(filters, resources, |_| true)?;
+        search_opened_with_quality(&opened, query, limit, filters)
     }
 
     #[cfg(feature = "internal-d5c-preview")]
@@ -479,52 +1020,14 @@ impl PartitionedSearchIndex {
         query: &str,
         limit: usize,
         filters: &SearchFilters,
-        resources: &[ResourceKey],
+        opened: &OpenedResources<'_>,
         profile: &RelevanceProfile,
         query_time_epoch_seconds: u64,
     ) -> Result<Vec<SearchHit>> {
         if matches!(profile, RelevanceProfile::LexicalV1) {
-            return self.search(query, limit, filters, resources);
+            return Ok(search_opened_with_quality(opened, query, limit, filters)?.hits);
         }
-
-        let mut selected = Vec::new();
-        let mut unique = BTreeSet::new();
-        for resource in resources {
-            if !unique.insert(resource) {
-                continue;
-            }
-            if filters
-                .vault_id
-                .as_deref()
-                .is_some_and(|vault_id| vault_id != resource.vault_id)
-                || filters
-                    .room
-                    .as_deref()
-                    .is_some_and(|room| room != resource.room_id)
-            {
-                continue;
-            }
-            let Some(index_dir) = self.partition_dirs.get(resource) else {
-                continue;
-            };
-            selected.push((resource, index_dir));
-        }
-
-        let opened = selected
-            .into_iter()
-            .map(|(resource, index_dir)| {
-                Ok((resource, self.authorized_reader(resource, index_dir)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let readers = opened
-            .iter()
-            .map(|(resource, partition)| PartitionReader {
-                index: &partition.index,
-                fields: &partition.fields,
-                reader: &partition.reader,
-                resource,
-            })
-            .collect::<Vec<_>>();
+        let readers = partition_readers(opened);
         search_partitions_with_profile(
             &readers,
             query,
@@ -563,6 +1066,22 @@ impl SearchIndex {
 
     fn search(&self, query: &str, limit: usize, filters: &SearchFilters) -> Result<Vec<SearchHit>> {
         search_reader(
+            &self.index,
+            &self.fields,
+            &self.reader,
+            query,
+            limit,
+            filters,
+        )
+    }
+
+    fn search_with_quality(
+        &self,
+        query: &str,
+        limit: usize,
+        filters: &SearchFilters,
+    ) -> Result<LexicalSearchOutcome> {
+        search_reader_with_quality(
             &self.index,
             &self.fields,
             &self.reader,
@@ -620,6 +1139,10 @@ impl SearchIndex {
 
 struct VaultObservations {
     outcomes: Vec<FileIngestOutcome>,
+    /// Sources this pass read and hashed whose bytes are exactly the ones their
+    /// recorded row was prepared from, so they were not prepared again.
+    verified_keys: Vec<String>,
+    whole_walk_failed: bool,
     reused_keys: BTreeSet<String>,
     enumeration: EnumerationResult,
     source_files_read: usize,
@@ -637,6 +1160,22 @@ struct VaultObservationContext<'a> {
     /// Watcher-evidence relative paths for this vault. Forces byte reads
     /// for matching sources; never restricts enumeration or deletion.
     read_scope: Option<&'a BTreeSet<String>>,
+    room_roots: Option<&'a crate::room_walk::RoomRoots>,
+    /// Rows this process prepared itself. A row it only inherited from disk is
+    /// never trusted to describe its bytes, so it is prepared again once.
+    prepared: Option<&'a PreparedRows>,
+}
+
+type PreparedRows = BTreeMap<String, ManifestFile>;
+
+impl VaultObservationContext<'_> {
+    /// Manifest history can outlive a withheld partition. Only compare against
+    /// history whose chunks actually exist in the partition carried forward.
+    fn reusable<'a>(&self, previous: &'a Manifest, key: &str) -> Option<&'a ManifestFile> {
+        previous.files.get(key).filter(|_| {
+            matches!(self.scope, PartitionScope::Whole) || self.previous_resource.is_some()
+        })
+    }
 }
 
 fn observe_vault(
@@ -644,14 +1183,19 @@ fn observe_vault(
     previous: &Manifest,
     context: &VaultObservationContext<'_>,
     audit: &mut AuditBudget,
+    needs_full_read: impl FnOnce(usize, &[FileIngestOutcome], &[String]) -> bool,
 ) -> VaultObservations {
-    let enumeration = discover_vault(vault);
+    let (mut enumeration, secure_read) = match context.room_roots {
+        Some(roots) => roots.walk(vault),
+        None => (discover_vault(vault), None),
+    };
     let mut decisions = Vec::with_capacity(enumeration.files.len());
     let mut audit_candidates = Vec::new();
 
     for file in &enumeration.files {
-        let key = source_key(&vault.id, &file.relative_path);
-        let previous_file = previous.files.get(&key);
+        let key =
+            crate::source::room_source_key(&vault.id, vault.room.as_deref(), &file.relative_path);
+        let previous_file = context.reusable(previous, &key);
         let previous_scope = previous_file.map(|file| match context.scope {
             PartitionScope::Whole => PartitionScope::Whole,
             PartitionScope::Resource(current) => PartitionScope::Resource(
@@ -664,24 +1208,23 @@ fn observe_vault(
         // A source whose chunks are missing from the semantic store (boot
         // backfill, semantic newly enabled) needs its bytes even when the
         // lexical metadata is reusable.
-        let semantic_backfill = context.policy.basis != IndexFreshnessBasis::StrictHash
-            && match (context.semantic, previous_file) {
-                (Some(runtime), Some(previous_file)) if previous_file.chunk_count > 0 => {
-                    // Compared against the same value the store records, which
-                    // binds the format identity as well as the bytes — so a
-                    // format whose extractor moved is backfilled rather than
-                    // left with vectors of text that is no longer produced.
-                    runtime.source_hash(&key).ok().flatten().as_deref()
-                        != Some(
-                            embedding_source_identity(
-                                &previous_file.content_hash,
-                                previous_file.format,
-                            )
-                            .as_str(),
+        let semantic_backfill = match (context.semantic, previous_file) {
+            (Some(runtime), Some(previous_file)) if previous_file.chunk_count > 0 => {
+                // Compared against the same value the store records, which
+                // binds the format identity as well as the bytes — so a
+                // format whose extractor moved is backfilled rather than
+                // left with vectors of text that is no longer produced.
+                runtime.source_hash(&key).ok().flatten().as_deref()
+                    != Some(
+                        embedding_source_identity(
+                            &previous_file.content_hash,
+                            previous_file.format,
                         )
-                }
-                _ => false,
-            };
+                        .as_str(),
+                    )
+            }
+            _ => false,
+        };
         let forced_read = context
             .read_scope
             .is_some_and(|paths| paths.contains(&file.relative_path));
@@ -700,41 +1243,108 @@ fn observe_vault(
         if decision == ObservationDecision::ReuseMetadata {
             audit_candidates.push((key.clone(), file.byte_length));
         }
-        decisions.push((file, key, decision));
+        let recorded = previous_file.filter(|row| {
+            context.prepared.and_then(|rows| rows.get(&key)) == Some(row)
+                && !semantic_backfill
+                && previous_scope.as_ref() == Some(context.scope)
+                && row.reproducible_from(file, context.registration_fingerprint)
+        });
+        decisions.push((file, key, decision, recorded));
     }
 
     let audited = audit.select(&audit_candidates);
     let mut outcomes = Vec::new();
-    let mut reused_keys = BTreeSet::new();
+    let mut verified_keys = Vec::new();
+    let mut deferred = Vec::new();
     let mut source_files_read = 0;
     let mut source_bytes_read = 0;
-    for (file, key, decision) in decisions {
+    let nesting = || {
+        secure_read
+            .as_ref()
+            .is_some_and(crate::room_walk::RoomRead::nesting_detected)
+    };
+    let mut read = |file: &DiscoveredFile,
+                    key,
+                    recorded: Option<&ManifestFile>,
+                    outcomes: &mut Vec<_>,
+                    verified_keys: &mut Vec<_>| {
+        source_files_read += 1;
+        let secure = secure_read.as_ref();
+        let outcome = match recorded {
+            Some(row) => match ingest_file_unless_recorded(vault, file, secure, row) {
+                Some(outcome) => outcome,
+                None => {
+                    source_bytes_read += file.byte_length;
+                    verified_keys.push(key);
+                    return;
+                }
+            },
+            None => ingest_file_with_room_handle(vault, file, secure),
+        };
+        if outcome.content_hash.is_some() {
+            source_bytes_read += outcome.byte_length;
+        }
+        outcomes.push(outcome);
+    };
+    for (file, key, decision, recorded) in decisions {
         let read_reason = match decision {
             ObservationDecision::ReadHash(reason) => Some(reason),
             ObservationDecision::ReuseMetadata if audited.contains(&key) => Some(ReadReason::Audit),
             ObservationDecision::ReuseMetadata => None,
         };
         if read_reason.is_some() {
-            let outcome = ingest_file(vault, file);
-            source_files_read += 1;
-            if outcome.content_hash.is_some() {
-                source_bytes_read += outcome.byte_length;
+            read(file, key, recorded, &mut outcomes, &mut verified_keys);
+            if nesting() {
+                break;
             }
-            outcomes.push(outcome);
+        } else {
+            deferred.push((file, key, recorded));
+        }
+    }
+    // Finish this same pinned walk if the normal observation found a row change.
+    // Already-read sources (including watcher hints and audits) are not read twice.
+    let full = needs_full_read(enumeration.files.len(), &outcomes, &verified_keys);
+    let mut reused_keys = BTreeSet::new();
+    for (file, key, recorded) in deferred {
+        if full {
+            if nesting() {
+                break;
+            }
+            read(file, key, recorded, &mut outcomes, &mut verified_keys);
         } else {
             reused_keys.insert(key);
         }
     }
-
+    let nesting_detected = nesting();
+    if nesting_detected {
+        enumeration = crate::room_walk::nesting_failure(vault);
+        outcomes.clear();
+        verified_keys.clear();
+        reused_keys.clear();
+    }
     VaultObservations {
         outcomes,
+        verified_keys,
+        whole_walk_failed: nesting_detected
+            || (context.room_roots.is_some() && secure_read.is_none()),
         reused_keys,
         enumeration,
         source_files_read,
         source_bytes_read,
         audited_sources: audited.len(),
-        audit_pending: audit_candidates.len() > audited.len(),
+        audit_pending: !full && audit_candidates.len() > audited.len(),
     }
+}
+
+/// The warning a fresh preparation of an unchanged source would repeat.
+fn recorded_warning(
+    vault: &crate::model::VaultRegistration,
+    row: &ManifestFile,
+) -> Option<IngestWarning> {
+    row.warning.clone().map(|message| IngestWarning {
+        path: vault.path.join(&row.path),
+        message,
+    })
 }
 
 fn system_time_nanos() -> u128 {
@@ -743,13 +1353,24 @@ fn system_time_nanos() -> u128 {
         .map_or(0, |duration| duration.as_nanos())
 }
 
-fn vault_read_scope(scope: &ReconcileScope, vault_id: &str) -> Option<BTreeSet<String>> {
+fn vault_read_scope(
+    scope: &ReconcileScope,
+    vault_id: &str,
+    resource: Option<&ResourceKey>,
+) -> Option<BTreeSet<String>> {
     match scope {
         ReconcileScope::Full => None,
         ReconcileScope::Paths(paths) => Some(
             paths
                 .iter()
-                .filter(|(scoped_vault, _)| scoped_vault == vault_id)
+                .filter(|(id, _)| id == vault_id)
+                .map(|(_, path)| path.clone())
+                .collect(),
+        ),
+        ReconcileScope::RoomPaths(paths) => Some(
+            paths
+                .iter()
+                .filter(|(key, _)| Some(key) == resource)
                 .map(|(_, path)| path.clone())
                 .collect(),
         ),
@@ -765,6 +1386,7 @@ struct DesktopIndexManager {
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
 }
 
@@ -840,6 +1462,7 @@ impl DesktopIndexManager {
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
         })
     }
@@ -854,6 +1477,7 @@ impl DesktopIndexManager {
 
     pub fn reconcile(&mut self, config: Config, scope: &ReconcileScope) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
+        let mut newly_prepared = Vec::new();
         // Semantic state reconciles by its own stored hashes, so every
         // discovered source is offered; unchanged ones short-circuit.
         let mut semantic_sources =
@@ -878,7 +1502,9 @@ impl DesktopIndexManager {
                 config.indexing.audit_sources_per_pass,
                 config.indexing.audit_bytes_per_pass,
             ),
-            ReconcileScope::Paths(_) => AuditBudget::new(self.audit_cursor, 0, 0),
+            ReconcileScope::Paths(_) | ReconcileScope::RoomPaths(_) => {
+                AuditBudget::new(self.audit_cursor, 0, 0)
+            }
         };
         self.runtime.set_freshness_basis(config.indexing.basis);
         let configured_ids: HashSet<_> = config
@@ -923,7 +1549,7 @@ impl DesktopIndexManager {
                 .map(|(key, _)| key.clone())
                 .collect();
             let semantic_runtime = self.runtime.semantic.load_full();
-            let vault_read_scope = vault_read_scope(scope, &vault.id);
+            let vault_read_scope = vault_read_scope(scope, &vault.id, None);
             let observed = observe_vault(
                 vault,
                 &self.manifest,
@@ -934,8 +1560,11 @@ impl DesktopIndexManager {
                     policy: observation_policy,
                     semantic: semantic_runtime.as_deref(),
                     read_scope: vault_read_scope.as_ref(),
+                    room_roots: None,
+                    prepared: Some(&self.prepared),
                 },
                 &mut audit,
+                |_, _, _| false,
             );
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
             warnings.extend(observed.enumeration.warnings);
@@ -944,9 +1573,18 @@ impl DesktopIndexManager {
             audited_sources += observed.audited_sources;
             audit_pending |= observed.audit_pending;
             let mut seen_keys = observed.reused_keys;
-
+            // The candidate manifest already carries these rows, and semantic
+            // state was checked against them before the read was cut short.
+            for key in observed.verified_keys {
+                warnings.extend(recorded_warning(vault, &self.manifest.files[&key]));
+                seen_keys.insert(key);
+            }
             for outcome in observed.outcomes {
-                let key = source_key(&outcome.vault_id, &outcome.path);
+                let key = crate::source::room_source_key(
+                    &outcome.vault_id,
+                    outcome.room.as_deref(),
+                    &outcome.path,
+                );
                 if let Some(warning) = outcome.warning.clone() {
                     warnings.push(warning);
                 }
@@ -962,6 +1600,7 @@ impl DesktopIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
+                newly_prepared.push((key.clone(), next_file.clone()));
                 if !outcome.chunks.is_empty() {
                     semantic_sources.insert(
                         key.clone(),
@@ -1086,6 +1725,11 @@ impl DesktopIndexManager {
         if publish_generation {
             self.manifest = plan.next_manifest;
         }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
+        }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
         }
@@ -1119,25 +1763,35 @@ struct OpenClastIndexManager {
     _lock: DataRootLock,
     data_root: DataRoot,
     active: crate::generation::GenerationPaths,
-    layout: GenerationLayout,
     runtime: SearchRuntime,
     manifest: Manifest,
     config: Config,
     audit_cursor: usize,
+    prepared: PreparedRows,
     evictions: EvictionReport,
+    room_retries: BTreeSet<(ResourceKey, String)>,
+    pending_storage_warnings: Vec<IngestWarning>,
 }
 
 impl OpenClastIndexManager {
     fn open(config: Config, data_dir: &Path, runtime: SearchRuntime) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        crate::room_walk::probe_openclast_ingestion(data_dir, &config.vaults)?;
+        crate::room_boundary::validate_ingestion_roots(&config, &[])?;
+        crate::room_boundary::validate_data_root(&config, data_dir)?;
         let data_root = DataRoot::new(data_dir);
         let lock = data_root.acquire_writer_lock()?;
-        let mut active = data_root.active()?.ok_or_else(|| {
+        let (mut active, layout) = data_root.active_with_layout()?.ok_or_else(|| {
             Error::State("IG-1 generation is missing; run `kwiry index` first".to_owned())
         })?;
         // Same mandatory open-time eviction as the desktop profile, addressed
         // per partition. `GenerationPaths::validate` has already refused any
         // OpenClast row without a resource, so every evicted key is addressable.
         let (mut manifest, evictions) = Manifest::load(&active.manifest_path)?.adopt();
+        let mut layout = layout
+            .ok_or_else(|| Error::State("expected partitioned generation".into()))?
+            .with_generation_labels(&active);
+        let mut pending_storage_warnings = Vec::new();
         if !evictions.is_empty() {
             let mut evicted_by_resource = BTreeMap::<ResourceKey, BTreeSet<String>>::new();
             for (key, evicted) in &evictions.evicted {
@@ -1166,6 +1820,15 @@ impl OpenClastIndexManager {
                     let (index, fields) = open_index_dir(&index_dir)?;
                     apply_index_updates(&index, &fields, Some(keys), None, Some(resource))?;
                 }
+                for p in &mut layout.partitions {
+                    p.snapshot_id = if evicted_by_resource.contains_key(&p.resource) {
+                        PartitionEvidence::NoWalk
+                    } else {
+                        PartitionEvidence::UnchangedLiveRows(p.snapshot_id.as_ref())
+                    }
+                    .publication_label();
+                }
+                layout.save_candidate(&candidate, &mut pending_storage_warnings)?;
                 manifest.save(&candidate.manifest_path())?;
                 Ok(())
             })();
@@ -1174,15 +1837,16 @@ impl OpenClastIndexManager {
                 return Err(error);
             }
             active = data_root.publish(candidate)?;
+            layout = GenerationLayout::load_generation(&active)?;
         } else {
             // The same repair the desktop profile applies, per partition: this
             // profile addresses deletions per resource, so an inherited
             // generation can hold them in any subset of its partitions.
             let mut inherited: Vec<ResourceKey> = Vec::new();
-            for partition in GenerationLayout::load(&active.layout_path)?.partitions {
+            for partition in &layout.partitions {
                 let index_dir = partition_index_dir(&active.partitions_dir, &partition.resource);
                 if index_dir.join("meta.json").is_file() && holds_resident_deletions(&index_dir)? {
-                    inherited.push(partition.resource);
+                    inherited.push(partition.resource.clone());
                 }
             }
             if !inherited.is_empty() {
@@ -1194,6 +1858,13 @@ impl OpenClastIndexManager {
                         let index_dir = partition_index_dir(&candidate.partitions_dir, resource);
                         repair_inherited_generation(&index_dir)?;
                     }
+                    // Expunging deleted documents neither adds nor removes live chunks.
+                    for p in &mut layout.partitions {
+                        p.snapshot_id =
+                            PartitionEvidence::UnchangedLiveRows(p.snapshot_id.as_ref())
+                                .publication_label();
+                    }
+                    layout.save_candidate(&candidate, &mut pending_storage_warnings)?;
                     manifest.save(&candidate.manifest_path())?;
                     Ok(())
                 })();
@@ -1202,23 +1873,27 @@ impl OpenClastIndexManager {
                     return Err(error);
                 }
                 active = data_root.publish(candidate)?;
+                layout = GenerationLayout::load_generation(&active)?;
             }
         }
         let audit_cursor = manifest.state_revision as usize;
-        let layout = GenerationLayout::load(&active.layout_path)?;
-        let search = Arc::new(PartitionedSearchIndex::open(&active)?);
+        let search = Arc::new(PartitionedSearchIndex::from_layout(
+            &active, layout, &manifest,
+        )?);
         runtime.set_freshness_basis(config.indexing.basis);
-        runtime.install_openclast(search);
+        runtime.install_reopened_openclast(search)?;
         Ok(Self {
             _lock: lock,
             data_root,
             active,
-            layout,
             runtime,
             manifest,
             config,
             audit_cursor,
+            prepared: PreparedRows::new(),
             evictions,
+            room_retries: BTreeSet::new(),
+            pending_storage_warnings,
         })
     }
 
@@ -1231,13 +1906,44 @@ impl OpenClastIndexManager {
     }
 
     fn reconcile(&mut self, config: Config, scope: &ReconcileScope) -> Result<ReconcileReport> {
+        crate::room_boundary::validate_ingestion_roots(&config, &self.config.vaults)?;
+        let epochs = self.runtime.begin_resource_pass(&config, scope)?;
+        let mut incomplete = BTreeSet::new();
+        let max_stale_serve_seconds = config.indexing.max_stale_serve_seconds;
+        let started = Instant::now();
+        let mut walks = BTreeMap::new();
+        let result = self.reconcile_inner(config, scope, &mut incomplete, &mut walks);
+        self.runtime
+            .record_room_walks(&walks, max_stale_serve_seconds, started, result.is_ok())?;
+        self.runtime
+            .finish_resource_pass(epochs, &incomplete, result.is_ok())?;
+        result
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        config: Config,
+        scope: &ReconcileScope,
+        incomplete: &mut BTreeSet<ResourceKey>,
+        walks: &mut BTreeMap<ResourceKey, RoomWalkOutcome>,
+    ) -> Result<ReconcileReport> {
         let mut plan = ReconcilePlan::new(&self.manifest);
-        let mut next_resources: BTreeSet<_> = self
-            .layout
+        let mut newly_prepared = Vec::new();
+        let mut next_room_retries = BTreeSet::new();
+        let installed = self
+            .runtime
+            .active
+            .load_full()
+            .ok_or(Error::IndexBuilding)?;
+        let ActiveSearchIndex::OpenClast(reader) = installed.as_ref() else {
+            return Err(Error::IndexBuilding);
+        };
+        let serving: BTreeMap<_, _> = reader
             .partitions
             .iter()
-            .map(|partition| partition.resource.clone())
+            .map(|(key, p)| (key.clone(), p.snapshot_id.clone()))
             .collect();
+        let mut next_resources = serving.clone();
         let mut warnings = Vec::new();
         let mut unavailable_vaults = Vec::new();
         let mut source_files_read = 0;
@@ -1258,40 +1964,43 @@ impl OpenClastIndexManager {
                 config.indexing.audit_sources_per_pass,
                 config.indexing.audit_bytes_per_pass,
             ),
-            ReconcileScope::Paths(_) => AuditBudget::new(self.audit_cursor, 0, 0),
+            ReconcileScope::Paths(_) | ReconcileScope::RoomPaths(_) => {
+                AuditBudget::new(self.audit_cursor, 0, 0)
+            }
         };
         self.runtime.set_freshness_basis(config.indexing.basis);
-        let configured_ids: HashSet<_> = config
-            .vaults
-            .iter()
-            .map(|vault| vault.id.as_str())
-            .collect();
-        let previous_resources = resources_by_vault(&self.layout)?;
         let current_fingerprints: BTreeMap<_, _> = config
             .vaults
             .iter()
-            .map(|vault| (vault.id.clone(), registration_fingerprint(vault)))
-            .collect();
-
+            .map(|vault| {
+                config
+                    .resource_key(vault)
+                    .map(|resource| (resource, registration_fingerprint(vault)))
+                    .ok_or_else(|| {
+                        Error::State("registered OpenClast vault has no exact room".to_owned())
+                    })
+            })
+            .collect::<Result<_>>()?;
+        // Removed registrations never retain content, including the other room
+        // of a repeated vault. Removing a layout entry drops the full partition.
         let removed_keys: Vec<_> = self
             .manifest
             .files
             .iter()
-            .filter(|(_, file)| !configured_ids.contains(file.vault_id.as_str()))
+            .filter(|(_, file)| {
+                file.resource
+                    .as_ref()
+                    .is_none_or(|resource| !current_fingerprints.contains_key(resource))
+            })
             .map(|(key, _)| key.clone())
             .collect();
         for key in removed_keys {
-            let previous_file = &self.manifest.files[&key];
             plan.remove_manifest_source(&key);
-            if let Some(resource) = previous_file.resource.clone() {
-                plan.remove_index_source(key.clone(), PartitionScope::Resource(resource));
-            }
-            if let Some(resource) = previous_resources.get(&previous_file.vault_id).cloned() {
-                plan.remove_index_source(key.clone(), PartitionScope::Resource(resource));
-            }
         }
-        next_resources.retain(|resource| configured_ids.contains(resource.vault_id.as_str()));
+        next_resources.retain(|resource, _| current_fingerprints.contains_key(resource));
 
+        let mut fresh_indexes = BTreeSet::new();
+        let mut failed_walks = BTreeMap::new();
         for vault in &config.vaults {
             let resource = config.resource_key(vault).ok_or_else(|| {
                 Error::State(format!(
@@ -1299,28 +2008,41 @@ impl OpenClastIndexManager {
                     vault.id
                 ))
             })?;
-            let previous_resource = previous_resources.get(&vault.id).cloned();
-            let fingerprint = &current_fingerprints[&vault.id];
-            let resource_reclassified = previous_resource
-                .as_ref()
-                .is_some_and(|previous| previous != &resource);
-            let registration_reclassified = self
+            let previous_resource = next_resources
+                .get_key_value(&resource)
+                .map(|(key, _)| key.clone());
+            let previous_label = next_resources.get(&resource).cloned().flatten();
+            let label_changed = previous_label != vault.snapshot_id;
+            let fingerprint = &current_fingerprints[&resource];
+            let vault_reclassified = self
                 .manifest
                 .files
                 .values()
-                .filter(|file| file.vault_id == vault.id)
-                .any(|file| {
-                    file.registration_fingerprint != fingerprint.as_str()
-                        || file.resource.as_ref() != Some(&resource)
+                .filter(|file| file.resource.as_ref() == Some(&resource))
+                .any(|file| file.registration_fingerprint != *fingerprint);
+            let vault_reclassified = vault_reclassified
+                || self.config.vaults.iter().any(|old| {
+                    old.id == vault.id && old.room == vault.room && old.path != vault.path
                 });
-            let vault_reclassified = resource_reclassified || registration_reclassified;
-            if vault_reclassified && let Some(previous) = previous_resource.as_ref() {
-                next_resources.remove(previous);
+            if vault_reclassified {
+                next_resources.remove(&resource);
             }
+            let room_roots =
+                crate::room_walk::RoomRoots::capture(&config, Some(self.data_root.path()));
+            let index_dir = partition_index_dir(&self.active.partitions_dir, &resource);
+            let has_partition = index_dir.join("meta.json").is_file();
             if !vault.path.is_dir() {
+                failed_walks.insert(resource.clone(), label_changed);
+                walks.insert(
+                    resource.clone(),
+                    RoomWalkOutcome::Incomplete {
+                        retained_unverified: true,
+                    },
+                );
+                incomplete.insert(resource.clone());
                 unavailable_vaults.push(vault.id.clone());
                 for (key, file) in &self.manifest.files {
-                    if file.vault_id == vault.id {
+                    if file.resource.as_ref() == Some(&resource) {
                         plan.retain_source(key, file, RetentionReason::VaultUnavailable);
                     }
                 }
@@ -1335,29 +2057,118 @@ impl OpenClastIndexManager {
                 });
                 continue;
             }
-            next_resources.insert(resource.clone());
             let previous_keys: Vec<_> = self
                 .manifest
                 .files
                 .iter()
-                .filter(|(_, file)| file.vault_id == vault.id)
+                .filter(|(_, file)| file.resource.as_ref() == Some(&resource))
                 .map(|(key, _)| key.clone())
                 .collect();
-            let vault_read_scope = vault_read_scope(scope, &vault.id);
-            let observed = observe_vault(
-                vault,
-                &self.manifest,
-                &VaultObservationContext {
-                    registration_fingerprint: fingerprint,
-                    scope: &PartitionScope::Resource(resource.clone()),
-                    previous_resource: previous_resource.as_ref(),
-                    policy: observation_policy,
-                    semantic: None,
-                    read_scope: vault_read_scope.as_ref(),
-                },
-                &mut audit,
-            );
-            let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
+            let mut vault_read_scope = vault_read_scope(scope, &vault.id, Some(&resource));
+            if let Some(paths) = vault_read_scope.as_mut() {
+                paths.extend(
+                    self.room_retries
+                        .iter()
+                        .filter_map(|(key, path)| (key == &resource).then_some(path.clone())),
+                );
+            }
+            // A layout may have survived without its manifest rows after a partial
+            // restore. Segment metadata suffices to detect an orphan-only index.
+            let fresh = !has_partition
+                || previous_resource.is_none()
+                || vault_reclassified
+                || (previous_keys.is_empty()
+                    && open_index_dir(&index_dir)?
+                        .0
+                        .searchable_segment_metas()
+                        .map_err(|e| Error::Index(e.to_string()))?
+                        .iter()
+                        .any(|m| m.num_docs() > 0));
+            let scope = PartitionScope::Resource(resource.clone());
+            let mut context = VaultObservationContext {
+                registration_fingerprint: fingerprint,
+                scope: &scope,
+                previous_resource: previous_resource.as_ref().filter(|_| !fresh),
+                policy: observation_policy,
+                semantic: None,
+                read_scope: vault_read_scope.as_ref(),
+                room_roots: Some(&room_roots),
+                prepared: Some(&self.prepared),
+            };
+            let mut certify = vault.snapshot_id.is_some() && (label_changed || fresh);
+            if certify {
+                context.policy.basis = IndexFreshnessBasis::StrictHash;
+            }
+            let (observed, opened_root, clean_inputs, discovery_incomplete, physical) = loop {
+                let observed = observe_vault(
+                    vault,
+                    &self.manifest,
+                    &context,
+                    &mut audit,
+                    |files, outcomes, verified| {
+                        if !certify && vault.snapshot_id.is_some() {
+                            certify = outcomes.iter().any(|o| !o.clean_snapshot_input())
+                                || files != previous_keys.len()
+                                || outcomes.iter().any(|o| {
+                                    ManifestFile::from_outcome(o, fingerprint, Some(&resource))
+                                        .is_none_or(|(k, f)| {
+                                            self.manifest.files.get(&k) != Some(&f)
+                                        })
+                                })
+                                || verified
+                                    .iter()
+                                    .any(|key| !self.manifest.files[key].clean_snapshot_input());
+                        }
+                        certify
+                    },
+                );
+                let opened_root = !observed.whole_walk_failed;
+                let clean_inputs = observed.reused_keys.is_empty()
+                    && observed
+                        .outcomes
+                        .iter()
+                        .all(FileIngestOutcome::clean_snapshot_input)
+                    && observed
+                        .verified_keys
+                        .iter()
+                        .all(|key| self.manifest.files[key].clean_snapshot_input());
+                let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
+                let mut physical =
+                    (certify && clean_inputs && !discovery_incomplete && opened_root && !fresh)
+                        .then(|| partition_sources(&index_dir));
+                // A verified source was not prepared, so it can only stand if the
+                // partition really holds its recorded chunks. Otherwise repeat the
+                // walk and prepare everything the repair needs.
+                let intact = match &mut physical {
+                    None => true,
+                    Some(Err(_)) => false,
+                    Some(Ok(rows)) => observed
+                        .verified_keys
+                        .iter()
+                        .all(|key| source_matches(rows.remove(key), &self.manifest.files[key])),
+                };
+                if !intact && !observed.verified_keys.is_empty() {
+                    context.prepared = None;
+                    context.policy.basis = IndexFreshnessBasis::StrictHash;
+                    continue;
+                }
+                break (
+                    observed,
+                    opened_root,
+                    clean_inputs,
+                    discovery_incomplete,
+                    physical,
+                );
+            };
+            if discovery_incomplete {
+                incomplete.insert(resource.clone());
+            }
+            // A rolling audit backlog is not dirty state under metadata_audit:
+            // the configured evidence basis already describes metadata reuse.
+            // Its shared budget must not couple one room's freshness to another.
+            let excluded_paths = observed.enumeration.excluded;
+            let directory_evidence = observed.enumeration.directories;
+            let mut retained_unverified = observed.whole_walk_failed;
             warnings.extend(observed.enumeration.warnings);
             source_files_read += observed.source_files_read;
             source_bytes_read += observed.source_bytes_read;
@@ -1365,14 +2176,45 @@ impl OpenClastIndexManager {
             audit_pending |= observed.audit_pending;
             let mut seen_keys = observed.reused_keys;
 
+            for key in observed.verified_keys {
+                warnings.extend(recorded_warning(vault, &self.manifest.files[&key]));
+                seen_keys.insert(key);
+            }
+
+            let mut fresh = fresh;
+            let mut physical = match physical {
+                None => None,
+                Some(Ok(rows)) => Some(rows),
+                Some(Err(error)) => {
+                    // An unaddressable chunk cannot be deleted by key. Replace only
+                    // this candidate partition from the complete walk; retry its proof.
+                    warnings.push(IngestWarning {
+                        path: index_dir.clone(),
+                        message: format!("incomplete partition: {error}"),
+                    });
+                    incomplete.insert(resource.clone());
+                    fresh = true;
+                    None
+                }
+            };
+            if fresh && opened_root {
+                fresh_indexes.insert(resource.clone());
+            }
+
             for outcome in observed.outcomes {
-                let key = source_key(&outcome.vault_id, &outcome.path);
+                let key = crate::source::room_source_key(
+                    &outcome.vault_id,
+                    outcome.room.as_deref(),
+                    &outcome.path,
+                );
                 if let Some(warning) = outcome.warning.clone() {
                     warnings.push(warning);
                 }
                 if outcome.kind == FileOutcomeKind::TransientError {
-                    if let Some(previous) = self.manifest.files.get(&key) {
-                        plan.retain_source(&key, previous, RetentionReason::TransientReadError);
+                    incomplete.insert(resource.clone());
+                    next_room_retries.insert((resource.clone(), outcome.path.clone()));
+                    if self.manifest.files.contains_key(&key) {
+                        plan.remove_source(key.clone(), PartitionScope::Resource(resource.clone()));
                     }
                     seen_keys.insert(key);
                     continue;
@@ -1383,7 +2225,15 @@ impl OpenClastIndexManager {
                     continue;
                 };
                 seen_keys.insert(key.clone());
-                let previous_file = self.manifest.files.get(&key);
+                newly_prepared.push((key.clone(), next_file.clone()));
+                // A successful delete-by-key plus insertion of these freshly prepared
+                // chunks establishes the post-commit state for every mismatching key.
+                let exact = physical
+                    .as_mut()
+                    .is_none_or(|rows| source_matches(rows.remove(&key), &next_file));
+                let previous_file = context
+                    .reusable(&self.manifest, &key)
+                    .filter(|_| exact && !fresh);
                 let previous_scope = previous_file.map(|file| {
                     PartitionScope::Resource(
                         file.resource
@@ -1413,7 +2263,12 @@ impl OpenClastIndexManager {
                     continue;
                 }
                 let previous_file = &self.manifest.files[&key];
-                if discovery_incomplete {
+                let excluded = excluded_paths.iter().any(|path| {
+                    path.is_empty() || Path::new(&previous_file.path).starts_with(path)
+                });
+                if !excluded && !directory_evidence.proves_absent(&previous_file.path) {
+                    retained_unverified = true;
+                    incomplete.insert(resource.clone());
                     plan.retain_source(&key, previous_file, RetentionReason::IncompleteEnumeration);
                     continue;
                 }
@@ -1430,46 +2285,37 @@ impl OpenClastIndexManager {
                     plan.remove_index_source(key, PartitionScope::Resource(resource.clone()));
                 }
             }
-        }
-
-        let next_layout = GenerationLayout::openclast(next_resources)?;
-        let layout_changed = next_layout != self.layout;
-        let mut expected_source_keys = BTreeMap::<ResourceKey, BTreeSet<String>>::new();
-        for (key, file) in &plan.next_manifest.files {
-            let Some(resource) = file.resource.as_ref() else {
-                continue;
-            };
-            if file.outcome == ManifestFileOutcome::Indexed
-                && current_fingerprints.get(&file.vault_id) == Some(&file.registration_fingerprint)
-            {
-                expected_source_keys
-                    .entry(resource.clone())
-                    .or_default()
-                    .insert(key.clone());
-            }
-        }
-        for partition in &next_layout.partitions {
-            let index_dir = partition_index_dir(&self.active.partitions_dir, &partition.resource);
-            if !index_dir.join("meta.json").is_file() {
-                continue;
-            }
-            let (index, fields) = open_index_dir(&index_dir)?;
-            let source_key_field = fields.source_key.ok_or_else(|| {
-                Error::Index("resource partition is missing the source_key field".to_owned())
-            })?;
-            let expected = expected_source_keys
-                .get(&partition.resource)
-                .cloned()
-                .unwrap_or_default();
-            for key in partition_source_keys(&index, source_key_field)? {
-                if !expected.contains(&key) {
-                    plan.remove_index_source(
-                        key,
-                        PartitionScope::Resource(partition.resource.clone()),
-                    );
+            if let Some(extra) = physical {
+                for key in extra.into_keys() {
+                    plan.remove_index_source(key, scope.clone());
                 }
             }
+            let outcome = if incomplete.contains(&resource) {
+                RoomWalkOutcome::Incomplete {
+                    retained_unverified,
+                }
+            } else {
+                RoomWalkOutcome::Complete
+            };
+            if opened_root {
+                let label = if !certify && !label_changed && !incomplete.contains(&resource) {
+                    PartitionEvidence::UnchangedLiveRows(previous_label.as_ref())
+                } else {
+                    PartitionEvidence::Walk {
+                        configured: vault.snapshot_id.as_ref(),
+                        clean_and_exact: certify && clean_inputs && !incomplete.contains(&resource),
+                    }
+                }
+                .publication_label();
+                next_resources.insert(resource.clone(), label);
+            } else {
+                failed_walks.insert(resource.clone(), label_changed);
+            }
+            walks.insert(resource, outcome);
         }
+
+        let layout_changed = !next_resources.keys().eq(serving.keys());
+        let labels_changed = next_resources != serving;
         let added_chunks = plan.added_chunk_count();
         let mut resources_to_update: BTreeSet<_> = plan
             .update_scopes()
@@ -1479,18 +2325,29 @@ impl OpenClastIndexManager {
                 PartitionScope::Whole => None,
             })
             .collect();
-        for partition in &next_layout.partitions {
-            let index_dir = partition_index_dir(&self.active.partitions_dir, &partition.resource);
-            if !index_dir.join("meta.json").is_file() {
-                resources_to_update.insert(partition.resource.clone());
+        resources_to_update.extend(fresh_indexes.iter().cloned());
+        // Changing a failed room's label alone must not replace the serving
+        // reader. If we do publish, only carry proof for untouched live rows
+        // whose serving label still matches the registration.
+        for (resource, label_changed) in failed_walks {
+            if (label_changed || resources_to_update.contains(&resource))
+                && let Some(label) = next_resources.get_mut(&resource)
+            {
+                *label = PartitionEvidence::NoWalk.publication_label();
             }
         }
+        let mut next_layout = GenerationLayout::with_snapshots(next_resources)?;
         plan.validate_retention()?;
         let manifest_changed = plan.next_manifest != self.manifest;
         let changed_sources = plan.changed_source_count();
-        let publish_generation =
-            manifest_changed || layout_changed || changed_sources > 0 || added_chunks > 0;
+        let publish_generation = manifest_changed
+            || layout_changed
+            || !resources_to_update.is_empty()
+            || changed_sources > 0
+            || added_chunks > 0
+            || (labels_changed && next_layout.labels_fit()?);
         if publish_generation {
+            crate::room_boundary::validate_data_root(&config, self.data_root.path())?;
             plan.next_manifest.mark_synced()?;
             let candidate = self.data_root.create_candidate_from(&self.active)?;
             let staging_dir = candidate.staging_dir.clone();
@@ -1502,7 +2359,7 @@ impl OpenClastIndexManager {
             let next_partition_ids: BTreeSet<_> = next_layout
                 .partitions
                 .iter()
-                .map(|partition| partition.partition_id.as_str())
+                .map(|partition| partition.partition_id.clone())
                 .collect();
             let update_result = (|| -> Result<()> {
                 for entry in fs::read_dir(&candidate.partitions_dir)
@@ -1532,6 +2389,10 @@ impl OpenClastIndexManager {
                         continue;
                     }
                     let index_dir = partition_index_dir(&candidate.partitions_dir, resource);
+                    if fresh_indexes.contains(resource) && index_dir.exists() {
+                        fs::remove_dir_all(&index_dir)
+                            .map_err(|e| crate::error::io_error(&index_dir, e))?;
+                    }
                     let (index, fields) = ensure_partition_index(&index_dir)?;
                     let scope = PartitionScope::Resource(resource.clone());
                     apply_index_updates(
@@ -1543,7 +2404,35 @@ impl OpenClastIndexManager {
                     )?;
                 }
 
-                next_layout.save(&candidate.layout_path())?;
+                // New/reclassified rooms did not scan the partition being discarded.
+                // Check the replacement once, after its writer has committed.
+                for p in &mut next_layout.partitions {
+                    if p.snapshot_id.is_some() && fresh_indexes.contains(&p.resource) {
+                        let dir = partition_index_dir(&candidate.partitions_dir, &p.resource);
+                        let exact = crate::index::fresh_partition_matches(
+                            &dir,
+                            &plan.next_manifest,
+                            &p.resource,
+                        );
+                        if !matches!(exact, Ok(true)) {
+                            warnings.push(IngestWarning {
+                                path: dir,
+                                message: format!(
+                                    "incomplete partition: replacement verification: {exact:?}"
+                                ),
+                            });
+                            incomplete.insert(p.resource.clone());
+                            walks.insert(
+                                p.resource.clone(),
+                                RoomWalkOutcome::Incomplete {
+                                    retained_unverified: true,
+                                },
+                            );
+                            p.snapshot_id = PartitionEvidence::NoWalk.publication_label();
+                        }
+                    }
+                }
+                next_layout.save_candidate(&candidate, &mut warnings)?;
                 plan.next_manifest.save(&candidate.manifest_path())?;
                 Ok(())
             })();
@@ -1552,17 +2441,27 @@ impl OpenClastIndexManager {
                 return Err(error);
             }
             let active = self.data_root.publish(candidate)?;
-            let search = Arc::new(PartitionedSearchIndex::open(&active)?);
+            let search = Arc::new(PartitionedSearchIndex::from_layout(
+                &active,
+                GenerationLayout::load_generation(&active)?,
+                &plan.next_manifest,
+            )?);
             self.runtime.install_openclast(search);
             self.active = active;
-            self.layout = next_layout;
             self.manifest = plan.next_manifest;
+        }
+        self.prepared.extend(newly_prepared);
+        if changed_sources > 0 {
+            self.prepared
+                .retain(|key, _| self.manifest.files.contains_key(key));
         }
         if matches!(scope, ReconcileScope::Full) {
             self.audit_cursor = audit.cursor();
         }
         let freshness_basis = config.indexing.basis;
         self.config = config;
+        self.room_retries = next_room_retries;
+        warnings.append(&mut self.pending_storage_warnings);
 
         Ok(ReconcileReport {
             changed_sources,
@@ -1603,9 +2502,7 @@ fn apply_index_updates(
     let source_key_field = fields
         .source_key
         .ok_or_else(|| Error::Index("index is missing the source_key field".to_owned()))?;
-    let mut writer = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
     if let Some(keys) = deletes {
         for key in keys {
             writer.delete_term(Term::from_field_text(source_key_field, key));
@@ -1719,13 +2616,18 @@ fn expunge_resident_deletions(index: &Index) -> Result<()> {
     if resident.is_empty() {
         return Ok(());
     }
-    let mut writer: IndexWriter = index
-        .writer(WRITER_MEMORY_BYTES)
-        .map_err(|error| Error::Index(error.to_string()))?;
-    writer
-        .merge(&resident)
-        .wait()
-        .map_err(|error| Error::Index(error.to_string()))?;
+    let mut writer = index_writer(index)?;
+    // Rewrite each segment on its own. Merging them together would leave one
+    // segment that every later edit has to rewrite, and nothing splits it again.
+    // A finished merge makes the writer look for more work, which could take a
+    // segment still waiting its turn, so this writer may not choose merges.
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    for segment in resident {
+        writer
+            .merge(&[segment])
+            .wait()
+            .map_err(|error| Error::Index(error.to_string()))?;
+    }
     writer
         .wait_merging_threads()
         .map_err(|error| Error::Index(error.to_string()))?;
@@ -1770,46 +2672,6 @@ fn holds_resident_deletions(index_dir: &Path) -> Result<bool> {
 fn repair_inherited_generation(index_dir: &Path) -> Result<()> {
     let (index, _) = open_index_dir(index_dir)?;
     expunge_resident_deletions(&index)
-}
-
-fn resources_by_vault(layout: &GenerationLayout) -> Result<BTreeMap<String, ResourceKey>> {
-    let mut resources = BTreeMap::new();
-    for partition in &layout.partitions {
-        let vault_id = partition.resource.vault_id.clone();
-        if resources
-            .insert(vault_id.clone(), partition.resource.clone())
-            .is_some()
-        {
-            return Err(Error::State(format!(
-                "generation layout contains multiple resources for vault {vault_id}"
-            )));
-        }
-    }
-    Ok(resources)
-}
-
-fn partition_source_keys(index: &Index, source_key_field: Field) -> Result<BTreeSet<String>> {
-    let reader = index
-        .reader()
-        .map_err(|error| Error::Index(error.to_string()))?;
-    let searcher = reader.searcher();
-    let addresses = searcher
-        .search(&AllQuery, &DocSetCollector)
-        .map_err(|error| Error::Index(error.to_string()))?;
-    let mut source_keys = BTreeSet::new();
-    for address in addresses {
-        let document = searcher
-            .doc::<TantivyDocument>(address)
-            .map_err(|error| Error::Index(error.to_string()))?;
-        let key = document
-            .get_first(source_key_field)
-            .and_then(|value| value.as_str())
-            .ok_or_else(|| {
-                Error::Index("resource partition document is missing source_key".to_owned())
-            })?;
-        source_keys.insert(key.to_owned());
-    }
-    Ok(source_keys)
 }
 
 fn ensure_partition_index(index_dir: &Path) -> Result<(Index, Fields)> {
@@ -1933,6 +2795,10 @@ mod tests {
     use crate::index::build_index;
     use crate::model::VaultRegistration;
 
+    mod churn;
+    #[cfg(target_os = "linux")]
+    mod snapshots;
+
     fn request(query: &str) -> LexicalSearchRequest {
         LexicalSearchRequest {
             query: query.into(),
@@ -1976,6 +2842,7 @@ mod tests {
         fs::write(&note, "# One\noldterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -2024,6 +2891,7 @@ mod tests {
         set_file_mtime(&note, fixed_mtime).unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2054,6 +2922,7 @@ mod tests {
         set_file_mtime(&note, FileTime::from_unix_time(1_700_000_100, 0)).unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2083,6 +2952,7 @@ mod tests {
         fs::write(&retained, "retainedterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -2122,6 +2992,7 @@ mod tests {
         fs::write(&note, "transientterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2161,6 +3032,7 @@ mod tests {
         }
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2202,6 +3074,7 @@ mod tests {
         set_file_mtime(&note, settled).unwrap();
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2242,6 +3115,7 @@ mod tests {
         set_file_mtime(&untouched, settled).unwrap();
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2283,6 +3157,7 @@ mod tests {
         set_file_mtime(&untouched, settled).unwrap();
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2327,6 +3202,7 @@ mod tests {
         set_file_mtime(&doomed, settled).unwrap();
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2366,6 +3242,7 @@ mod tests {
         }
         let mut config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -2434,6 +3311,10 @@ mod tests {
         fresh_manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn a_vanished_partition_returns_a_typed_retriable_state() {
         let temporary = tempdir().unwrap();
@@ -2442,6 +3323,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "vanishterm").unwrap();
         let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "vault-a".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -2462,9 +3344,13 @@ mod tests {
                 std::slice::from_ref(&resource),
             )
             .unwrap_err();
-        assert!(matches!(error, Error::IndexBuilding));
+        assert!(matches!(error, Error::UnavailableResourceIndexes(indexes) if indexes == [0]));
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_metadata_audit_reuses_unchanged_partition_sources() {
         let temporary = tempdir().unwrap();
@@ -2476,6 +3362,7 @@ mod tests {
         fs::write(&note, "partitionterm").unwrap();
         set_file_mtime(&note, settled).unwrap();
         let mut config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "vault-a".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -2520,6 +3407,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -2562,6 +3450,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: Some("room-a".into()),
@@ -2619,6 +3508,7 @@ mod tests {
         .unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -2676,6 +3566,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn semantic_unavailable_without_model_while_lexical_serves() {
         let temporary = tempdir().unwrap();
@@ -2685,6 +3579,7 @@ mod tests {
         fs::write(vault_path.join("note.md"), "phosphorescent").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -2718,11 +3613,480 @@ mod tests {
             audience: "kwiry-search".into(),
             jwks_file: PathBuf::from("/run/secrets/search-jwks.json"),
             max_token_ttl_seconds: 60,
+            workload_subject_allowlist: Vec::new(),
+            legacy_identity_accept_until: None,
         });
         config.vaults = vaults;
         config
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr9_reopen_does_not_restore_stale_rows() {
+        let fixture = tempdir().unwrap();
+        let room = fixture.path().join("room");
+        let data = fixture.path().join("data");
+        fs::create_dir(&room).unwrap();
+        fs::write(room.join("removed.md"), "synthetic expired").unwrap();
+        fs::write(room.join("kept.md"), "synthetic remaining").unwrap();
+        let mut config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: room.clone(),
+            room: Some("room".into()),
+        }]);
+        config.indexing.max_stale_serve_seconds = 0;
+        build_index(&config, &data).unwrap();
+        let resources = [config.resource_key(&config.vaults[0]).unwrap()];
+        let filters = SearchFilters::default();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let initial = runtime
+            .search_authorized_with_generation("expired", 10, &filters, &resources)
+            .unwrap();
+        assert_eq!(initial.hits.len(), 1);
+        fs::remove_file(room.join("removed.md")).unwrap();
+        let partial = |manager: &mut IndexManager, config: &Config| {
+            let report = crate::room_walk::with_interrupted_listing(room.clone(), || {
+                manager.reconcile(config.clone())
+            })
+            .unwrap();
+            assert!(
+                report
+                    .manifest
+                    .files
+                    .values()
+                    .any(|row| row.path == "removed.md")
+            );
+        };
+        let require_refusal = |runtime: &SearchRuntime| {
+            assert!(
+                matches!(runtime.search_authorized("expired", 10, &filters, &resources), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+            );
+            assert!(
+                matches!(runtime.authorized_freshness(&filters, &resources, &initial.generation), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+            );
+        };
+        partial(&mut manager, &config);
+        require_refusal(&runtime);
+        manager.shutdown().unwrap();
+
+        // A new runtime and a positive cap cannot revive unverified rows.
+        config.indexing.max_stale_serve_seconds = 60;
+        let reopened = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, reopened.clone()).unwrap();
+        require_refusal(&reopened);
+        partial(&mut manager, &config);
+        require_refusal(&reopened);
+        manager.reconcile(config.clone()).unwrap();
+        assert!(
+            reopened
+                .search_authorized("expired", 10, &filters, &resources)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reopened
+                .search_authorized("remaining", 10, &filters, &resources)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.shutdown().unwrap();
+
+        // Nor does reusing the runtime preserve a previous manager's proof.
+        let mut manager = IndexManager::open(config.clone(), &data, reopened.clone()).unwrap();
+        require_refusal(&reopened);
+        manager.reconcile(config).unwrap();
+        assert_eq!(
+            reopened
+                .search_authorized("remaining", 10, &filters, &resources)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr11_rejects_noncanonical_roots_at_public_boundaries() {
+        let fixture = tempdir().unwrap();
+        let base = fs::canonicalize(fixture.path()).unwrap();
+        let b = base.join("B");
+        let sub = b.join("sub");
+        let symlink = base.join("alias");
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&sub, &symlink).unwrap();
+        fs::write(sub.join("note.md"), "synthetic fixture").unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "b".into(),
+                path: b.clone(),
+                room: Some("b".into()),
+            }],
+            ..openclast_config(Vec::new())
+        };
+        let mut config = config;
+        config.indexing.max_stale_serve_seconds = 0;
+        config.auth.openclast.as_mut().unwrap().tenant_id = "tenant_AAAAAAAAAAAAAAAAAAAA".into();
+        let settings = base.join("settings/config.toml");
+        let data = base.join("data");
+        let bad_data = base.join("unused-data");
+        crate::save_config(&settings, &config).unwrap();
+        let paths = crate::Paths::resolve(Some(settings.clone()), Some(data.clone())).unwrap();
+        let saved = fs::read(&settings).unwrap();
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let original_generation = DataRoot::new(&data).active().unwrap().unwrap().id;
+        let invalid = |error: Error| {
+            assert!(
+                error
+                    .to_string()
+                    .contains("room root path is not canonical"),
+                "{error}"
+            )
+        };
+        for bad in [
+            base.join("B/../B/sub"),
+            base.join("B/./sub"),
+            base.join("B//sub"),
+            base.join("B/sub/"),
+            PathBuf::from("B/sub"),
+            symlink,
+        ] {
+            let mut attempted = config.clone();
+            invalid(
+                crate::add_vault(&mut attempted, "a".into(), bad.clone(), Some("a".into()))
+                    .unwrap_err(),
+            );
+            invalid(
+                crate::ensure_vault_registration(
+                    &mut attempted,
+                    "a".into(),
+                    bad.clone(),
+                    Some("a".into()),
+                )
+                .unwrap_err(),
+            );
+            invalid(
+                crate::register_vault(&paths, "a".into(), bad.clone(), Some("a".into()))
+                    .unwrap_err(),
+            );
+            assert_eq!(attempted, config);
+            assert_eq!(fs::read(&settings).unwrap(), saved);
+            attempted.vaults.push(VaultRegistration {
+                snapshot_id: None,
+                id: "a".into(),
+                path: bad,
+                room: Some("a".into()),
+            });
+            invalid(crate::save_config(&settings, &attempted).unwrap_err());
+            invalid(build_index(&attempted, &bad_data).unwrap_err());
+            invalid(crate::probe_openclast_ingestion(&bad_data, &attempted.vaults).unwrap_err());
+            let Err(error) = IndexManager::open(attempted.clone(), &data, SearchRuntime::new())
+            else {
+                panic!("bad room path must refuse open")
+            };
+            invalid(error);
+            invalid(manager.reconcile(attempted.clone()).unwrap_err());
+            assert!(!bad_data.exists());
+            fs::write(&settings, toml::to_string(&attempted).unwrap()).unwrap();
+            invalid(crate::load_config_for_paths(&paths).unwrap_err());
+            fs::write(&settings, &saved).unwrap();
+        }
+        assert_eq!(
+            DataRoot::new(&data).active().unwrap().unwrap().id,
+            original_generation
+        );
+        // A filesystem change at an unchanged registration is a failed
+        // walk, not a rejected config proposal that leaves its proof current.
+        manager.reconcile(config.clone()).unwrap();
+        let resources = [config.resource_key(&config.vaults[0]).unwrap()];
+        let filters = SearchFilters::default();
+        assert_eq!(
+            runtime
+                .search_authorized("fixture", 10, &filters, &resources)
+                .unwrap()
+                .len(),
+            1
+        );
+        let moved = base.join("moved");
+        fs::rename(&b, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &b).unwrap();
+        let rejected = manager.reconcile(config).unwrap();
+        assert!(
+            rejected
+                .warnings
+                .iter()
+                .any(|warning| warning.message == "room root path is not canonical")
+        );
+        assert!(
+            matches!(runtime.search_authorized("fixture", 10, &filters, &resources), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr9_partial_directory_keeps_only_uncertain_rows_stale() {
+        for cap in [0, 60] {
+            let fixture = tempdir().unwrap();
+            let a = fixture.path().join("a");
+            let b = fixture.path().join("b");
+            let listed = a.join("listed");
+            let linked = a.join("linked.md");
+            let hidden = a.join(".linked.md");
+            let unread = a.join("unread");
+            let data = fixture.path().join("data");
+            fs::create_dir_all(&listed).unwrap();
+            fs::create_dir_all(&unread).unwrap();
+            fs::create_dir(&b).unwrap();
+            fs::write(listed.join("moved.md"), "synthetic departed").unwrap();
+            fs::write(unread.join("removed.md"), "synthetic uncertain").unwrap();
+            fs::write(unread.join("kept.md"), "synthetic remaining").unwrap();
+            let registration = |name: &str, path| VaultRegistration {
+                snapshot_id: None,
+                id: name.into(),
+                path,
+                room: Some(name.into()),
+            };
+            let mut config =
+                openclast_config(vec![registration("a", a), registration("b", b.clone())]);
+            config.indexing.max_stale_serve_seconds = cap;
+            build_index(&config, &data).unwrap();
+            let runtime = SearchRuntime::new();
+            let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+            manager.reconcile(config.clone()).unwrap();
+            let a_key = config.resource_key(&config.vaults[0]).unwrap();
+            let a_only = std::slice::from_ref(&a_key);
+            let filters = SearchFilters::default();
+            let search = |q| runtime.search_authorized_with_generation(q, 10, &filters, a_only);
+            assert_eq!(search("departed").unwrap().hits.len(), 1);
+            fs::rename(listed.join("moved.md"), b.join("moved.md")).unwrap();
+            fs::remove_file(unread.join("removed.md")).unwrap();
+            fs::write(&hidden, "synthetic link fixture").unwrap();
+            fs::hard_link(&hidden, &linked).unwrap();
+            let partial = crate::room_walk::with_interrupted_listing(unread.clone(), || {
+                manager.reconcile(config.clone())
+            })
+            .unwrap();
+            assert!(partial.warnings.iter().any(|warning| warning.path == unread
+                && warning.message == "directory could not be enumerated safely"));
+            assert!(
+                !partial
+                    .manifest
+                    .files
+                    .values()
+                    .any(|row| row.resource.as_ref() == Some(&a_key)
+                        && row.path == "listed/moved.md")
+            );
+            assert!(
+                partial
+                    .manifest
+                    .files
+                    .values()
+                    .any(|row| row.path == "unread/removed.md")
+            );
+            if cap == 0 {
+                assert!(
+                    matches!(search("uncertain"), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+                );
+            } else {
+                assert!(search("departed").unwrap().hits.is_empty());
+                let retained = search("uncertain").unwrap();
+                assert_eq!(retained.hits.len(), 1);
+                assert_eq!(
+                    runtime
+                        .authorized_freshness(&filters, a_only, &retained.generation)
+                        .unwrap()
+                        .state,
+                    IndexFreshnessState::Stale
+                );
+            }
+            assert!(
+                partial.warnings.iter().any(|warning| warning.path == linked
+                    && warning.message == "hard-linked file excluded")
+            );
+            fs::remove_file(linked).unwrap();
+            let full = manager.reconcile(config).unwrap();
+            assert!(full.warnings.is_empty());
+            let deleted = search("uncertain").unwrap();
+            assert!(deleted.hits.is_empty());
+            assert_eq!(
+                runtime
+                    .authorized_freshness(&filters, a_only, &deleted.generation)
+                    .unwrap()
+                    .state,
+                IndexFreshnessState::Current
+            );
+            manager.shutdown().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr12_aggregates_disappeared_cold_and_cached_partitions() {
+        let fixture = tempdir().unwrap();
+        let data = fixture.path().join("data");
+        let config = openclast_config(
+            ["a", "b", "c"]
+                .into_iter()
+                .map(|id| {
+                    let path = fixture.path().join(id);
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("note.md"), "synthetic needle").unwrap();
+                    VaultRegistration {
+                        snapshot_id: None,
+                        id: id.into(),
+                        path,
+                        room: Some(id.into()),
+                    }
+                })
+                .collect(),
+        );
+        build_index(&config, &data).unwrap();
+        let active = DataRoot::new(&data).active().unwrap().unwrap();
+        let index = PartitionedSearchIndex::open(&active).unwrap();
+        let signed: Vec<_> = config
+            .vaults
+            .iter()
+            .map(|v| config.resource_key(v).unwrap())
+            .collect();
+        let filters = SearchFilters::default();
+        assert_eq!(
+            index
+                .search("needle", 10, &filters, &signed[..1])
+                .unwrap()
+                .len(),
+            1
+        );
+        for i in [0, 2] {
+            fs::remove_dir_all(partition_index_dir(&active.partitions_dir, &signed[i])).unwrap();
+        }
+        assert!(
+            matches!(index.search("needle", 10, &filters, &signed), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0, 2])
+        );
+        assert!(index.readers.lock().unwrap().contains_key(&signed[1]));
+        assert_eq!(
+            index
+                .search("needle", 10, &filters, &signed[1..2])
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr11_public_index_build_and_reconcile_use_the_room_walker() {
+        let fixture = tempdir().unwrap();
+        let data = fixture.path().join("data");
+        let path = fixture.path().join("room");
+        fs::create_dir(&path).unwrap();
+        let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
+            id: "vault".into(),
+            path: path.clone(),
+            room: Some("room".into()),
+        }]);
+        fs::write(path.join("ordinary.md"), "ordinary fixture").unwrap();
+        fs::write(path.join("linked.md"), "synthetic private fixture").unwrap();
+        fs::hard_link(path.join("linked.md"), path.join("alias.md")).unwrap();
+        let stats = build_index(&config, &data).unwrap();
+        assert_eq!(stats.documents, 1);
+        let resources = [config.resource_key(&config.vaults[0]).unwrap()];
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let counters = |report: ReconcileReport| {
+            report
+                .warnings
+                .iter()
+                .filter(|w| w.message == "hard-linked file excluded")
+                .count()
+        };
+        assert_eq!(counters(manager.reconcile(config.clone()).unwrap()), 2);
+        assert_eq!(
+            counters(
+                manager
+                    .reconcile_scoped(config, &ReconcileScope::Full)
+                    .unwrap()
+            ),
+            2
+        );
+        let filters = SearchFilters::default();
+        assert!(
+            runtime
+                .search_authorized("private", 10, &filters, &resources)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            runtime
+                .search_authorized("ordinary", 10, &filters, &resources)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fr7_expired_room_does_not_hide_healthy_room_deletions() {
+        let fixture = tempdir().unwrap();
+        let a = fixture.path().join("a");
+        let b = fixture.path().join("b");
+        let data = fixture.path().join("data");
+        let register = |name: &str, root: &Path| {
+            fs::create_dir(root).unwrap();
+            fs::write(root.join("index.md"), "synthetic pinecone").unwrap();
+            VaultRegistration {
+                snapshot_id: None,
+                id: name.into(),
+                path: root.into(),
+                room: Some(name.into()),
+            }
+        };
+        let config = openclast_config(vec![register("a", &a), register("b", &b)]);
+        assert_eq!(config.indexing.max_stale_serve_seconds, 3600);
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let a_key = config.resource_key(&config.vaults[0]).unwrap();
+        let b_key = config.resource_key(&config.vaults[1]).unwrap();
+        fs::rename(&a, fixture.path().join("offline")).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let filters = SearchFilters::default();
+        let search = |resources: &[ResourceKey]| {
+            runtime.search_authorized("pinecone", 20, &filters, resources)
+        };
+        assert_eq!(search(&[a_key.clone(), b_key.clone()]).unwrap().len(), 2);
+        {
+            let mut states = runtime.resource_freshness.lock().unwrap();
+            let RoomWalkState::Failed { since, .. } = &mut states.get_mut(&a_key).unwrap().walk
+            else {
+                panic!("room walk must fail")
+            };
+            *since = Some(Instant::now() - Duration::from_secs(3600));
+        }
+        fs::remove_file(b.join("index.md")).unwrap();
+        manager.reconcile(config).unwrap();
+        assert!(search(std::slice::from_ref(&b_key)).unwrap().is_empty());
+        assert!(
+            matches!(search(&[b_key, a_key]), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [1])
+        );
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn authorized_partitions_match_a_physical_baseline() {
         let temporary = tempdir().unwrap();
@@ -2742,6 +4106,7 @@ mod tests {
         }
 
         let x_registration = VaultRegistration {
+            snapshot_id: None,
             id: "x".into(),
             path: x.clone(),
             room: Some("room-x".into()),
@@ -2749,6 +4114,7 @@ mod tests {
         let config = openclast_config(vec![
             x_registration.clone(),
             VaultRegistration {
+                snapshot_id: None,
                 id: "y".into(),
                 path: y,
                 room: Some("room-y".into()),
@@ -2756,7 +4122,8 @@ mod tests {
         ]);
         build_index(&config, &data).unwrap();
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
         let resource_x = config.resource_key(&config.vaults[0]).unwrap();
         let resource_y = config.resource_key(&config.vaults[1]).unwrap();
         let x_hits = runtime
@@ -2808,6 +4175,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn unauthorized_partition_cannot_change_support_prefixes_or_order() {
         let temporary = tempdir().unwrap();
@@ -2839,6 +4210,7 @@ mod tests {
         }
 
         let allowed_registration = VaultRegistration {
+            snapshot_id: None,
             id: "allowed".into(),
             path: allowed.clone(),
             room: Some("room-allowed".into()),
@@ -2846,6 +4218,7 @@ mod tests {
         let config = openclast_config(vec![
             allowed_registration.clone(),
             VaultRegistration {
+                snapshot_id: None,
                 id: "forbidden".into(),
                 path: forbidden,
                 room: Some("room-forbidden".into()),
@@ -2853,7 +4226,8 @@ mod tests {
         ]);
         build_index(&config, &data).unwrap();
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
         let allowed_resource = config.resource_key(&config.vaults[0]).unwrap();
         let forbidden_resource = config.resource_key(&config.vaults[1]).unwrap();
 
@@ -2935,6 +4309,10 @@ mod tests {
     }
 
     #[cfg(feature = "internal-d5c-preview")]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn d5c_openclast_hydrates_and_reranks_only_authorized_partitions() {
         let temporary = tempdir().unwrap();
@@ -2959,6 +4337,7 @@ mod tests {
         }
 
         let allowed_registration = VaultRegistration {
+            snapshot_id: None,
             id: "allowed".into(),
             path: allowed.clone(),
             room: Some("room-allowed".into()),
@@ -2966,6 +4345,7 @@ mod tests {
         let config = openclast_config(vec![
             allowed_registration.clone(),
             VaultRegistration {
+                snapshot_id: None,
                 id: "forbidden".into(),
                 path: forbidden,
                 room: Some("room-forbidden".into()),
@@ -2973,14 +4353,14 @@ mod tests {
         ]);
         build_index(&config, &data).unwrap();
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
         let allowed_resource = config.resource_key(&config.vaults[0]).unwrap();
 
         let baseline = Config {
-            vaults: vec![VaultRegistration {
-                room: None,
-                ..allowed_registration
-            }],
+            // Preserve the room identity while removing the forbidden corpus:
+            // the room is part of the chunk ID in both storage profiles.
+            vaults: vec![allowed_registration],
             ..Config::default()
         };
         build_index(&baseline, &baseline_data).unwrap();
@@ -3073,6 +4453,10 @@ mod tests {
         assert!(runtime.generation().is_none());
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_opens_only_request_authorized_partitions() {
         let temporary = tempdir().unwrap();
@@ -3081,16 +4465,27 @@ mod tests {
         let data = temporary.path().join("data");
         fs::create_dir(&x).unwrap();
         fs::create_dir(&y).unwrap();
-        fs::write(x.join("allowed.md"), "authorized needle").unwrap();
-        fs::write(y.join("forbidden.md"), "forbidden needle").unwrap();
+        fs::write(
+            x.join("allowed.md"),
+            "authorized needle amberstone birchwood dunefield",
+        )
+        .unwrap();
+        fs::write(x.join("support.md"), "cedarleaf").unwrap();
+        fs::write(
+            y.join("forbidden.md"),
+            "forbidden needle amberstone birchwood cedarleaf dunefield",
+        )
+        .unwrap();
 
         let config = openclast_config(vec![
             VaultRegistration {
+                snapshot_id: None,
                 id: "x".into(),
                 path: x,
                 room: Some("room-x".into()),
             },
             VaultRegistration {
+                snapshot_id: None,
                 id: "y".into(),
                 path: y,
                 room: Some("room-y".into()),
@@ -3115,6 +4510,26 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].vault_id, "x");
+
+        let fallback = partitions
+            .search_with_quality(
+                "amberstone birchwood cedarleaf dunefield",
+                20,
+                &SearchFilters::default(),
+                std::slice::from_ref(&resource_x),
+            )
+            .unwrap();
+        assert_eq!(fallback.match_quality, LexicalMatchQuality::PartialOnly);
+        // The bounded exploratory partial pass surfaces every authorized
+        // candidate that carries at least one optional term, not only a
+        // preselected subset: allowed.md (three of the four terms) and
+        // support.md (one term) both come from the authorized resource_x
+        // partition, while forbidden.md's matching terms in resource_y
+        // never surface even though it satisfies more of the query.
+        let fallback_paths: Vec<_> = fallback.hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert_eq!(fallback_paths, vec!["allowed.md", "support.md"]);
+        assert!(fallback.hits.iter().all(|hit| hit.vault_id == "x"));
+
         assert!(
             partitions
                 .search("needle", 20, &SearchFilters::default(), &[resource_y],)
@@ -3122,7 +4537,94 @@ mod tests {
         );
     }
 
+    /// Previously indexed content is withheld when the search either finds
+    /// nothing or refuses because the resource has no partition. Any other
+    /// error is a test failure, never evidence of withholding.
+    fn withheld(result: Result<Vec<SearchHit>>) -> bool {
+        match result {
+            Ok(hits) => hits.is_empty(),
+            Err(Error::ResourceUnavailable | Error::UnavailableResourceIndexes(_)) => true,
+            Err(error) => panic!("unexpected search error: {error:?}"),
+        }
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn openclast_refuses_a_signed_resource_without_a_partition() {
+        let temporary = tempdir().unwrap();
+        let x = temporary.path().join("x");
+        let data = temporary.path().join("data");
+        fs::create_dir(&x).unwrap();
+        fs::write(x.join("allowed.md"), "authorized needle").unwrap();
+        let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
+            id: "x".into(),
+            path: x,
+            room: Some("room-x".into()),
+        }]);
+        build_index(&config, &data).unwrap();
+        let active = DataRoot::new(&data).active().unwrap().unwrap();
+        let resource_x = config.resource_key(&config.vaults[0]).unwrap();
+        let unindexed = ResourceKey {
+            room_id: "room-not-indexed".into(),
+            ..resource_x.clone()
+        };
+        let partitions = PartitionedSearchIndex::open(&active).unwrap();
+
+        // Signed but unindexed: refuse the whole request, never answer from
+        // the remaining resources as if coverage were complete.
+        for resources in [
+            vec![unindexed.clone()],
+            vec![resource_x.clone(), unindexed.clone()],
+        ] {
+            let Err(error) =
+                partitions.search_with_quality("needle", 20, &SearchFilters::default(), &resources)
+            else {
+                panic!("an unindexed signed resource must be refused");
+            };
+            assert!(
+                matches!(
+                    error,
+                    Error::ResourceUnavailable | Error::UnavailableResourceIndexes(_)
+                ),
+                "{error:?}"
+            );
+            assert!(
+                !error.to_string().contains("room-not-indexed"),
+                "refusal must not name the resource"
+            );
+        }
+
+        // A caller filter that narrows away every signed resource is a
+        // deliberate narrowing, not missing coverage: still an empty success.
+        let narrowed = partitions
+            .search_with_quality(
+                "needle",
+                20,
+                &SearchFilters {
+                    room: Some("room-elsewhere".into()),
+                    ..SearchFilters::default()
+                },
+                std::slice::from_ref(&resource_x),
+            )
+            .unwrap();
+        assert!(narrowed.hits.is_empty());
+
+        // The available resource alone still answers normally.
+        let hits = partitions
+            .search("needle", 20, &SearchFilters::default(), &[resource_x])
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
     #[cfg(unix)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn authorized_partition_readers_are_cached_for_the_generation() {
         let temporary = tempdir().unwrap();
@@ -3131,6 +4633,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "cachedneedle").unwrap();
         let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "vault-a".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -3150,10 +4653,8 @@ mod tests {
             .unwrap();
         assert_eq!(first.len(), 1);
 
-        // Removing the on-disk partition proves reuse: a cached reader keeps
-        // serving through its open handles, while a per-request reopen would
-        // fail on the missing meta.json.
-        fs::remove_dir_all(partition_index_dir(&active.partitions_dir, &resource)).unwrap();
+        // Verify reuse without requiring a removed partition to stay servable.
+        let cached = partitions.readers.lock().unwrap()[&resource].clone();
         let second = partitions
             .search(
                 "cachedneedle",
@@ -3163,8 +4664,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second, first);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &partitions.readers.lock().unwrap()[&resource]
+        ));
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_reconcile_edits_renames_and_deletes_within_one_partition() {
         let temporary = tempdir().unwrap();
@@ -3174,6 +4683,7 @@ mod tests {
         let note = vault_path.join("note.md");
         fs::write(&note, "# One\noldterm").unwrap();
         let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path.clone(),
             room: Some("room-a".into()),
@@ -3240,6 +4750,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_restart_reclassifies_vault_from_persisted_layout() {
         let temporary = tempdir().unwrap();
@@ -3248,6 +4762,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "reclassifiedterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path.clone(),
             room: Some("room-a".into()),
@@ -3256,6 +4771,7 @@ mod tests {
         let old_resource = old_config.resource_key(&old_config.vaults[0]).unwrap();
 
         let new_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-b".into()),
@@ -3266,17 +4782,12 @@ mod tests {
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
         manager.reconcile(new_config).unwrap();
 
-        assert!(
-            runtime
-                .search_authorized(
-                    "reclassifiedterm",
-                    20,
-                    &SearchFilters::default(),
-                    &[old_resource],
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "reclassifiedterm",
+            20,
+            &SearchFilters::default(),
+            &[old_resource],
+        )));
         assert_eq!(
             runtime
                 .search_authorized(
@@ -3292,6 +4803,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_restart_reclassifies_tenant_from_persisted_layout() {
         let temporary = tempdir().unwrap();
@@ -3300,6 +4815,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "tenantterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -3315,12 +4831,12 @@ mod tests {
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
         manager.reconcile(new_config).unwrap();
 
-        assert!(
-            runtime
-                .search_authorized("tenantterm", 20, &SearchFilters::default(), &[old_resource],)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "tenantterm",
+            20,
+            &SearchFilters::default(),
+            &[old_resource],
+        )));
         assert_eq!(
             runtime
                 .search_authorized("tenantterm", 20, &SearchFilters::default(), &[new_resource],)
@@ -3331,6 +4847,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_reconcile_recovers_a_partial_cross_resource_commit() {
         let temporary = tempdir().unwrap();
@@ -3341,6 +4861,7 @@ mod tests {
         fs::write(vault_path.join("duplicate.md"), "duplicateterm").unwrap();
         fs::write(vault_path.join("deleted.md"), "deletedterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -3381,45 +4902,26 @@ mod tests {
         let runtime = SearchRuntime::new();
         let mut manager =
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
+        assert!(withheld(runtime.search_authorized(
+            "retryterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&new_resource),
+        )));
         assert!(
-            runtime
-                .search_authorized(
-                    "retryterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&new_resource),
-                )
-                .unwrap()
-                .is_empty()
+            matches!(runtime.search_authorized("duplicateterm", 20, &SearchFilters::default(), std::slice::from_ref(&new_resource)), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
         );
-        for query in ["duplicateterm", "deletedterm"] {
-            assert_eq!(
-                runtime
-                    .search_authorized(
-                        query,
-                        20,
-                        &SearchFilters::default(),
-                        std::slice::from_ref(&new_resource),
-                    )
-                    .unwrap()
-                    .len(),
-                1
-            );
-        }
-
+        assert!(
+            matches!(runtime.search_authorized("deletedterm", 20, &SearchFilters::default(), std::slice::from_ref(&new_resource)), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+        );
         manager.reconcile(new_config.clone()).unwrap();
         for query in ["retryterm", "duplicateterm", "deletedterm"] {
-            assert!(
-                runtime
-                    .search_authorized(
-                        query,
-                        20,
-                        &SearchFilters::default(),
-                        std::slice::from_ref(&old_resource),
-                    )
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(withheld(runtime.search_authorized(
+                query,
+                20,
+                &SearchFilters::default(),
+                std::slice::from_ref(&old_resource),
+            )));
         }
         for query in ["retryterm", "duplicateterm"] {
             assert_eq!(
@@ -3435,17 +4937,12 @@ mod tests {
                 1
             );
         }
-        assert!(
-            runtime
-                .search_authorized(
-                    "deletedterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&new_resource),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "deletedterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&new_resource),
+        )));
         assert_eq!(manager.manifest().files.len(), 2);
         assert!(
             manager
@@ -3457,7 +4954,9 @@ mod tests {
         manager.shutdown().unwrap();
 
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(new_config, &data_root, runtime.clone()).unwrap();
+        let mut manager =
+            IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
+        manager.reconcile(new_config).unwrap();
         for query in ["retryterm", "duplicateterm"] {
             assert_eq!(
                 runtime
@@ -3472,20 +4971,19 @@ mod tests {
                 1
             );
         }
-        assert!(
-            runtime
-                .search_authorized(
-                    "deletedterm",
-                    20,
-                    &SearchFilters::default(),
-                    &[new_resource],
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "deletedterm",
+            20,
+            &SearchFilters::default(),
+            &[new_resource],
+        )));
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_reconcile_removes_orphans_from_an_unpublished_new_resource() {
         let temporary = tempdir().unwrap();
@@ -3497,6 +4995,7 @@ mod tests {
         fs::write(existing_path.join("existing.md"), "existingterm").unwrap();
         fs::write(vault_path.join("deleted.md"), "unpublishedterm").unwrap();
         let existing = VaultRegistration {
+            snapshot_id: None,
             id: "existing".into(),
             path: existing_path,
             room: Some("room-existing".into()),
@@ -3510,6 +5009,7 @@ mod tests {
         let new_config = openclast_config(vec![
             existing,
             VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: Some("room-a".into()),
@@ -3542,17 +5042,8 @@ mod tests {
         let runtime = SearchRuntime::new();
         let mut manager =
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
-        assert_eq!(
-            runtime
-                .search_authorized(
-                    "unpublishedterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&resource),
-                )
-                .unwrap()
-                .len(),
-            1
+        assert!(
+            matches!(runtime.search_authorized("unpublishedterm", 20, &SearchFilters::default(), std::slice::from_ref(&resource)), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
         );
         manager.reconcile(new_config.clone()).unwrap();
         assert!(
@@ -3576,7 +5067,9 @@ mod tests {
         manager.shutdown().unwrap();
 
         let runtime = SearchRuntime::new();
-        let manager = IndexManager::open(new_config, &data_root, runtime.clone()).unwrap();
+        let mut manager =
+            IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
+        manager.reconcile(new_config).unwrap();
         assert!(
             runtime
                 .search_authorized(
@@ -3591,6 +5084,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_reclassification_withholds_unavailable_content_until_reindexed() {
         let temporary = tempdir().unwrap();
@@ -3600,6 +5097,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "withheldterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path.clone(),
             room: Some("room-a".into()),
@@ -3608,6 +5106,7 @@ mod tests {
         let old_resource = old_config.resource_key(&old_config.vaults[0]).unwrap();
 
         let new_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path.clone(),
             room: Some("room-b".into()),
@@ -3637,43 +5136,24 @@ mod tests {
         let runtime = SearchRuntime::new();
         let mut manager =
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
-        assert_eq!(
-            runtime
-                .search_authorized(
-                    "withheldterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&new_resource),
-                )
-                .unwrap()
-                .len(),
-            1
+        assert!(
+            matches!(runtime.search_authorized("withheldterm", 20, &SearchFilters::default(), std::slice::from_ref(&new_resource)), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
         );
         let report = manager.reconcile(new_config.clone()).unwrap();
 
         assert_eq!(report.unavailable_vaults, ["fixture"]);
-        assert!(
-            runtime
-                .search_authorized(
-                    "withheldterm",
-                    20,
-                    &SearchFilters::default(),
-                    &[old_resource],
-                )
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            runtime
-                .search_authorized(
-                    "withheldterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&new_resource),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "withheldterm",
+            20,
+            &SearchFilters::default(),
+            &[old_resource],
+        )));
+        assert!(withheld(runtime.search_authorized(
+            "withheldterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&new_resource),
+        )));
 
         fs::rename(&offline_path, &vault_path).unwrap();
         manager.reconcile(new_config).unwrap();
@@ -3692,6 +5172,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_path_change_withholds_unavailable_previous_content() {
         let temporary = tempdir().unwrap();
@@ -3701,6 +5185,7 @@ mod tests {
         fs::create_dir(&old_path).unwrap();
         fs::write(old_path.join("note.md"), "oldpathterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: old_path,
             room: Some("room-a".into()),
@@ -3709,6 +5194,7 @@ mod tests {
         let resource = old_config.resource_key(&old_config.vaults[0]).unwrap();
 
         let new_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: new_path.clone(),
             room: Some("room-a".into()),
@@ -3718,47 +5204,32 @@ mod tests {
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
         let report = manager.reconcile(new_config.clone()).unwrap();
         assert_eq!(report.unavailable_vaults, ["fixture"]);
-        assert!(
-            runtime
-                .search_authorized(
-                    "oldpathterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&resource),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "oldpathterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&resource),
+        )));
         manager.shutdown().unwrap();
 
         let runtime = SearchRuntime::new();
         let mut manager =
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
-        assert!(
-            runtime
-                .search_authorized(
-                    "oldpathterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&resource),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "oldpathterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&resource),
+        )));
         fs::create_dir(&new_path).unwrap();
         fs::write(new_path.join("note.md"), "newpathterm").unwrap();
         manager.reconcile(new_config).unwrap();
-        assert!(
-            runtime
-                .search_authorized(
-                    "oldpathterm",
-                    20,
-                    &SearchFilters::default(),
-                    std::slice::from_ref(&resource),
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "oldpathterm",
+            20,
+            &SearchFilters::default(),
+            std::slice::from_ref(&resource),
+        )));
         assert_eq!(
             runtime
                 .search_authorized("newpathterm", 20, &SearchFilters::default(), &[resource],)
@@ -3769,6 +5240,10 @@ mod tests {
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_unregisters_a_vault_after_its_content_was_withheld() {
         let temporary = tempdir().unwrap();
@@ -3778,6 +5253,7 @@ mod tests {
         fs::create_dir(&vault_path).unwrap();
         fs::write(vault_path.join("note.md"), "removedwithheldterm").unwrap();
         let old_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path.clone(),
             room: Some("room-a".into()),
@@ -3787,6 +5263,7 @@ mod tests {
         fs::rename(&vault_path, &offline_path).unwrap();
 
         let reclassified_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-b".into()),
@@ -3803,17 +5280,12 @@ mod tests {
         manager.reconcile(removed_config.clone()).unwrap();
         assert!(manager.manifest().files.is_empty());
         for resource in [&old_resource, &new_resource] {
-            assert!(
-                runtime
-                    .search_authorized(
-                        "removedwithheldterm",
-                        20,
-                        &SearchFilters::default(),
-                        std::slice::from_ref(resource),
-                    )
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(withheld(runtime.search_authorized(
+                "removedwithheldterm",
+                20,
+                &SearchFilters::default(),
+                std::slice::from_ref(resource),
+            )));
         }
         manager.shutdown().unwrap();
 
@@ -3823,21 +5295,20 @@ mod tests {
         manager.reconcile(removed_config).unwrap();
         assert!(manager.manifest().files.is_empty());
         for resource in [old_resource, new_resource] {
-            assert!(
-                runtime
-                    .search_authorized(
-                        "removedwithheldterm",
-                        20,
-                        &SearchFilters::default(),
-                        &[resource],
-                    )
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(withheld(runtime.search_authorized(
+                "removedwithheldterm",
+                20,
+                &SearchFilters::default(),
+                &[resource],
+            )));
         }
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_restart_removes_unregistered_vault_from_persisted_layout() {
         let temporary = tempdir().unwrap();
@@ -3850,11 +5321,13 @@ mod tests {
         fs::write(y.join("removed.md"), "removedterm").unwrap();
         let old_config = openclast_config(vec![
             VaultRegistration {
+                snapshot_id: None,
                 id: "x".into(),
                 path: x.clone(),
                 room: Some("room-x".into()),
             },
             VaultRegistration {
+                snapshot_id: None,
                 id: "y".into(),
                 path: y,
                 room: Some("room-y".into()),
@@ -3864,6 +5337,7 @@ mod tests {
         let removed_resource = old_config.resource_key(&old_config.vaults[1]).unwrap();
 
         let new_config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "x".into(),
             path: x,
             room: Some("room-x".into()),
@@ -3873,20 +5347,19 @@ mod tests {
             IndexManager::open(new_config.clone(), &data_root, runtime.clone()).unwrap();
         manager.reconcile(new_config).unwrap();
 
-        assert!(
-            runtime
-                .search_authorized(
-                    "removedterm",
-                    20,
-                    &SearchFilters::default(),
-                    &[removed_resource],
-                )
-                .unwrap()
-                .is_empty()
-        );
+        assert!(withheld(runtime.search_authorized(
+            "removedterm",
+            20,
+            &SearchFilters::default(),
+            &[removed_resource],
+        )));
         manager.shutdown().unwrap();
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_reconcile_initializes_an_empty_resource_partition() {
         let temporary = tempdir().unwrap();
@@ -3897,6 +5370,7 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         fs::write(populated.join("note.md"), "existingterm").unwrap();
         let initial = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "populated".into(),
             path: populated.clone(),
             room: Some("room-a".into()),
@@ -3908,6 +5382,7 @@ mod tests {
         let next = openclast_config(vec![
             initial.vaults[0].clone(),
             VaultRegistration {
+                snapshot_id: None,
                 id: "empty".into(),
                 path: empty,
                 room: Some("room-empty".into()),
@@ -3934,6 +5409,7 @@ mod tests {
         fs::write(vault_path.join("note.md"), "startupterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -3960,6 +5436,7 @@ mod tests {
         fs::write(vault_path.join("note.md"), "retainedterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -4054,6 +5531,7 @@ mod tests {
         fs::write(vault_path.join("log.txt"), "plainterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -4063,6 +5541,7 @@ mod tests {
                 audit_sources_per_pass: 0,
                 audit_bytes_per_pass: 0,
                 racy_window_millis: 0,
+                ..Default::default()
             },
             ..Config::default()
         };
@@ -4188,6 +5667,141 @@ mod tests {
         second.shutdown().unwrap();
     }
 
+    /// An upgraded index must hold exactly what deleting and rebuilding it
+    /// would, down to each stored field, including a note over the metadata
+    /// limit whose old rows carried every alias and link.
+    #[test]
+    fn an_upgraded_index_equals_a_rebuild() {
+        let (_temporary, vault_path, data_root, config) = two_format_vault();
+        let aliases = (0..6_000)
+            .map(|index| format!("  - Name {index:04}\n"))
+            .collect::<String>();
+        let body = (0..1_500)
+            .map(|index| format!("# H{index}\n\nword{index} [[Link {index}]]\n"))
+            .collect::<String>();
+        fs::write(
+            vault_path.join("people.md"),
+            format!("---\naliases:\n{aliases}---\n{body}"),
+        )
+        .unwrap();
+        build_index(&config, &data_root).unwrap();
+
+        // Put the rows an earlier build wrote for that note back in the index.
+        let active = DataRoot::new(&data_root).active().unwrap().unwrap();
+        let (index, fields) = open_index_dir(&active.index_dir).unwrap();
+        let mut outcome = crate::chunk::ingest_vault_files(&config.vaults[0])
+            .0
+            .into_iter()
+            .find(|outcome| outcome.path == "people.md")
+            .unwrap();
+        assert_eq!(
+            outcome.coverage,
+            crate::extract::ExtractionCoverage::IndexedPartial
+        );
+        outcome.retrieval.aliases = (0..6_000)
+            .map(|index| format!("Name {index:04}"))
+            .collect::<Vec<_>>()
+            .into();
+        let key = crate::source::source_key("fixture", "people.md");
+        let old = outcome
+            .chunks
+            .into_iter()
+            .map(|mut chunk| {
+                chunk.extraction_coverage =
+                    Some(crate::extract::ExtractionCoverage::IndexedComplete);
+                (chunk, outcome.retrieval.clone())
+            })
+            .collect::<Vec<_>>();
+        apply_index_updates(
+            &index,
+            &fields,
+            Some(&BTreeSet::from([key])),
+            Some(&old),
+            None,
+        )
+        .unwrap();
+        let previous = crate::policy::identity_at_extractor_version(
+            SourceFormat::Markdown,
+            crate::policy::extractor_version_for(SourceFormat::Markdown) - 1,
+        );
+        assert_eq!(
+            stamp_identity(&data_root, SourceFormat::Markdown, &previous),
+            2
+        );
+
+        let fresh_root = data_root.with_file_name("fresh");
+        build_index(&config, &fresh_root).unwrap();
+        let fresh = DataRoot::new(&fresh_root).active().unwrap().unwrap();
+        assert_ne!(
+            index_contents(&active.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
+        // The old rows are gone from the first search, before any pass has run.
+        assert_eq!(
+            manager.open_evictions().by_format,
+            BTreeMap::from([(SourceFormat::Markdown, 2)])
+        );
+        for term in ["in:alias 5999", "word1499", "markdownterm"] {
+            assert!(runtime.search(&request(term)).unwrap().is_empty(), "{term}");
+        }
+        assert_eq!(runtime.search(&request("plainterm")).unwrap().len(), 1);
+
+        let report = manager.reconcile(config).unwrap();
+        assert_eq!(report.source_files_read, 2, "Markdown only");
+        assert!(
+            runtime
+                .search(&request("in:alias 5999"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(runtime.search(&request("word1499")).unwrap().len(), 1);
+
+        let upgraded = DataRoot::new(&data_root).active().unwrap().unwrap();
+        assert_eq!(
+            index_contents(&upgraded.index_dir),
+            index_contents(&fresh.index_dir)
+        );
+        let (rebuilt, _) = Manifest::load(&fresh.manifest_path).unwrap().adopt();
+        assert_eq!(report.manifest.files, rebuilt.files);
+        manager.shutdown().unwrap();
+    }
+
+    /// Stored documents, then each field and term's document count.
+    type IndexContents = (Vec<String>, BTreeMap<(u32, Vec<u8>), u64>);
+
+    fn index_contents(index_dir: &Path) -> IndexContents {
+        let (index, _) = open_index_dir(index_dir).unwrap();
+        let schema = index.schema();
+        let searcher = index.reader().unwrap().searcher();
+        let mut documents = Vec::new();
+        let mut terms = BTreeMap::new();
+        for (ordinal, segment) in searcher.segment_readers().iter().enumerate() {
+            for doc in segment.doc_ids_alive() {
+                let document: tantivy::TantivyDocument = searcher
+                    .doc(tantivy::DocAddress::new(ordinal as u32, doc))
+                    .unwrap();
+                documents.push(tantivy::Document::to_json(&document, &schema));
+            }
+            for (field, entry) in schema.fields() {
+                if !entry.is_indexed() {
+                    continue;
+                }
+                let inverted = segment.inverted_index(field).unwrap();
+                let mut stream = inverted.terms().stream().unwrap();
+                while stream.advance() {
+                    *terms
+                        .entry((field.field_id(), stream.key().to_vec()))
+                        .or_default() += u64::from(stream.value().doc_freq);
+                }
+            }
+        }
+        documents.sort();
+        (documents, terms)
+    }
+
     /// After eviction only the evicted format's sources are read again; every
     /// other format's row is reused without touching its bytes. This is the
     /// saving the narrowing buys.
@@ -4286,6 +5900,10 @@ mod tests {
 
     /// The OpenClast profile evicts per partition, and an evicted row's
     /// postings are gone from the authorized partition before the first search.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_evicts_a_stale_format_from_its_partition_before_serving() {
         let temporary = tempdir().unwrap();
@@ -4295,6 +5913,7 @@ mod tests {
         fs::write(vault_path.join("note.md"), "# Note\nmarkdownterm").unwrap();
         fs::write(vault_path.join("log.txt"), "plainterm").unwrap();
         let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -4307,9 +5926,16 @@ mod tests {
         let manager = IndexManager::open(config, &data_root, runtime.clone()).unwrap();
 
         assert_eq!(manager.open_evictions().total(), 1);
+        assert!(
+            matches!(runtime.search_authorized("plainterm", 20, &SearchFilters::default(), std::slice::from_ref(&resource)), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+        );
+        // Inspect the actual postings before any reconcile can reingest the
+        // file with the current extractor. Public search remains blocked.
+        let active = DataRoot::new(&data_root).active().unwrap().unwrap();
+        let partitions = PartitionedSearchIndex::open(&active).unwrap();
         let search = |query: &str| {
-            runtime
-                .search_authorized(
+            partitions
+                .search(
                     query,
                     20,
                     &SearchFilters::default(),
@@ -4488,7 +6114,7 @@ mod tests {
         let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
         manager.reconcile(config.clone()).unwrap();
 
-        let key = source_key("fixture", "log.txt");
+        let key = crate::source::source_key("fixture", "log.txt");
         let content_hash = manager.manifest().files[&key].content_hash.clone();
         let bound = embedding_source_identity(&content_hash, SourceFormat::Text);
         assert_ne!(
@@ -4685,6 +6311,7 @@ mod tests {
         write_drift_corpus(&vault_path);
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -4736,6 +6363,7 @@ mod tests {
         fs::write(vault_path.join("log.txt"), "alpha beta gamma\n").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path,
                 room: None,
@@ -4790,6 +6418,7 @@ mod tests {
         fs::write(vault_path.join("kept.md"), "projzeta\n").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -4843,6 +6472,7 @@ mod tests {
         }
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -4878,6 +6508,10 @@ mod tests {
 
     /// The OpenClast profile addresses deletions per partition, so the same
     /// invariant has to hold for each partition index it publishes.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn openclast_eviction_leaves_no_resident_deleted_documents_in_its_partition() {
         let temporary = tempdir().unwrap();
@@ -4893,6 +6527,7 @@ mod tests {
         }
         fs::write(vault_path.join("log.txt"), "plainterm\n").unwrap();
         let config = openclast_config(vec![VaultRegistration {
+            snapshot_id: None,
             id: "fixture".into(),
             path: vault_path,
             room: Some("room-a".into()),
@@ -5059,6 +6694,7 @@ mod tests {
         write_long_document_corpus(&vault_path, 0, &[]);
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -5143,6 +6779,10 @@ mod tests {
     ///
     /// Mutation check: delete the `holds_resident_deletions` branch from
     /// `DesktopIndexManager::open` and this fails on both assertions.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
     #[test]
     fn an_inherited_generation_is_repaired_before_it_is_served() {
         let temporary = tempdir().unwrap();
@@ -5158,6 +6798,7 @@ mod tests {
         }
         let config = Config {
             vaults: vec![VaultRegistration {
+                snapshot_id: None,
                 id: "fixture".into(),
                 path: vault_path.clone(),
                 room: None,
@@ -5224,6 +6865,710 @@ mod tests {
         assert!(
             !resident_content_terms(&served.index_dir).contains("inheritedterm00"),
             "the departed note's vocabulary must leave the term dictionary with it"
+        );
+    }
+
+    fn governed_header_fixture() -> (
+        tempfile::TempDir,
+        Config,
+        PathBuf,
+        SearchRuntime,
+        IndexManager,
+    ) {
+        let temp = tempdir().unwrap();
+        let mut vaults = Vec::new();
+        for id in ["a", "b"] {
+            let path = temp.path().join(id);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("note.md"), "# Note\nneedle evidence").unwrap();
+            vaults.push(VaultRegistration {
+                snapshot_id: None,
+                id: id.into(),
+                path,
+                room: Some(format!("room-{id}")),
+            });
+        }
+        let config = openclast_config(vaults);
+        let data = temp.path().join("data");
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        (temp, config, data, runtime, manager)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn governed_headers_ignore_forbidden_publish_reconcile_and_watcher_evidence() {
+        let (_temp, config, data, runtime, mut manager) = governed_header_fixture();
+        let resources = [config.resource_key(&config.vaults[0]).unwrap()];
+        let filters = SearchFilters::default();
+        let baseline = runtime
+            .search_authorized_with_generation("needle", 20, &filters, &resources)
+            .unwrap();
+        assert!(baseline.generation.starts_with("v1-"));
+        assert_eq!(baseline.generation.len(), 67);
+        let freshness = || {
+            runtime
+                .authorized_freshness(&filters, &resources, &baseline.generation)
+                .unwrap()
+        };
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        let forbidden_scope =
+            ReconcileScope::Paths(BTreeSet::from([("b".into(), "note.md".into())]));
+        runtime
+            .mark_resources_dirty(&config, &forbidden_scope)
+            .unwrap();
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        let epochs = runtime
+            .begin_resource_pass(&config, &forbidden_scope)
+            .unwrap();
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        runtime
+            .finish_resource_pass(epochs, &BTreeSet::new(), false)
+            .unwrap();
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        let old_global = runtime.generation();
+        fs::write(
+            config.vaults[1].path.join("note.md"),
+            "# Forbidden\nchanged changed needle",
+        )
+        .unwrap();
+        manager
+            .reconcile_scoped(config.clone(), &forbidden_scope)
+            .unwrap();
+        assert_ne!(old_global, runtime.generation());
+        assert_eq!(
+            runtime
+                .search_authorized_with_generation("needle", 20, &filters, &resources)
+                .unwrap(),
+            baseline
+        );
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        // Full publication (including its timestamp) also leaves A's header alone
+        // once the covering pass completes.
+        manager.reconcile(config.clone()).unwrap();
+        assert_eq!(
+            runtime
+                .search_authorized_with_generation("needle", 20, &filters, &resources)
+                .unwrap(),
+            baseline
+        );
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        // Removing and re-adding a forbidden partition must not identify a new
+        // authorized view either, even though both operations publish layouts.
+        let mut without_forbidden = config.clone();
+        without_forbidden.vaults.pop();
+        for next in [without_forbidden, config.clone()] {
+            manager.reconcile(next).unwrap();
+            assert_eq!(
+                runtime
+                    .search_authorized_with_generation("needle", 20, &filters, &resources)
+                    .unwrap(),
+                baseline
+            );
+            assert_eq!(freshness().state, IndexFreshnessState::Current);
+        }
+        manager.shutdown().unwrap();
+        // An external full rebuild, not just incremental reconciliation.
+        build_index(&config, &data).unwrap();
+        let mut reopened = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        reopened.reconcile(config).unwrap();
+        assert_eq!(
+            runtime
+                .search_authorized_with_generation("needle", 20, &filters, &resources)
+                .unwrap(),
+            baseline
+        );
+        assert_eq!(freshness().state, IndexFreshnessState::Current);
+        reopened.shutdown().unwrap();
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn governed_metadata_audit_backlog_cannot_leak_forbidden_work() {
+        let (temp, mut config, _data, runtime, mut manager) = governed_header_fixture();
+        let resource = [config.resource_key(&config.vaults[0]).unwrap()];
+        // Settled mtimes select the metadata fast path deterministically.
+        for vault in &config.vaults {
+            fs::File::options()
+                .write(true)
+                .open(vault.path.join("note.md"))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+                .unwrap();
+        }
+        manager.reconcile(config.clone()).unwrap();
+        config.indexing.basis = IndexFreshnessBasis::MetadataAudit;
+        config.indexing.audit_sources_per_pass = 1;
+        // The forbidden vault consumes the only audit slot before A is visited.
+        config.vaults.reverse();
+        let report = manager.reconcile(config.clone()).unwrap();
+        assert!(report.audit_pending);
+        let filters = SearchFilters::default();
+        let actual = runtime
+            .search_authorized_with_generation("needle", 20, &filters, &resource)
+            .unwrap();
+        let freshness = runtime
+            .authorized_freshness(&filters, &resource, &actual.generation)
+            .unwrap();
+        assert_eq!(freshness.state, IndexFreshnessState::Current);
+        assert_eq!(freshness.basis, IndexFreshnessBasis::MetadataAudit);
+
+        config.vaults.retain(|vault| vault.id == "a");
+        let baseline_data = temp.path().join("authorized-only");
+        build_index(&config, &baseline_data).unwrap();
+        let baseline_runtime = SearchRuntime::new();
+        let mut baseline_manager =
+            IndexManager::open(config.clone(), &baseline_data, baseline_runtime.clone()).unwrap();
+        let report = baseline_manager.reconcile(config.clone()).unwrap();
+        assert!(!report.audit_pending);
+        let baseline = baseline_runtime
+            .search_authorized_with_generation("needle", 20, &filters, &resource)
+            .unwrap();
+        assert_eq!(actual, baseline);
+        assert_eq!(
+            freshness,
+            baseline_runtime
+                .authorized_freshness(&filters, &resource, &baseline.generation)
+                .unwrap()
+        );
+        let scope = ReconcileScope::Paths(BTreeSet::from([("a".into(), "note.md".into())]));
+        runtime.mark_resources_dirty(&config, &scope).unwrap();
+        manager.reconcile_scoped(config, &scope).unwrap();
+        assert_eq!(
+            runtime
+                .authorized_freshness(&filters, &resource, &actual.generation)
+                .unwrap(),
+            freshness
+        );
+        baseline_manager.shutdown().unwrap();
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn governed_freshness_transitions_and_effective_set_are_resource_scoped() {
+        let (_temp, config, _data, runtime, mut manager) = governed_header_fixture();
+        let a = config.resource_key(&config.vaults[0]).unwrap();
+        let b = config.resource_key(&config.vaults[1]).unwrap();
+        let resources = [a.clone(), b.clone()];
+        let filters = SearchFilters::default();
+        let generation = runtime
+            .search_authorized_with_generation("needle", 20, &filters, &resources)
+            .unwrap()
+            .generation;
+        let state = || {
+            runtime
+                .authorized_freshness(&filters, &resources, &generation)
+                .unwrap()
+                .state
+        };
+        let scope = ReconcileScope::Paths(BTreeSet::from([("a".into(), "note.md".into())]));
+        let epochs = runtime.begin_resource_pass(&config, &scope).unwrap();
+        assert_eq!(state(), IndexFreshnessState::Reconciling);
+        runtime
+            .finish_resource_pass(epochs, &BTreeSet::from([a.clone()]), true)
+            .unwrap();
+        assert_eq!(state(), IndexFreshnessState::Stale);
+        let epochs = runtime.begin_resource_pass(&config, &scope).unwrap();
+        assert_eq!(state(), IndexFreshnessState::Reconciling);
+        runtime.mark_resources_dirty(&config, &scope).unwrap();
+        runtime
+            .finish_resource_pass(epochs, &BTreeSet::new(), true)
+            .unwrap();
+        assert_eq!(
+            state(),
+            IndexFreshnessState::Stale,
+            "a concurrent event must survive completion"
+        );
+        manager.reconcile_scoped(config.clone(), &scope).unwrap();
+        assert_eq!(state(), IndexFreshnessState::Current);
+        runtime.mark_resources_dirty(&config, &scope).unwrap();
+        assert_eq!(state(), IndexFreshnessState::Stale);
+        let only_b = SearchFilters {
+            room: Some(b.room_id.clone()),
+            ..SearchFilters::default()
+        };
+        let from_both = runtime
+            .search_authorized_with_generation("needle", 20, &only_b, &resources)
+            .unwrap();
+        let from_b = runtime
+            .search_authorized_with_generation("needle", 20, &only_b, std::slice::from_ref(&b))
+            .unwrap();
+        assert_eq!(from_both, from_b);
+        assert_eq!(
+            runtime
+                .authorized_freshness(&only_b, &resources, &from_b.generation)
+                .unwrap()
+                .state,
+            IndexFreshnessState::Current
+        );
+        // Sorting is bytewise tuple order, independent of signed ordering.
+        let reversed = runtime
+            .search_authorized_with_generation("needle", 20, &filters, &[b, a])
+            .unwrap();
+        assert_eq!(generation, reversed.generation);
+        let empty_filters = SearchFilters {
+            room: Some("no-such-room".into()),
+            ..SearchFilters::default()
+        };
+        let empty = runtime
+            .search_authorized_with_generation("needle", 20, &empty_filters, &resources)
+            .unwrap();
+        assert!(empty.hits.is_empty());
+        assert_eq!(
+            runtime
+                .authorized_freshness(&empty_filters, &resources, &empty.generation)
+                .unwrap()
+                .state,
+            IndexFreshnessState::Current
+        );
+        fs::write(
+            config.vaults[0].path.join("note.md"),
+            "# Changed\nneedle new evidence",
+        )
+        .unwrap();
+        manager.reconcile_scoped(config.clone(), &scope).unwrap();
+        assert_eq!(
+            state(),
+            IndexFreshnessState::Stale,
+            "superseded authorized revision"
+        );
+        let mut unmapped = config.clone();
+        unmapped.vaults.remove(0);
+        manager.reconcile(unmapped).unwrap();
+        assert!(matches!(
+            runtime.authorized_freshness(&filters, &resources, &generation),
+            Err(Error::ResourceUnavailable | Error::UnavailableResourceIndexes(_))
+        ));
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn governed_mtime_only_rebuild_changes_range_results_and_identity_together() {
+        let (_temp, config, data, runtime, manager) = governed_header_fixture();
+        let file = config.vaults[0].path.join("note.md");
+        let resource = [config.resource_key(&config.vaults[0]).unwrap()];
+        let source_key = crate::source::room_source_key(
+            &resource[0].vault_id,
+            Some(&resource[0].room_id),
+            "note.md",
+        );
+        let filters = SearchFilters::default();
+        let set_time = |seconds| {
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap()
+        };
+        manager.shutdown().unwrap();
+        set_time(1_600_000_000);
+        build_index(&config, &data).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let query = "mtime:[1599999999 TO 1600000001]";
+        let before = runtime
+            .search_authorized_with_generation(query, 20, &filters, &resource)
+            .unwrap();
+        assert_eq!(before.hits.len(), 1);
+        let hash = manager.manifest().files[&source_key].content_hash.clone();
+        // Reconciliation is also a rebuild of the mtime-bearing index document.
+        set_time(1_700_000_000);
+        manager.reconcile(config.clone()).unwrap();
+        let after_reconcile = runtime
+            .search_authorized_with_generation(query, 20, &filters, &resource)
+            .unwrap();
+        assert!(after_reconcile.hits.is_empty());
+        assert_ne!(before.generation, after_reconcile.generation);
+        assert_eq!(hash, manager.manifest().files[&source_key].content_hash);
+        assert_eq!(
+            runtime
+                .search_authorized("mtime:[1699999999 TO 1700000001]", 20, &filters, &resource)
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.shutdown().unwrap();
+        // A full rebuild with unchanged bytes has exactly the same revision.
+        build_index(&config, &data).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config).unwrap();
+        let after_rebuild = runtime
+            .search_authorized_with_generation(query, 20, &filters, &resource)
+            .unwrap();
+        assert_eq!(after_rebuild, after_reconcile);
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "secure OpenClast ingestion is Linux-only pending platform guidance"
+    )]
+    #[test]
+    fn governed_revision_covers_every_persisted_file_field_and_manifest_version() {
+        let (_temp, config, _data, _runtime, manager) = governed_header_fixture();
+        let resource = config.resource_key(&config.vaults[0]).unwrap();
+        let manifest = manager.manifest();
+        let baseline = resource_revision(manifest, &resource).unwrap();
+        let key = manifest
+            .files
+            .iter()
+            .find(|(_, f)| f.resource.as_ref() == Some(&resource))
+            .unwrap()
+            .0
+            .clone();
+        let original = serde_json::to_value(&manifest.files[&key]).unwrap();
+        // Mutate every serialized field, including nested resource/coverage/profile
+        // values. This test automatically grows with persisted ManifestFile fields.
+        for (field, value) in original.as_object().unwrap() {
+            let mut row = original.clone();
+            row[field] = match value {
+                serde_json::Value::String(value) => {
+                    serde_json::Value::String(format!("{value}-changed"))
+                }
+                serde_json::Value::Number(value) => serde_json::json!(value.as_u64().unwrap() + 1),
+                serde_json::Value::Null => serde_json::json!("changed"),
+                serde_json::Value::Object(_) => {
+                    let mut v = value.clone();
+                    v["room_id"] = serde_json::json!("changed-room");
+                    v
+                }
+                _ => panic!("add a field mutation for {field}"),
+            };
+            // Closed enums cannot deserialize arbitrary names: use real alternates.
+            match field.as_str() {
+                "format" => row[field] = serde_json::json!("text"),
+                "extraction_profile" => row[field] = serde_json::json!("none"),
+                "coverage" => row[field] = serde_json::json!("unreadable"),
+                "outcome" => row[field] = serde_json::json!("skipped"),
+                _ => {}
+            }
+            let mut changed = manifest.clone();
+            changed
+                .files
+                .insert(key.clone(), serde_json::from_value(row).unwrap());
+            assert_ne!(
+                baseline,
+                resource_revision(&changed, &resource).unwrap(),
+                "field {field}"
+            );
+        }
+        for version in 0..5 {
+            let mut changed = manifest.clone();
+            match version {
+                0 => changed.manifest_version += 1,
+                1 => changed.index_format_version += 1,
+                2 => changed.chunking_version += 1,
+                3 => changed.preparation_schema_version += 1,
+                _ => changed.format_identity_schema_version += 1,
+            }
+            assert_ne!(baseline, resource_revision(&changed, &resource).unwrap());
+        }
+        let mut global_only = manifest.clone();
+        global_only.state_revision += 1;
+        global_only.last_sync = Some("unrelated-global-time".into());
+        assert_eq!(
+            baseline,
+            resource_revision(&global_only, &resource).unwrap()
+        );
+        // u64-LE framing is architecture independent, including lengths >255.
+        let mut framed = Sha256::new();
+        digest_bytes(&mut framed, &[7; 300]);
+        let mut expected = Sha256::new();
+        expected.update(300_u64.to_le_bytes());
+        expected.update([7; 300]);
+        assert_eq!(framed.finalize(), expected.finalize());
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn same_vault_room_identity_and_scoped_lexical_vectors() {
+        let temporary = tempdir().unwrap();
+        let root = temporary.path();
+        let data = root.join("data");
+        let vault = |name: &str, room: &str, text: &str| {
+            let path = root.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("index.md"), text).unwrap();
+            VaultRegistration {
+                snapshot_id: None,
+                id: "VaultOne_0123456789abc".into(),
+                path,
+                room: Some(room.into()),
+            }
+        };
+        let a = vault(
+            "a",
+            "RoomAaaa_0123456789abc",
+            "---\nstatus: alpha\n---\nalpha shared",
+        );
+        let b = vault(
+            "b",
+            "RoomBbbb_0123456789abc",
+            "---\nstatus: beta\n---\nbeta shared",
+        );
+        let mut config = openclast_config(vec![a.clone(), b.clone()]);
+        let ra = config.resource_key(&a).unwrap();
+        let rb = config.resource_key(&b).unwrap();
+        let resources = [ra.clone(), rb.clone()];
+        let runtime = SearchRuntime::new();
+        build_index(&config, &data).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        assert!(runtime.active_room_identity_format());
+        let filters = SearchFilters::default();
+        let search = |filters: &SearchFilters, resources: &[ResourceKey], limit| {
+            runtime
+                .search_authorized_with_generation("shared", limit, filters, resources)
+                .unwrap()
+        };
+        let a_only = search(&filters, std::slice::from_ref(&ra), 20);
+        let b_only = search(&filters, std::slice::from_ref(&rb), 20);
+        assert_eq!(a_only.hits.len(), 1); // P1
+        let baseline = search(&filters, &resources, 20);
+        assert_eq!(baseline.hits.len(), 2); // P2
+        assert_ne!(baseline.hits[0].chunk_id, baseline.hits[1].chunk_id);
+        assert_eq!(
+            baseline
+                .hits
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>(),
+            ["index.md", "index.md"]
+        );
+        for hit in &baseline.hits {
+            let expected = if hit.room_id.as_deref() == Some(ra.room_id.as_str()) {
+                "alpha"
+            } else {
+                assert_eq!(hit.room_id.as_deref(), Some(rb.room_id.as_str()));
+                "beta"
+            };
+            assert_eq!(hit.vault_id, ra.vault_id);
+            assert_eq!(hit.frontmatter.status.as_deref(), Some(expected)); // P13
+            assert!(hit.excerpt.contains(expected));
+        }
+        let revision_a = a_only.generation.clone();
+        let freshness_a = runtime
+            .authorized_freshness(&filters, std::slice::from_ref(&ra), &revision_a)
+            .unwrap();
+        let room = |id: &str| SearchFilters {
+            room: Some(id.into()),
+            ..SearchFilters::default()
+        };
+        assert_eq!(
+            search(&room(&rb.room_id), &resources, 20).generation,
+            b_only.generation
+        ); // P6
+        let outside = search(&room("RoomZzzz_0123456789abc"), &resources, 20);
+        assert!(outside.hits.is_empty());
+        assert_eq!(outside, search(&filters, &[], 20)); // P7 empty-set digest
+        assert_eq!(
+            outside,
+            search(
+                &SearchFilters {
+                    room: Some(ra.room_id.clone()),
+                    vault_id: Some("VaultTwo_0123456789abc".into()),
+                    ..SearchFilters::default()
+                },
+                &resources,
+                20
+            )
+        ); // P14
+        assert_eq!(search(&filters, &resources, 1).hits.len(), 1); // P10
+
+        let mut d = vault("d", "RoomDddd_0123456789abc", "delta shared");
+        d.id = "VaultTwo_0123456789abc".into();
+        let rd = config.resource_key(&d).unwrap();
+        config.vaults.push(d);
+        manager.reconcile(config.clone()).unwrap();
+        assert_eq!(
+            search(&filters, &[ra.clone(), rb.clone(), rd.clone()], 20)
+                .hits
+                .len(),
+            3
+        ); // P3 core
+        let wrong_vault = ResourceKey {
+            vault_id: ra.vault_id.clone(),
+            ..rd
+        };
+        let absent = ResourceKey {
+            room_id: "RoomZzzz_0123456789abc".into(),
+            ..wrong_vault.clone()
+        };
+        for missing in [wrong_vault.clone(), absent.clone()] {
+            assert!(
+                matches!(runtime.search_authorized_with_generation("shared", 20, &filters, &[missing]), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0])
+            ); // N14
+        }
+        assert!(
+            matches!(runtime.search_authorized_with_generation("shared", 20, &filters, &[wrong_vault, ra.clone(), absent]), Err(Error::UnavailableResourceIndexes(indexes)) if indexes == [0, 2])
+        ); // no partial hits; evaluate every tuple
+        config.vaults.pop();
+        manager.reconcile(config.clone()).unwrap();
+
+        let c = vault("c", "RoomCccc_0123456789abc", "gamma alone");
+        config.vaults.push(c.clone());
+        manager.reconcile(config.clone()).unwrap();
+        assert_eq!(
+            outside,
+            search(&room(c.room.as_deref().unwrap()), &resources, 20)
+        ); // P7 existence invariance
+        let bytes = |result: &GenerationSearchResult| serde_json::to_vec(&result.hits).unwrap();
+        assert_eq!(bytes(&baseline), bytes(&search(&filters, &resources, 20))); // P8 add
+        fs::write(c.path.join("index.md"), "shared gamma").unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        assert_eq!(baseline, search(&filters, &resources, 20)); // P8 mutate
+        config.vaults.pop();
+        manager.reconcile(config.clone()).unwrap();
+        assert_eq!(bytes(&baseline), bytes(&search(&filters, &resources, 20))); // P8 remove
+
+        fs::write(b.path.join("index.md"), "beta shared changed").unwrap();
+        manager
+            .reconcile_scoped(
+                config.clone(),
+                &ReconcileScope::RoomPaths(BTreeSet::from([(rb.clone(), "index.md".into())])),
+            )
+            .unwrap();
+        assert_eq!(a_only, search(&filters, std::slice::from_ref(&ra), 20)); // P11
+        assert_eq!(
+            freshness_a,
+            runtime
+                .authorized_freshness(&filters, std::slice::from_ref(&ra), &revision_a)
+                .unwrap()
+        );
+        config.vaults.remove(0);
+        let report = manager.reconcile(config).unwrap();
+        let b_key = crate::source::room_source_key(&rb.vault_id, Some(&rb.room_id), "index.md");
+        assert!(report.manifest.files.contains_key(&b_key)); // P12
+        assert_eq!(search(&filters, &[rb], 20).hits[0].path, "index.md");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn room_ingestion_n20_n25_never_retains_hard_linked_content() {
+        use std::os::unix::fs::symlink;
+        let temporary = tempdir().unwrap();
+        let a = temporary.path().join("a");
+        let b = temporary.path().join("b");
+        let data = temporary.path().join("data");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(b.join("index.md"), "beta shared").unwrap();
+        symlink(b.join("index.md"), a.join("link.md")).unwrap();
+        let config = openclast_config(vec![
+            VaultRegistration {
+                snapshot_id: None,
+                id: "vault".into(),
+                path: a.clone(),
+                room: Some("room-a".into()),
+            },
+            VaultRegistration {
+                snapshot_id: None,
+                id: "vault".into(),
+                path: b.clone(),
+                room: Some("room-b".into()),
+            },
+        ]);
+        let resources: Vec<_> = config
+            .vaults
+            .iter()
+            .map(|vault| config.resource_key(vault).unwrap())
+            .collect();
+        let runtime = SearchRuntime::new();
+        build_index(&config, &data).unwrap();
+        let mut manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        manager.reconcile(config.clone()).unwrap();
+        let filters = SearchFilters::default();
+        let search = |resource| {
+            runtime
+                .search_authorized_with_generation(
+                    "beta",
+                    20,
+                    &filters,
+                    std::slice::from_ref(resource),
+                )
+                .unwrap()
+        };
+        assert!(search(&resources[0]).hits.is_empty()); // N20
+        assert_eq!(search(&resources[1]).hits.len(), 1);
+        fs::hard_link(b.join("index.md"), a.join("hard.md")).unwrap();
+        let report = manager.reconcile(config).unwrap();
+        assert_eq!(
+            report
+                .warnings
+                .iter()
+                .filter(|warning| warning.message == "hard-linked file excluded")
+                .count(),
+            2
+        );
+        for resource in &resources {
+            let after = search(resource);
+            assert!(after.hits.is_empty(), "N25");
+            assert_eq!(
+                runtime
+                    .authorized_freshness(
+                        &filters,
+                        std::slice::from_ref(resource),
+                        &after.generation
+                    )
+                    .unwrap()
+                    .state,
+                IndexFreshnessState::Stale
+            );
+        }
+    }
+
+    #[test]
+    fn resource_revision_and_scoped_generation_digests_are_pinned() {
+        let resource = ResourceKey::new("tenant", "vault", "room");
+        let revision = resource_revision(&Manifest::default(), &resource).unwrap();
+        assert_eq!(
+            revision,
+            [
+                0x7b, 0x2b, 0x53, 0x8e, 0x83, 0x63, 0xc2, 0xb1, 0x7d, 0x65, 0x4b, 0xe7, 0x71, 0x41,
+                0xc7, 0x0c, 0x8d, 0xc5, 0x76, 0x6d, 0xa2, 0x34, 0x35, 0x95, 0x20, 0xd9, 0x28, 0xc4,
+                0x6f, 0x05, 0xc3, 0x01,
+            ]
+        );
+
+        let mut partitions = BTreeMap::new();
+        partitions.insert(
+            resource.clone(),
+            ReaderPartition {
+                index_dir: PathBuf::from("/unused"),
+                revision,
+                snapshot_id: None,
+            },
+        );
+        let index = PartitionedSearchIndex {
+            format: crate::manifest::INDEX_FORMAT_VERSION,
+            generation: "gen-0".to_owned(),
+            partitions,
+            readers: std::sync::Mutex::new(BTreeMap::new()),
+        };
+        let generation = index
+            .scoped_generation(&SearchFilters::default(), std::slice::from_ref(&resource))
+            .unwrap();
+        assert_eq!(
+            generation,
+            "v1-10d6c96c9161e89b06812e57161f9612774aa8b0afa8aa5e791d04a4fb96325c"
         );
     }
 }

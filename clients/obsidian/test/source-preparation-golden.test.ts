@@ -25,6 +25,16 @@ const expectedFixtureNames = [
   "14-property-key-and-scalar-edges.json",
   "15-base-project-dashboard.json",
   "16-canvas-research-board.json",
+  "format-matrix-base.json",
+  "format-matrix-canvas.json",
+  "format-matrix-docx.json",
+  "format-matrix-excalidraw.json",
+  "format-matrix-excel.json",
+  "format-matrix-html.json",
+  "format-matrix-markdown.json",
+  "format-matrix-pdf.json",
+  "format-matrix-standard.json",
+  "format-matrix-text.json",
 ] as const;
 
 const fixtureDirectory = fileURLToPath(
@@ -55,6 +65,15 @@ describe("Rust SourcePreparation golden fixtures", () => {
     expect(`${JSON.stringify(preparation, null, 2)}\n`).toBe(bytes);
   });
 
+  it("carries a note's links once, however many sections the note has", () => {
+    const wikilinks = fixtures.find(({ name }) => name === "01-thousands-of-wikilinks.json")
+      ?.preparation as { chunks: Array<{ chunk: { links_out: string[] } }> };
+
+    expect(wikilinks.chunks.length).toBeGreaterThan(1);
+    expect(wikilinks.chunks[0]!.chunk.links_out).toHaveLength(5_000);
+    expect(wikilinks.chunks.slice(1).every(({ chunk }) => chunk.links_out.length === 0)).toBe(true);
+  });
+
   it("preserves Canvas node-then-edge order, Markdown headings, and typed authored JSON", () => {
     const canvas = fixtures.find(({ name }) => name === "16-canvas-research-board.json")
       ?.preparation as {
@@ -70,7 +89,7 @@ describe("Rust SourcePreparation golden fixtures", () => {
       } | undefined;
 
     expect(canvas).toMatchObject({
-      schema_version: 9,
+      schema_version: 11,
       format: "canvas",
       coverage: "indexed-complete",
       normalized_exact: { title: null },

@@ -96,6 +96,11 @@
 //! 5. `clients/obsidian/test/settings.test.ts` — the pinned copy of that map,
 //!    which is the plugin's counterpart of `PINNED`.
 //!
+//! Markdown has a sixth: `semantic::tests::embedding_profile_and_source_identities_are_pinned`
+//! pins one Markdown vector key, because vectors are keyed by this identity too
+//! and a bump embeds that format's text again. HTML has one too, in
+//! `tests/html_extraction.rs`.
+//!
 //! Nothing else needs a human. `clients/obsidian/test/settings.test.ts` also
 //! *re-derives* every identity from the mirrored material, and
 //! `rust/kwiry-obsidian-wasm/tests/typescript_mirror.rs` checks the mirrored
@@ -192,7 +197,8 @@ pub const fn extraction_profile_for(format: SourceFormat) -> ExtractionProfile {
         | SourceFormat::Canvas
         | SourceFormat::Docx
         | SourceFormat::Excalidraw
-        | SourceFormat::Excel => ExtractionProfile::Portable,
+        | SourceFormat::Excel
+        | SourceFormat::Html => ExtractionProfile::Portable,
         SourceFormat::Pdf => PDF_PROFILE,
     }
 }
@@ -238,7 +244,7 @@ pub fn extraction_policy_fingerprint() -> &'static str {
                 format!("{}={}", format.as_str(), profile.as_str()).as_bytes(),
             );
         }
-        format!("{:x}", digest.finalize())
+        crate::encode_lower_hex(&digest.finalize())
     })
 }
 
@@ -265,14 +271,18 @@ pub const FORMAT_IDENTITY_SCHEMA_VERSION: u32 = 1;
 /// here starting anywhere else.
 pub const fn extractor_version_for(format: SourceFormat) -> u32 {
     match format {
-        SourceFormat::Markdown => 1,
+        // 2: a note's repeated metadata and expanded YAML are bounded.
+        SourceFormat::Markdown => 2,
         SourceFormat::Text => 1,
-        SourceFormat::Base => 1,
+        // 2: the same two bounds.
+        SourceFormat::Base => 2,
         SourceFormat::Canvas => 1,
         SourceFormat::Docx => 1,
         SourceFormat::Pdf => 1,
         SourceFormat::Excalidraw => 1,
         SourceFormat::Excel => 1,
+        // 4: a title repeated for every section is bounded.
+        SourceFormat::Html => 4,
     }
 }
 
@@ -345,7 +355,7 @@ fn identity_for_material(
         &mut digest,
         format!("extractor={extractor_version}").as_bytes(),
     );
-    format!("{:x}", digest.finalize())
+    crate::encode_lower_hex(&digest.finalize())
 }
 
 /// The digest [`identity_for_material`] produces for material this build does
@@ -401,7 +411,7 @@ mod tests {
     /// material is a deliberate edit here rather than a silent drift away from
     /// the plugin's copy.
     const SHIPPED_FINGERPRINT: &str =
-        "15c0642d97954a127fc6cb7a929dd4e2361a679cf6f251c47b4e99668cb26b8a";
+        "a8c00357bd4da3a9b7f2b76a46605e2e3eef275f1220cd500916687709989061";
 
     #[test]
     fn every_format_has_a_profile() {
@@ -438,7 +448,7 @@ mod tests {
                     format!("{}={}", format.as_str(), profile.as_str()).as_bytes(),
                 );
             }
-            format!("{:x}", digest.finalize())
+            crate::encode_lower_hex(&digest.finalize())
         }
 
         let mut none = BTreeMap::new();
@@ -671,7 +681,7 @@ mod tests {
         const PINNED: &[(SourceFormat, &str)] = &[
             (
                 SourceFormat::Markdown,
-                "b678d0ea2d77d7a79ccc79f4f8a3a1d96aed9bb98757afb1381e5661a1fb96f7",
+                "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
             ),
             (
                 SourceFormat::Text,
@@ -679,7 +689,7 @@ mod tests {
             ),
             (
                 SourceFormat::Base,
-                "d3eeb5a8e3246a07f0c1e41782a7f61628921f43f7afdd722f3a060104e7e079",
+                "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
             ),
             (
                 SourceFormat::Canvas,
@@ -700,6 +710,10 @@ mod tests {
             (
                 SourceFormat::Excel,
                 "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
+            ),
+            (
+                SourceFormat::Html,
+                "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
             ),
         ];
 
@@ -733,14 +747,15 @@ mod tests {
     /// six formats that did *not* move stay asserted at their own numbers
     /// instead of being carried by a blanket constant.
     const EXTRACTOR_VERSIONS: &[(SourceFormat, u32)] = &[
-        (SourceFormat::Markdown, 1),
+        (SourceFormat::Markdown, 2),
         (SourceFormat::Text, 1),
-        (SourceFormat::Base, 1),
+        (SourceFormat::Base, 2),
         (SourceFormat::Canvas, 1),
         (SourceFormat::Docx, 1),
         (SourceFormat::Excalidraw, 1),
         (SourceFormat::Pdf, 1),
         (SourceFormat::Excel, 1),
+        (SourceFormat::Html, 4),
     ];
 
     #[test]

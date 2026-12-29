@@ -5,7 +5,11 @@ import { App, PluginSettingTab, Setting } from "obsidian";
 
 import type KwiryPlugin from "./main";
 import type { SearchMode } from "./api";
+import { DAEMON_HOST_UNAVAILABLE_GUIDANCE } from "./backend";
+import { HOST_SEARCH_LABEL, hostSearchSituation, hostSearchSituationMessage } from "./host-search";
+import { localIndexingMessage } from "./host-services";
 import {
+  DERIVED_DATA_DELETED_MESSAGE,
   SOURCE_ROW_LIMIT_SETTING_DESCRIPTION,
   SOURCE_ROW_LIMIT_SETTING_NAME,
   type DiagnosticsReportLevel,
@@ -20,6 +24,9 @@ import {
 } from "./source-formats";
 
 export class KwirySettingTab extends PluginSettingTab {
+  private changingBackend = false;
+  private shown = false;
+
   constructor(
     app: App,
     private readonly plugin: KwiryPlugin,
@@ -27,31 +34,74 @@ export class KwirySettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  hide(): void {
+    this.shown = false;
+    super.hide();
+  }
+
+  /** Redraws an open tab, for example when a host provider arrives or policy changes. */
+  redrawIfShown(): void {
+    if (this.shown) this.display();
+  }
+
   display(): void {
     const { containerEl } = this;
+    this.shown = true;
     containerEl.empty();
 
-    new Setting(containerEl)
+    const daemonAvailable = this.plugin.daemonBackendAvailable;
+    const hostSituation = hostSearchSituation();
+    const hostAvailable = hostSituation === "available";
+    const hostSelected = this.plugin.settings.backendProfile === "host";
+    const mobileApp = this.plugin.mobileApp;
+    // The mobile app has one backend, so there is nothing to choose there.
+    if (!mobileApp) new Setting(containerEl)
       .setName("Search backend")
-      .setDesc("Backend selection is explicit. A daemon failure never activates in-plugin search.")
-      .addDropdown((dropdown) =>
+      .setDesc(hostSelected ? "Your workspace does the searching. If that fails, Kwiry does not switch to another kind of search."
+        : daemonAvailable
+          ? "Backend selection is explicit. A daemon failure never activates in-plugin search."
+          : DAEMON_HOST_UNAVAILABLE_GUIDANCE)
+      .addDropdown((dropdown) => {
         dropdown
-          .addOptions({ daemon: "Daemon", in_plugin: "In-plugin · Lexical" })
+          .addOptions({
+            daemon: daemonAvailable ? "Daemon" : "Daemon (unavailable)",
+            in_plugin: "In-plugin · Lexical",
+            ...(hostAvailable || hostSelected ? { host: HOST_SEARCH_LABEL } : {}),
+          })
           .setValue(this.plugin.settings.backendProfile)
+          .setDisabled(this.changingBackend)
           .onChange(async (value) => {
-            this.plugin.settings.backendProfile = value === "in_plugin" ? "in_plugin" : "daemon";
-            await this.plugin.saveSettings();
-            await this.plugin.activateBackendProfile();
-            this.display();
-          }),
-      );
+            if (this.changingBackend || (value !== "daemon" && value !== "in_plugin" && value !== "host")) {
+              dropdown.setValue(this.plugin.settings.backendProfile);
+              return;
+            }
+            this.changingBackend = true;
+            dropdown.setDisabled(true);
+            try {
+              await this.plugin.changeBackendProfile(value);
+            } finally {
+              this.changingBackend = false;
+              this.display();
+            }
+          });
+        if (!daemonAvailable) {
+          const daemonOption = dropdown.selectEl.querySelector<HTMLOptionElement>('option[value="daemon"]');
+          if (daemonOption) daemonOption.disabled = true;
+        }
+      });
 
-    if (this.plugin.settings.backendProfile === "daemon") {
+    if (hostSelected) {
+      new Setting(containerEl).setName(HOST_SEARCH_LABEL).setDesc(hostAvailable
+        ? "Your workspace looks for the words you type in the text of your notes, but may not search every folder. Kwiry does not build an index of its own."
+        : hostSearchSituationMessage(hostSituation, mobileApp));
+    } else if (this.plugin.settings.backendProfile === "daemon") {
       this.renderDaemonSettings(containerEl);
     } else {
       new Setting(containerEl)
         .setName("In-plugin · Lexical")
         .setDesc(IN_PLUGIN_SOURCE_SUPPORT_DESCRIPTION);
+      const policy = localIndexingMessage(this.plugin.localIndexingState);
+      if (policy !== null) new Setting(containerEl).setName("Local indexing").setDesc(policy);
       this.renderSourceFormatSettings(containerEl);
       new Setting(containerEl)
         .setName("Rebuild in-plugin lexical index")
@@ -62,21 +112,26 @@ export class KwirySettingTab extends PluginSettingTab {
             .onClick(() => void this.plugin.rebuildInPluginIndex()),
         );
     }
+    if (!mobileApp && this.plugin.settings.derivedDataDeleted !== null) {
+      new Setting(containerEl).setName("Local index cache").setDesc(DERIVED_DATA_DELETED_MESSAGE);
+    }
 
     new Setting(containerEl).setName("Search").setHeading();
 
-    new Setting(containerEl)
-      .setName(SOURCE_ROW_LIMIT_SETTING_NAME)
-      .setDesc(SOURCE_ROW_LIMIT_SETTING_DESCRIPTION)
-      .addText((text) =>
-        text.setValue(String(this.plugin.settings.resultLimit)).onChange(async (value) => {
-          const parsed = Number.parseInt(value, 10);
-          if (Number.isInteger(parsed)) {
-            this.plugin.settings.resultLimit = Math.min(100, Math.max(1, parsed));
-            await this.plugin.saveSettings();
-          }
-        }),
-      );
+    if (!hostSelected) {
+      new Setting(containerEl)
+        .setName(SOURCE_ROW_LIMIT_SETTING_NAME)
+        .setDesc(SOURCE_ROW_LIMIT_SETTING_DESCRIPTION)
+        .addText((text) =>
+          text.setValue(String(this.plugin.settings.resultLimit)).onChange(async (value) => {
+            const parsed = Number.parseInt(value, 10);
+            if (Number.isInteger(parsed)) {
+              this.plugin.settings.resultLimit = Math.min(100, Math.max(1, parsed));
+              await this.plugin.saveSettings();
+            }
+          }),
+        );
+    }
 
     new Setting(containerEl)
       .setName("Show ribbon icon")
@@ -96,7 +151,7 @@ export class KwirySettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Indexed source formats")
       .setDesc(
-        "Changing any format rebuilds the index from scratch. Search is unavailable until the rebuild completes.",
+        "Changing a format reuses compatible cached sources, removes disabled formats before publication, and reconciles newly enabled files. A source or cache schema upgrade may require one complete rebuild.",
       )
       .setHeading();
 
@@ -184,7 +239,7 @@ export class KwirySettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Diagnostic report")
       .setDesc(
-        "Copy a sanitized summary capped at 64 KiB, export the full sanitized report through a system dialog outside the vault, or clear the in-memory log.",
+        "Copy a sanitized summary capped at 64 KiB, or export the full sanitized report. When desktop file export is unavailable, full export copies at most 16 MiB to the clipboard; paste it into a text file outside the vault and clear the clipboard when finished.",
       )
       .addButton((button) =>
         button
@@ -253,7 +308,7 @@ export class KwirySettingTab extends PluginSettingTab {
       .addText((text) =>
         text.setValue(this.plugin.settings.vaultId).onChange(async (value) => {
           this.plugin.settings.vaultId = value.trim();
-          await this.plugin.saveSettings();
+          await this.plugin.saveDaemonConnectionSettings();
         }),
       );
 
@@ -271,7 +326,7 @@ export class KwirySettingTab extends PluginSettingTab {
   }
 
   private async reconfigureDaemon(): Promise<void> {
-    await this.plugin.saveSettings();
+    await this.plugin.saveDaemonConnectionSettings();
     await this.plugin.activateBackendProfile();
   }
 }
@@ -286,5 +341,6 @@ function sourceFormatLabel(format: SourceFormat): string {
     case "pdf": return "PDF";
     case "excalidraw": return "Excalidraw";
     case "excel": return "Excel";
+    case "html": return "HTML";
   }
 }
