@@ -17,7 +17,7 @@ This Gate 1 result alone does **not** prove or authorize the no-daemon Obsidian 
 | official `sqlite3.wasm` size | `864752` bytes |
 | official `sqlite3.wasm` SHA-256 | `02d7e48164395fa68f81c6ec33e9da5461be397dc57602ac0cd89b4bbba1d312` |
 | package-lock integrity | `sha512-PfWPWN2n+/37doa8oh2/oUXk4OOsRYZsxc1W1sDXIGb/Pu5Yrb+f2eyYpgQMGITVX7HVgxhs9P18Rc6I97ym/g==` |
-| test framework | `vitest@3.2.7` |
+| test framework | `vitest@5.1.2` |
 
 If the package version, lock integrity, WASM byte length, or SHA-256 changes, the probe fails rather than silently accepting a different artifact.
 

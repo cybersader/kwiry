@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -51,12 +53,18 @@ function fixture(overrides = {}) {
 }
 
 function runTests() {
-  const stdout = execFileSync(
-    process.execPath,
-    [vitestPath, 'run', '--root', root, '--reporter=json'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  return JSON.parse(stdout);
+  const reportDir = mkdtempSync(join(tmpdir(), 'kwiry-fts5-wasm-evidence-'));
+  const reportFile = join(reportDir, 'vitest-report.json');
+  try {
+    execFileSync(
+      process.execPath,
+      [vitestPath, 'run', '--root', root, '--reporter=json', '--outputFile', reportFile],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    return JSON.parse(readFileSync(reportFile, 'utf8'));
+  } finally {
+    rmSync(reportDir, { recursive: true, force: true });
+  }
 }
 
 async function collectEvidence() {
@@ -76,7 +84,7 @@ async function collectEvidence() {
 
   check('official package version', packageJson.version === '3.53.0-build1');
   check('lockfile package version', lockEntry.version === '3.53.0-build1');
-  check('lockfile Vitest version', vitestEntry.version === '3.2.7');
+  check('lockfile Vitest version', vitestEntry.version === '5.1.2');
   check('lockfile package integrity', lockEntry.integrity === EXPECTED_LOCK_INTEGRITY);
   check('official WASM byte length', wasmBytes === EXPECTED_WASM_BYTES);
   check('official WASM SHA-256', wasmSha256 === EXPECTED_WASM_SHA256);
