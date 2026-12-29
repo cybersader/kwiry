@@ -279,8 +279,10 @@ async fn serve_configured(
     // status.generation stays None until the boot pass finishes: a served
     // previous generation must read as stale, never current.
     let boot_manifest = manager.manifest().clone();
+    let empty_skips = BTreeMap::new();
     {
-        let mut seeded = status_from_manifest(&config, &boot_manifest, &[], None);
+        let mut seeded =
+            status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None);
         seeded.state = DaemonState::Starting;
         seeded.generation = None;
         seeded.dirty = true;
@@ -325,7 +327,14 @@ async fn serve_configured(
     // none, so it publishes directly as current.
     if freshly_built && config.server.profile == HostProfile::Desktop {
         let next = status_with_model(
-            status_from_manifest(&config, &boot_manifest, &[], runtime.generation()),
+            status_from_manifest(
+                &config,
+                &boot_manifest,
+                &[],
+                &[],
+                &empty_skips,
+                runtime.generation(),
+            ),
             &status,
         )
         .await;
@@ -341,6 +350,8 @@ async fn serve_configured(
                         &config,
                         &report.manifest,
                         &report.unavailable_vaults,
+                        &report.incomplete_vaults,
+                        &report.skipped_files,
                         report.generation,
                     ),
                     &status,
@@ -358,7 +369,7 @@ async fn serve_configured(
                     "boot reconciliation failed; serving the last complete generation as degraded"
                 );
                 let mut next = status_with_model(
-                    status_from_manifest(&config, &boot_manifest, &[], None),
+                    status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None),
                     &status,
                 )
                 .await;
@@ -473,8 +484,8 @@ async fn boot_index(
         let data_root = DataRoot::new(&data_dir);
         let can_rebuild_identity = data_root.needs_room_identity_rebuild()?;
         let freshly_built = if can_rebuild_identity || data_root.active()?.is_none() {
-            build_index(&config, &data_dir)?;
-            true
+            let stats = build_index(&config, &data_dir)?;
+            stats.warnings.is_empty()
         } else {
             false
         };
@@ -895,9 +906,12 @@ pub(crate) fn status_from_manifest(
     config: &Config,
     manifest: &Manifest,
     unavailable_vaults: &[String],
+    incomplete_vaults: &[String],
+    skipped_files: &BTreeMap<String, usize>,
     generation: Option<String>,
 ) -> DaemonStatus {
     let unavailable: std::collections::HashSet<_> = unavailable_vaults.iter().collect();
+    let incomplete: std::collections::HashSet<_> = incomplete_vaults.iter().collect();
     let mut by_vault: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for file in manifest.files.values() {
         by_vault.entry(&file.vault_id).or_default().push(file);
@@ -907,6 +921,8 @@ pub(crate) fn status_from_manifest(
         .iter()
         .map(|vault| {
             let files = by_vault.get(vault.id.as_str()).cloned().unwrap_or_default();
+            let is_unavailable = unavailable.contains(&vault.id);
+            let is_incomplete = incomplete.contains(&vault.id);
             VaultStatus {
                 vault_id: vault.id.clone(),
                 room: vault.room.clone(),
@@ -916,15 +932,20 @@ pub(crate) fn status_from_manifest(
                     .count(),
                 chunks: files.iter().map(|file| file.chunk_count).sum(),
                 last_sync: manifest.last_sync.clone(),
-                dirty: unavailable.contains(&vault.id),
-                warning_count: files.iter().filter(|file| file.warning.is_some()).count(),
-                last_error: unavailable
-                    .contains(&vault.id)
-                    .then(|| "vault root is unavailable".to_owned()),
+                dirty: is_unavailable || is_incomplete,
+                warning_count: files.iter().filter(|file| file.warning.is_some()).count()
+                    + skipped_files.get(&vault.id).copied().unwrap_or(0),
+                last_error: if is_unavailable {
+                    Some("vault root is unavailable".to_owned())
+                } else if is_incomplete {
+                    Some("vault could not be read completely".to_owned())
+                } else {
+                    None
+                },
             }
         })
         .collect();
-    let degraded = !unavailable_vaults.is_empty();
+    let degraded = !unavailable_vaults.is_empty() || !incomplete_vaults.is_empty();
     DaemonStatus {
         state: if degraded {
             DaemonState::Degraded
