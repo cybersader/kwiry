@@ -40,6 +40,32 @@ impl ManagerHandle {
             .map_err(|_| kwiry_core::Error::State("index manager dropped response".to_owned()))?
     }
 
+    pub(crate) async fn reconcile_current(&self, scope: ReconcileScope) -> Result<ReconcileReport> {
+        let (reply, response) = oneshot::channel();
+        self.sender
+            .send(ManagerCommand::ReconcileCurrent { scope, reply })
+            .await
+            .map_err(|_| kwiry_core::Error::State("index manager stopped".to_owned()))?;
+        response
+            .await
+            .map_err(|_| kwiry_core::Error::State("index manager dropped response".to_owned()))?
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_for_test(&self) -> oneshot::Sender<()> {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        self.sender
+            .send(ManagerCommand::Pause {
+                entered: entered_tx,
+                resume: resume_rx,
+            })
+            .await
+            .expect("index manager stopped");
+        entered_rx.await.expect("index manager paused");
+        resume_tx
+    }
+
     pub(crate) async fn shutdown(&self) -> Result<()> {
         let (reply, response) = oneshot::channel();
         self.sender
@@ -57,6 +83,15 @@ enum ManagerCommand {
         config: Box<Config>,
         scope: ReconcileScope,
         reply: oneshot::Sender<Result<ReconcileReport>>,
+    },
+    ReconcileCurrent {
+        scope: ReconcileScope,
+        reply: oneshot::Sender<Result<ReconcileReport>>,
+    },
+    #[cfg(test)]
+    Pause {
+        entered: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
     },
     Shutdown {
         reply: oneshot::Sender<Result<()>>,
@@ -77,6 +112,15 @@ pub(crate) fn spawn_manager(
                     reply,
                 } => {
                     let _ = reply.send(manager.reconcile_scoped(*config, &scope));
+                }
+                ManagerCommand::ReconcileCurrent { scope, reply } => {
+                    let config = manager.config().clone();
+                    let _ = reply.send(manager.reconcile_scoped(config, &scope));
+                }
+                #[cfg(test)]
+                ManagerCommand::Pause { entered, resume } => {
+                    let _ = entered.send(());
+                    let _ = resume.blocking_recv();
                 }
                 ManagerCommand::Shutdown { reply } => {
                     let _ = reply.send(manager.shutdown());

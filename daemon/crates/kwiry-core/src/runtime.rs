@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::status::{IndexFreshness, IndexFreshnessState};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
@@ -87,6 +87,7 @@ impl GenerationSearchResult {
 pub struct SearchRuntime {
     active: Arc<ArcSwapOption<ActiveSearchIndex>>,
     semantic: Arc<ArcSwapOption<SemanticRuntime>>,
+    semantic_backfilling: Arc<AtomicBool>,
     freshness_basis: Arc<AtomicU8>,
     resource_freshness: Arc<Mutex<BTreeMap<ResourceKey, ResourceFreshness>>>,
     registered_resources: Arc<ArcSwapOption<BTreeSet<ResourceKey>>>,
@@ -103,6 +104,7 @@ impl SearchRuntime {
         Self {
             active: Arc::new(ArcSwapOption::empty()),
             semantic: Arc::new(ArcSwapOption::empty()),
+            semantic_backfilling: Arc::new(AtomicBool::new(false)),
             freshness_basis: Arc::new(AtomicU8::new(0)),
             resource_freshness: Arc::new(Mutex::new(BTreeMap::new())),
             registered_resources: Arc::new(ArcSwapOption::empty()),
@@ -634,6 +636,15 @@ impl SearchRuntime {
 
     pub fn install_semantic(&self, runtime: Arc<SemanticRuntime>) {
         self.semantic.store(Some(runtime));
+    }
+
+    pub fn set_semantic_backfilling(&self, backfilling: bool) {
+        self.semantic_backfilling
+            .store(backfilling, Ordering::Release);
+    }
+
+    pub fn semantic_backfilling(&self) -> bool {
+        self.semantic_backfilling.load(Ordering::Acquire)
     }
 }
 

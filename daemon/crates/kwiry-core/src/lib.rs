@@ -236,6 +236,8 @@ pub use runtime::{GenerationSearchResult, IndexManager, ReconcileReport, SearchR
 pub use search::search_index;
 #[cfg(feature = "semantic-onnx")]
 pub use semantic::FastembedEmbedder;
+#[cfg(feature = "internal-semantic-test")]
+pub use semantic::test_support::HashEmbedder;
 #[cfg(feature = "native")]
 pub use semantic::{
     Embedder, EmbeddingProfile, SemanticHit, SemanticRuntime, SemanticStore, embedding_text,
