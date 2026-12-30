@@ -1721,8 +1721,10 @@ impl DesktopIndexManager {
         // changes). Failures are warnings: lexical search must never degrade
         // because embedding or vector-store work failed.
         if let Some(semantic) = self.runtime.semantic.load_full() {
+            let mut semantic_failed = false;
             for (key, (hash, chunks)) in &semantic_sources {
                 if let Err(error) = semantic.embed_and_replace_source(key, hash, chunks) {
+                    semantic_failed = true;
                     warnings.push(IngestWarning {
                         path: PathBuf::from(key.clone()),
                         message: format!("semantic update failed; lexical unaffected: {error}"),
@@ -1735,6 +1737,7 @@ impl DesktopIndexManager {
                         continue;
                     }
                     if let Err(error) = semantic.delete_source(key) {
+                        semantic_failed = true;
                         warnings.push(IngestWarning {
                             path: PathBuf::from(key.clone()),
                             message: format!("semantic delete failed; lexical unaffected: {error}"),
@@ -1744,10 +1747,18 @@ impl DesktopIndexManager {
             }
             let keep: BTreeSet<String> = plan.next_manifest.files.keys().cloned().collect();
             if let Err(error) = semantic.retain_sources(&keep) {
+                semantic_failed = true;
                 warnings.push(IngestWarning {
                     path: PathBuf::from("semantic"),
                     message: format!("semantic cleanup failed; lexical unaffected: {error}"),
                 });
+            }
+            if matches!(scope, ReconcileScope::Full)
+                && !semantic_failed
+                && unavailable_vaults.is_empty()
+                && incomplete_vaults.is_empty()
+            {
+                self.runtime.set_semantic_backfilling(false);
             }
         }
 

@@ -557,17 +557,14 @@ async fn run_semantic_loader<F>(
             }
             // Backfill embeddings for the already-committed lexical corpus
             // using the manager's current configuration; failures stay
-            // warnings and never degrade lexical.
-            match manager.reconcile_current(ReconcileScope::Full).await {
-                Ok(_) => {
-                    runtime.set_semantic_backfilling(false);
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "semantic backfill reconciliation failed; lexical unaffected"
-                    );
-                }
+            // warnings and never degrade lexical. DesktopIndexManager::reconcile
+            // clears semantic_backfilling on any clean full pass (including a
+            // later retry if this first pass fails).
+            if let Err(error) = manager.reconcile_current(ReconcileScope::Full).await {
+                tracing::warn!(
+                    error = %error,
+                    "semantic backfill reconciliation failed; lexical unaffected"
+                );
             }
         }
         Ok(Err(error)) => {
@@ -2840,6 +2837,142 @@ mod tests {
         assert!(
             semantic_hits.iter().any(|hit| hit.vault_id == "vault-b"),
             "vault added while model loaded must be embedded during backfill: {semantic_hits:?}"
+        );
+
+        shutdown_manager(manager_handle, manager_task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn semantic_backfilling_clears_on_later_full_pass_after_initial_catch_up_fails() {
+        let temporary = tempfile::tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "recovery lantern").unwrap();
+        let config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "notes".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());
+        let app = build_router(
+            AppState {
+                live_gate: None,
+                profile: HostProfile::Desktop,
+                runtime: runtime.clone(),
+                status: status.clone(),
+                holder_gate: None,
+            },
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+
+        manager_handle.fail_next_reconcile_for_test().await;
+        let store_path = data.join("semantic").join("semantic.db");
+        run_semantic_loader(
+            runtime.clone(),
+            status.clone(),
+            manager_handle.clone(),
+            move |runtime| {
+                let semantic = kwiry_core::SemanticRuntime::open(
+                    &store_path,
+                    Box::new(kwiry_core::HashEmbedder::new()),
+                )?;
+                runtime.install_semantic(Arc::new(semantic));
+                Ok(())
+            },
+        )
+        .await;
+
+        let freshness = |app: Router, mode: &'static str| async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v0/search")
+                        .header("authorization", "Bearer secret")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "q": "recovery",
+                                "mode": mode,
+                                "limit": 10
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "mode={mode}");
+            response
+                .headers()
+                .get(INDEX_FRESHNESS_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert!(runtime.semantic_backfilling());
+        assert_eq!(
+            freshness(app.clone(), "semantic").await,
+            "reconciling; basis=strict_hash"
+        );
+        assert_eq!(
+            freshness(app.clone(), "hybrid").await,
+            "reconciling; basis=strict_hash"
+        );
+        assert_eq!(
+            freshness(app.clone(), "lexical").await,
+            "current; basis=strict_hash"
+        );
+
+        // A path-scoped pass does not claim full semantic catch-up.
+        manager_handle
+            .reconcile_scoped(
+                config.clone(),
+                ReconcileScope::Paths(std::collections::BTreeSet::from([(
+                    "notes".into(),
+                    "note.md".into(),
+                )])),
+            )
+            .await
+            .unwrap();
+        assert!(runtime.semantic_backfilling());
+
+        // A later clean full pass catches up embeddings and clears the flag.
+        manager_handle
+            .reconcile_scoped(config, ReconcileScope::Full)
+            .await
+            .unwrap();
+        assert!(!runtime.semantic_backfilling());
+        assert_eq!(
+            freshness(app.clone(), "semantic").await,
+            "current; basis=strict_hash"
+        );
+        assert_eq!(freshness(app, "hybrid").await, "current; basis=strict_hash");
+        assert_eq!(
+            runtime
+                .search_semantic("recovery", 10, &kwiry_core::SearchFilters::default())
+                .unwrap()
+                .len(),
+            1
         );
 
         shutdown_manager(manager_handle, manager_task)
