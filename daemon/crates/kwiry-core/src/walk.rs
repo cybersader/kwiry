@@ -26,6 +26,7 @@ pub(crate) struct EnumerationResult {
     pub completeness: EnumerationCompleteness,
     pub excluded: BTreeSet<String>,
     pub directories: DirectoryEvidence,
+    pub skipped_files: usize,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +62,8 @@ impl DirectoryEvidence {
 pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
+    let mut defective = false;
+    let mut skipped_files = 0;
     let root = vault.path.clone();
 
     let walker = WalkBuilder::new(&root)
@@ -76,6 +79,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         let entry = match result {
             Ok(entry) => entry,
             Err(error) => {
+                defective = true;
                 warnings.push(IngestWarning {
                     path: root.clone(),
                     message: error.to_string(),
@@ -101,15 +105,16 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => {
-                warnings.push(IngestWarning {
-                    path: path.clone(),
-                    message: error.to_string(),
-                });
+                if let Some(warning) = classify_metadata_error(&path, error) {
+                    defective = true;
+                    warnings.push(warning);
+                }
                 continue;
             }
         };
 
         if metadata.len() > MAX_FILE_BYTES && format != SourceFormat::Html {
+            skipped_files += 1;
             warnings.push(IngestWarning {
                 path: path.clone(),
                 message: format!(
@@ -128,6 +133,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
                     .map(|component| component.as_os_str().to_str())
                     .collect();
                 let Some(components) = components else {
+                    skipped_files += 1;
                     warnings.push(IngestWarning {
                         path: path.clone(),
                         message: "skipped path that is not valid UTF-8".to_owned(),
@@ -137,6 +143,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
                 components.join("/")
             }
             Err(error) => {
+                defective = true;
                 warnings.push(IngestWarning {
                     path: path.clone(),
                     message: error.to_string(),
@@ -162,10 +169,10 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
     }
 
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-    let completeness = if warnings.is_empty() {
-        EnumerationCompleteness::Complete
-    } else {
+    let completeness = if defective {
         EnumerationCompleteness::Defective
+    } else {
+        EnumerationCompleteness::Complete
     };
     EnumerationResult {
         files,
@@ -173,7 +180,18 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         completeness,
         excluded: BTreeSet::new(),
         directories: DirectoryEvidence::default(),
+        skipped_files,
     }
+}
+
+fn classify_metadata_error(path: &Path, error: std::io::Error) -> Option<IngestWarning> {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return None;
+    }
+    Some(IngestWarning {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })
 }
 
 fn keep_entry(entry: &DirEntry) -> bool {
@@ -245,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn warning_marks_enumeration_defective() {
+    fn oversized_and_non_utf8_files_warn_without_marking_walk_defective() {
         let temporary = tempdir().unwrap();
         fs::File::create(temporary.path().join("oversized.md"))
             .unwrap()
@@ -255,6 +273,14 @@ mod tests {
             .unwrap()
             .set_len(MAX_FILE_BYTES + 1)
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let non_utf8 = temporary.path().join(OsStr::from_bytes(b"bad-\xff.md"));
+            fs::write(non_utf8, "non utf8 path").unwrap();
+        }
         let vault = VaultRegistration {
             snapshot_id: None,
             id: "fixture".into(),
@@ -272,7 +298,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["oversized.html"]
         );
-        assert_eq!(result.warnings.len(), 1);
+        let expected_warnings = if cfg!(unix) { 2 } else { 1 };
+        assert_eq!(result.warnings.len(), expected_warnings);
+        assert_eq!(result.skipped_files, expected_warnings);
+        assert_eq!(result.completeness, EnumerationCompleteness::Complete);
+    }
+
+    #[test]
+    fn vanished_file_metadata_error_is_treated_as_absent() {
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert!(classify_metadata_error(Path::new("gone.md"), missing).is_none());
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(classify_metadata_error(Path::new("locked.md"), denied).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_marks_enumeration_defective() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        let temporary = tempdir().unwrap();
+        let blocked = temporary.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("inside.md"), "inside").unwrap();
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        let _restore = RestoreMode(blocked.clone(), 0o755);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let vault = VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: temporary.path().to_path_buf(),
+            room: None,
+        };
+        let result = discover_vault(&vault);
+
+        assert!(!result.warnings.is_empty());
         assert_eq!(result.completeness, EnumerationCompleteness::Defective);
     }
 }

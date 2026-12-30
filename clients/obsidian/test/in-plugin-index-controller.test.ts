@@ -4334,6 +4334,74 @@ describe("InPluginIndexController", () => {
     expect([...worker.activePaths]).toEqual(["c.md"]);
   });
 
+  it("keeps a newly created root note across a chained rename", async () => {
+    const source = new FakeSource();
+    source.set("a.md", "original a", 1);
+    const { controller, worker, statuses } = harness(source);
+    controller.start();
+    await controller.whenIdle();
+
+    source.rename("a.md", "b.md");
+    source.set("a.md", "fresh a", 2);
+    source.emit({ kind: "upsert", path: "a.md" });
+    source.rename("b.md", "c.md");
+    await controller.whenIdle();
+
+    expect([...worker.activePaths].sort()).toEqual(["a.md", "c.md"]);
+    expect(new TextDecoder().decode(worker.appliedUpsertBytes.get("a.md"))).toBe("fresh a");
+    expect(new TextDecoder().decode(worker.appliedUpsertBytes.get("c.md"))).toBe("original a");
+    expect(statuses.at(-1)?.stage).toBe("ready");
+  });
+
+  it("keeps a newly created root note when the first chained rename apply fails and retries", async () => {
+    const source = new FakeSource();
+    source.set("a.md", "original a", 1);
+    const worker = new FakeWorker();
+    const { controller, statuses, failures } = harness(source, worker);
+    controller.start();
+    await controller.whenIdle();
+
+    const originalApply = worker.applySourceChanges.bind(worker);
+    let failFirst = true;
+    worker.applySourceChanges = vi.fn(async (
+      generation,
+      nextGeneration,
+      upserts,
+      removals,
+    ) => {
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("transient worker apply failure");
+      }
+      return originalApply(generation, nextGeneration, upserts, removals);
+    });
+
+    source.rename("a.md", "b.md");
+    source.set("a.md", "fresh a", 2);
+    source.emit({ kind: "upsert", path: "a.md" });
+    source.rename("b.md", "c.md");
+    await controller.whenIdle();
+
+    expect(failures).toHaveLength(1);
+    const internal = controller as unknown as {
+      pendingRenames: Map<string, string>;
+      pendingUpserts: Set<string>;
+      blocked: boolean;
+      scheduleWork(): void;
+    };
+    expect(internal.pendingRenames.get("a.md")).toBe("c.md");
+    expect(internal.pendingUpserts.has("a.md")).toBe(true);
+
+    internal.blocked = false;
+    internal.scheduleWork();
+    await controller.whenIdle();
+
+    expect([...worker.activePaths].sort()).toEqual(["a.md", "c.md"]);
+    expect(new TextDecoder().decode(worker.appliedUpsertBytes.get("a.md"))).toBe("fresh a");
+    expect(new TextDecoder().decode(worker.appliedUpsertBytes.get("c.md"))).toBe("original a");
+    expect(statuses.at(-1)?.stage).toBe("ready");
+  });
+
   it("preserves causal order for dependent renames", async () => {
     const source = new FakeSource();
     source.set("a.md", "a");

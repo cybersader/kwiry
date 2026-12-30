@@ -701,7 +701,11 @@ export class InPluginIndexController {
     this.pendingRemovals.add(path);
   }
 
-  private queueRename(oldPath: string, path: string): void {
+  private queueRename(
+    oldPath: string,
+    path: string,
+    options?: { preserveOldPathUpsert?: boolean },
+  ): void {
     if (this.pendingRenames.has(oldPath)) {
       this.requestAuthoritativeRescan();
       return;
@@ -714,10 +718,22 @@ export class InPluginIndexController {
       this.requestAuthoritativeRescan();
       return;
     }
-    this.pendingUpserts.delete(root);
-    this.pendingUpserts.delete(oldPath);
+    if (!options?.preserveOldPathUpsert) {
+      this.pendingUpserts.delete(oldPath);
+    }
     this.pendingUpserts.delete(path);
     this.pendingRemovals.delete(path);
+  }
+
+  private requeueRename(oldPath: string, path: string): void {
+    if (this.pendingRenames.has(oldPath)
+      || this.pendingRenames.has(path)
+      || this.pendingRemovals.has(path)
+      || [...this.pendingRenames.values()].includes(oldPath)) {
+      this.requestAuthoritativeRescan();
+      return;
+    }
+    this.queueRename(oldPath, path, { preserveOldPathUpsert: true });
   }
 
   private hasRenameCycle(): boolean {
@@ -2175,7 +2191,7 @@ export class InPluginIndexController {
       return counts;
     } catch (error) {
       if (changes.rename) {
-        this.queueRename(changes.rename.oldPath, changes.rename.path);
+        this.requeueRename(changes.rename.oldPath, changes.rename.path);
       } else {
         for (const path of changes.removals) this.queueRemoval(path);
         for (const path of changes.upserts) this.queueUpsert(path);
