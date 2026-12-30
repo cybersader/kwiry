@@ -70,6 +70,7 @@ class HostElement {
 
   fire(type: string, event: object = {}): void { this.handlers.get(type)?.({ preventDefault() {}, ...event }); }
   empty(): void { this.children.length = 0; this.textContent = ""; }
+  requestSubmit(): void { this.fire("submit"); }
   focus(): void { this.focused += 1; }
   blur(): void { this.blurred += 1; }
   setAttribute(name: string, value: string): void { this.attrs[name] = value; }
@@ -815,6 +816,10 @@ function submit(modal: HostModalDouble, text: string): void {
   modal.contentEl.find("form").fire("submit");
 }
 
+function retryButtons(modal: HostModalDouble): HostElement[] {
+  return modal.contentEl.all("button").filter((button) => button.attrs["aria-label"]?.startsWith("Search again without "));
+}
+
 function storedProfiles(): unknown[] {
   return harness.savedData.map((write) => Reflect.get(write as object, "backendProfile"));
 }
@@ -1130,6 +1135,136 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     plugin.onunload();
   });
 
+  it("offers only distinct words, in tab and arrow order, until one word remains", async () => {
+    const host = scriptedHost();
+    const pending = deferred<unknown>();
+    host.search.mockResolvedValue(page({ items: [] })).mockResolvedValueOnce(page({ items: [] }))
+      .mockReturnValueOnce(pending.promise);
+    const plugin = await startedHost();
+    const modal = await openHost();
+    const { contentEl } = modal;
+    const input = contentEl.find("input");
+    const status = contentEl.find("p");
+    const query = "Café   Boat boat  قارب";
+    submit(modal, query);
+    await settled();
+    const buttons = retryButtons(modal);
+    expect(buttons.map((button) => button.text)).toEqual(["Café", "Boat", "قارب"]);
+    expect(buttons.every((button) => button.attrs.type === "button" && button.attrs.tabindex === undefined)).toBe(true);
+    const press = (key: string, target: HostElement) => contentEl.fire("keydown", { key, target });
+    press("ArrowDown", input);
+    press("ArrowDown", buttons[0]!);
+    press("ArrowDown", buttons[1]!);
+    press("ArrowUp", buttons[2]!);
+    expect(buttons.map((button) => button.focused)).toEqual([1, 2, 1]);
+    buttons[1]!.fire("click");
+    expect(status.focused).toBe(1);
+    expect(input.value).toBe("Café قارب");
+    expect(retryButtons(modal)).toEqual([]);
+    buttons[1]!.fire("click");
+    pending.resolve(page({ items: [] }));
+    await settled();
+    const remaining = retryButtons(modal);
+    expect(remaining.map((button) => button.text)).toEqual(["Café", "قارب"]);
+    press("ArrowDown", status);
+    expect(remaining[0]!.focused).toBe(1);
+    remaining[0]!.fire("click");
+    await settled();
+    expect(status.focused).toBe(2);
+    expect(input.value).toBe("قارب");
+    expect(contentEl.text).not.toContain("Try again without:");
+    expect(host.search.mock.calls.map(([request]) => request)).toEqual([
+      { query }, { query: "Café قارب" }, { query: "قارب" },
+    ]);
+    plugin.onunload();
+  });
+
+  it("isolates literal words and caps the buttons without truncating the query", async () => {
+    const host = scriptedHost();
+    host.search.mockResolvedValue(page({ items: [] }));
+    const plugin = await startedHost();
+    const modal = await openHost();
+    const words = ["<b>", "قارب42", "x".repeat(500), "four", "five", "six", "seven", "eight", "nine", "ten"];
+    submit(modal, words.join(" "));
+    await settled();
+    const buttons = retryButtons(modal);
+    expect(buttons.map((button) => button.find("bdi").textContent)).toEqual(words.slice(0, 8));
+    expect(buttons.every((button) => button.find("bdi").attrs.dir === "auto")).toBe(true);
+    buttons[0]!.fire("click");
+    await settled();
+    expect(host.search.mock.calls[1]?.[0]).toEqual({ query: words.slice(1).join(" ") });
+    plugin.onunload();
+  });
+
+  it("clears the offer on edits and invalidation, including stale clicks and responses", async () => {
+    const host = scriptedHost();
+    host.search.mockResolvedValue(page({ items: [] }));
+    const plugin = await startedHost();
+    const modal = await openHost();
+    for (const reason of ["edit", "access", "lifecycle", "workspace"]) {
+      submit(modal, QUERY);
+      await settled();
+      const [stale] = retryButtons(modal);
+      if (reason === "edit") inputText(modal, "new words");
+      else host.invalidate(reason);
+      expect(modal.contentEl.text).not.toContain("Try again without:");
+      stale!.fire("click");
+      expect(modal.contentEl.find("input").value).toBe(reason === "edit" ? "new words" : "");
+    }
+    const pending = deferred<unknown>();
+    host.search.mockReturnValueOnce(pending.promise);
+    submit(modal, QUERY);
+    host.invalidate("access");
+    pending.resolve(page({ items: [] }));
+    await settled();
+    expect(retryButtons(modal)).toEqual([]);
+    expect(host.search).toHaveBeenCalledTimes(5);
+    plugin.onunload();
+  });
+
+  it("never suggests dropping a word for a single distinct word, non-ready state or failed request", async () => {
+    const host = scriptedHost();
+    const plugin = await startedHost();
+    const modal = await openHost();
+    const check = async (query: string) => {
+      submit(modal, query);
+      await settled();
+      expect(modal.contentEl.text).not.toContain("Try again without:");
+      expect(retryButtons(modal)).toEqual([]);
+    };
+    for (const query of ["boat", "boat boat", "Boat boat BOAT"]) {
+      host.search.mockResolvedValueOnce(page({ items: [] }));
+      await check(query);
+    }
+    for (const state of ["building", "not_enabled", "unavailable", "unknown"]) {
+      host.search.mockResolvedValueOnce(page({ state, items: [] }));
+      await check(QUERY);
+    }
+    for (const code of ["invalid_query", "access_denied", "invalidated", "unavailable", "declined"]) {
+      host.search.mockRejectedValueOnce({ code });
+      await check(QUERY);
+    }
+    plugin.onunload();
+  });
+
+  it("does not offer a retry when an expired cursor or result leaves an empty page", async () => {
+    const host = scriptedHost();
+    host.search.mockResolvedValueOnce(page({ items: [], next: CURSOR })).mockRejectedValueOnce({ code: "invalid_cursor" });
+    host.open.mockRejectedValueOnce({ code: "result_unavailable" });
+    const plugin = await startedHost();
+    const modal = await openHost();
+    for (const button of ["Next page", HIT.title]) {
+      submit(modal, QUERY);
+      await settled();
+      modal.contentEl.find("button", button).fire("click");
+      await settled();
+      expect(modal.contentEl.all("li")).toHaveLength(0);
+      expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
+      expect(retryButtons(modal)).toEqual([]);
+    }
+    plugin.onunload();
+  });
+
   it("moves between the field, the results and Next page with the arrow keys", async () => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(page({ items: [HIT, hitTwin], next: CURSOR }));
@@ -1272,6 +1407,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     submit(modal, QUERY);
     await settled();
     expect(modal.contentEl.find("p", label)).toBeDefined();
+    expect(retryButtons(modal)).toEqual([]);
     expect(modal.contentEl.find("p", NOTICE)).toBeDefined();
     // An unknown state is treated as unavailable: its rows are never shown.
     expect(modal.contentEl.all("li")).toHaveLength(0);
@@ -1280,6 +1416,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     await settled();
     expect(modal.contentEl.find("p", NOTICE)).toBeDefined();
     expect(modal.contentEl.find("button", "Next page").hidden).toBe(true);
+    expect(retryButtons(modal)).toEqual([]);
     expect(host.search).toHaveBeenCalledTimes(2);
     plugin.onunload();
   });
@@ -1321,6 +1458,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     modal.contentEl.find("button", code === "result_unavailable" ? HIT.title : "Next page").fire("click");
     await settled();
     expect(modal.contentEl.find("p", label)).toBeDefined();
+    expect(retryButtons(modal)).toEqual([]);
     expect(modal.contentEl.text).not.toContain(RAW);
     expect(host.search).toHaveBeenCalledTimes(code === "result_unavailable" ? 1 : 2);
     expect(harness.openedPaths).toEqual([]);
