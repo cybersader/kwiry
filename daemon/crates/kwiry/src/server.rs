@@ -303,11 +303,33 @@ async fn serve_configured(
     };
     // On the private listener, do not race a stale boot pass against a reload.
     // Its watcher arms, then checks the boot configuration before first admission.
-    let watcher = if live_gate.is_none() {
+    let mut watcher = if live_gate.is_none() {
         Some(start_watcher()?)
     } else {
         None
     };
+    let mut watch_degraded = false;
+    if let Some(mut handle) = watcher.take() {
+        if let Some(server) = serving.as_mut() {
+            tokio::select! {
+                failed = handle.wait_armed() => watch_degraded = failed,
+                result = server => {
+                    handle.shutdown().await;
+                    let shutdown_result = shutdown_manager(manager_handle, manager_task).await;
+                    if let Some(holder) = holder {
+                        holder.shutdown().await;
+                    }
+                    result.context("HTTP server task failed")??;
+                    shutdown_result?;
+                    tracing::info!("kwiry daemon stopped");
+                    return Ok(());
+                }
+            }
+        } else {
+            watch_degraded = handle.wait_armed().await;
+        }
+        watcher = Some(handle);
+    }
     if semantic_enabled {
         // Owner ruling (KWIRY-Q-0022): the embedding model loads in the
         // background; semantic and hybrid answer an honest mode_unavailable
@@ -322,8 +344,9 @@ async fn serve_configured(
 
     // Boot reconciliation catches offline changes against a pre-existing
     // generation. A generation built moments ago in this same process has
-    // none, so it publishes directly as current.
+    // none, so it publishes directly as current once initial watches are armed.
     if let Some(ignore_rules_vaults) = freshly_built_ignore_rules
+        && !watch_degraded
         && config.server.profile == HostProfile::Desktop
     {
         let next = status_with_model(
@@ -346,7 +369,7 @@ async fn serve_configured(
             .await
         {
             Ok(report) => {
-                let next = status_with_model(
+                let mut next = status_with_model(
                     status_from_manifest(
                         &config,
                         &report.manifest,
@@ -361,6 +384,10 @@ async fn serve_configured(
                     &status,
                 )
                 .await;
+                if watch_degraded {
+                    next.state = DaemonState::Degraded;
+                    next.dirty = true;
+                }
                 *status.write().await = next;
             }
             // OpenClast must not serve an inherited generation unless the
@@ -2978,5 +3005,254 @@ mod tests {
         shutdown_manager(manager_handle, manager_task)
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    const WATCH_ARMING_DIR_ENV: &str = "KWIRY_TEST_WATCH_ARMING_DIR";
+    #[cfg(unix)]
+    const WATCH_ARMING_ADDR_ENV: &str = "KWIRY_TEST_WATCH_ARMING_ADDR";
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "child process of desktop_state_waits_for_watch_arming_before_ready"]
+    fn watch_arming_child() {
+        let Some(root) = std::env::var_os(WATCH_ARMING_DIR_ENV) else {
+            return;
+        };
+        let addr = std::env::var(WATCH_ARMING_ADDR_ENV).unwrap();
+        let root = std::path::PathBuf::from(root);
+        let entered = root.join("entered");
+        let release = root.join("release");
+        *crate::watcher::BEFORE_ARMING.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                fs::write(&entered, b"").unwrap();
+                while !release.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+        }));
+        let paths =
+            Paths::resolve(Some(root.join("config.toml")), Some(root.join("data"))).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(super::serve(paths, Some(addr), false))
+            .unwrap();
+    }
+
+    /// Holds initial watch arming via a test-only hook and proves that status
+    /// stays Starting (not Ready, search not current) until watches are armed,
+    /// that a change right after Ready is caught without waiting for the 60 s
+    /// safety pass, and that SIGTERM during the wait exits cleanly.
+    #[cfg(unix)]
+    #[test]
+    fn desktop_state_waits_for_watch_arming_before_ready() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Child, Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct RestoreMode(std::path::PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+
+        let http = |addr: SocketAddr, token: &str, method: &str, path: &str, body: Option<&str>| {
+            let body = body.unwrap_or_default();
+            let timeout = Duration::from_secs(2);
+            let mut stream = TcpStream::connect_timeout(&addr, timeout).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            stream.set_write_timeout(Some(timeout)).unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: u16 = headers
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, body.to_owned(), headers.to_owned())
+        };
+        let get_status = |addr: SocketAddr, token: &str| -> DaemonStatus {
+            let (code, body, _) = http(addr, token, "GET", "/v0/status", None);
+            assert_eq!(code, 200, "{body}");
+            serde_json::from_str(&body).unwrap()
+        };
+        let do_search = |addr: SocketAddr, token: &str, query: &str| -> (usize, String) {
+            let payload = json!({ "q": query, "mode": "lexical", "limit": 20 }).to_string();
+            let (code, body, headers) = http(addr, token, "POST", "/v0/search", Some(&payload));
+            assert_eq!(code, 200, "{body}");
+            let freshness = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("x-kwiry-index-freshness")
+                        .then(|| {
+                            value
+                                .split(';')
+                                .next()
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned()
+                        })
+                })
+                .unwrap_or_default();
+            let hits = serde_json::from_str::<ApiSearchResponse>(&body)
+                .unwrap()
+                .hits
+                .len();
+            (hits, freshness)
+        };
+        fn wait_until(mut pred: impl FnMut() -> bool, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                if pred() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            panic!("timed out waiting for {what}");
+        }
+        let spawn_child = |root: &Path| -> (ChildGuard, SocketAddr) {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe.local_addr().unwrap();
+            drop(probe);
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "server::tests::watch_arming_child"])
+                .env(WATCH_ARMING_DIR_ENV, root)
+                .env(WATCH_ARMING_ADDR_ENV, addr.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            (ChildGuard(child), addr)
+        };
+
+        let root = tempdir().unwrap();
+        let vault = root.path().join("vault");
+        let data = root.path().join("data");
+        fs::create_dir(&vault).unwrap();
+        let note = vault.join("note.md");
+        let locked = vault.join("locked.md");
+        fs::write(&note, "beforearmingtoken").unwrap();
+        fs::write(&locked, "lockedarmingtoken").unwrap();
+        let paths =
+            Paths::resolve(Some(root.path().join("config.toml")), Some(data.clone())).unwrap();
+        let mut config = Config::default();
+        config.vaults.push(VaultRegistration {
+            id: "notes".into(),
+            path: vault.clone(),
+            room: None,
+            snapshot_id: None,
+        });
+        kwiry_core::save_config(&paths.config, &config).unwrap();
+        let token = bootstrap_desktop(&paths).unwrap().token().to_owned();
+
+        let entered = root.path().join("entered");
+        let release = root.path().join("release");
+        let (mut child, addr) = spawn_child(root.path());
+        wait_until(
+            || {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "child exited before arming hook"
+                );
+                entered.exists()
+            },
+            "watch arming hook",
+        );
+
+        // Give an unfixed daemon plenty of time to race ahead to Ready.
+        std::thread::sleep(Duration::from_millis(150));
+        let while_arming = get_status(addr, &token);
+        assert_eq!(while_arming.state, DaemonState::Starting);
+        assert!(while_arming.generation.is_none());
+        assert!(while_arming.dirty);
+        assert!(!data.join("connection.json").exists());
+        let (hits, freshness) = do_search(addr, &token, "beforearmingtoken");
+        assert_eq!(hits, 1);
+        assert_eq!(freshness, "stale");
+
+        fs::write(&release, b"").unwrap();
+        wait_until(
+            || get_status(addr, &token).state == DaemonState::Ready,
+            "DaemonState::Ready after releasing watch arming",
+        );
+
+        // Immediately after Ready, changes must be noticed without waiting for
+        // the 60-second safety pass.
+        if unsafe { libc::geteuid() != 0 } {
+            let restore = RestoreMode(locked.clone(), 0o600);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            wait_until(
+                || get_status(addr, &token).state == DaemonState::Degraded,
+                "Degraded after immediate chmod 000",
+            );
+            drop(restore);
+            wait_until(
+                || get_status(addr, &token).state == DaemonState::Ready,
+                "Ready after restoring permissions",
+            );
+        }
+        fs::write(&note, "afterreadyimmediatetoken").unwrap();
+        wait_until(
+            || do_search(addr, &token, "afterreadyimmediatetoken") == (1, "current".to_owned()),
+            "immediate edit after Ready",
+        );
+
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        wait_until(
+            || child.0.try_wait().unwrap().is_some(),
+            "clean exit after SIGTERM",
+        );
+        assert!(child.0.wait().unwrap().success());
+
+        // Second start (existing index): SIGTERM while waiting on watch arming
+        // must end the process cleanly without reporting Ready.
+        fs::remove_file(&entered).unwrap();
+        fs::remove_file(&release).unwrap();
+        let (mut child, addr) = spawn_child(root.path());
+        wait_until(
+            || {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "child exited before second arming hook"
+                );
+                entered.exists()
+            },
+            "second watch arming hook",
+        );
+        assert_eq!(get_status(addr, &token).state, DaemonState::Starting);
+        assert_eq!(
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        wait_until(
+            || child.0.try_wait().unwrap().is_some(),
+            "prompt exit on SIGTERM during watch arming wait",
+        );
+        assert!(child.0.wait().unwrap().success());
     }
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use notify::event::{AccessKind, AccessMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use kwiry_core::{Config, DaemonState, DaemonStatus, Paths, ReconcileScope, load_config_for_paths};
@@ -57,12 +57,31 @@ fn config_may_have_changed(event: &notify::Result<Event>, path: &Path) -> bool {
     )
 }
 
+#[cfg(test)]
+pub(crate) type ArmingHook =
+    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+#[cfg(test)]
+pub(crate) static BEFORE_ARMING: std::sync::Mutex<Option<ArmingHook>> = std::sync::Mutex::new(None);
+
 pub(crate) struct WatcherHandle {
     shutdown: watch::Sender<bool>,
+    armed: Option<oneshot::Receiver<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WatcherHandle {
+    /// Waits for the first attempt to watch the config file and every
+    /// configured folder. Returns whether any initial watch failed.
+    pub(crate) async fn wait_armed(&mut self) -> bool {
+        let failed = match self.armed.as_mut() {
+            Some(armed) => armed.await.unwrap_or(true),
+            None => false,
+        };
+        self.armed = None;
+        failed
+    }
+
     pub(crate) async fn shutdown(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
@@ -74,6 +93,7 @@ struct WatcherContext {
     #[cfg(test)]
     safety_ticks: Option<mpsc::Receiver<()>>,
     initial_check: Option<(bool, bool)>, // config watch armed, bootstrap config still current
+    armed: Option<oneshot::Sender<bool>>,
     paths: Paths,
     config: Config,
     manager: ManagerHandle,
@@ -414,6 +434,7 @@ fn spawn_native_watcher(
         .as_ref()
         .map(|gate| arm_config_watch(&mut watcher, gate, &paths, &initial_config));
     let (shutdown, shutdown_receiver) = watch::channel(false);
+    let (armed_tx, armed_rx) = oneshot::channel();
     let task = tokio::spawn(run_watcher(
         watcher,
         receiver,
@@ -424,13 +445,18 @@ fn spawn_native_watcher(
             #[cfg(test)]
             safety_ticks,
             initial_check,
+            armed: Some(armed_tx),
             paths,
             config: initial_config,
             manager,
             status,
         },
     ));
-    Ok(WatcherHandle { shutdown, task })
+    Ok(WatcherHandle {
+        shutdown,
+        armed: Some(armed_rx),
+        task,
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -456,13 +482,21 @@ pub(crate) fn spawn_watcher_with_test_ticks(
             live_gate: Some(gate),
             safety_ticks: Some(safety_ticks),
             initial_check: Some(initial_check),
+            armed: None,
             paths,
             config,
             manager,
             status,
         },
     ));
-    (WatcherHandle { shutdown, task }, ticks)
+    (
+        WatcherHandle {
+            shutdown,
+            armed: None,
+            task,
+        },
+        ticks,
+    )
 }
 
 async fn run_watcher(
@@ -477,11 +511,31 @@ async fn run_watcher(
         #[cfg(test)]
         mut safety_ticks,
         initial_check,
+        armed,
         paths,
         mut config,
         manager,
         status,
     } = context;
+    #[cfg(test)]
+    let arming_hook = BEFORE_ARMING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    #[cfg(test)]
+    if let Some(hook) = arming_hook {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            () = hook() => {}
+        }
+    }
+    if *shutdown.borrow() {
+        return;
+    }
     let startup_config = config.clone();
     let mut config_watch_ok = initial_check.map_or_else(
         || watch_config_parent(&mut watcher, &paths.config),
@@ -499,6 +553,9 @@ async fn run_watcher(
     if unwatched_roots {
         pending.note_rescan(RescanCause::WatchRootFailed);
         mark_degraded(&status).await;
+    }
+    if let Some(armed) = armed {
+        let _ = armed.send(!config_watch_ok || unwatched_roots);
     }
     let mut roots = watch_roots(&config);
 
@@ -852,6 +909,7 @@ mod tests {
                 live_gate: Some(gate.clone()),
                 safety_ticks: None,
                 initial_check: Some(check),
+                armed: None,
                 paths: paths.clone(),
                 config: boot.clone(),
                 manager: manager.clone(),
