@@ -1484,6 +1484,8 @@ impl DesktopIndexManager {
             std::collections::BTreeMap::<String, (String, Vec<(String, String)>)>::new();
         let mut warnings = Vec::new();
         let mut unavailable_vaults = Vec::new();
+        let mut incomplete_vaults = Vec::new();
+        let mut skipped_files = BTreeMap::new();
         let mut source_files_read = 0;
         let mut source_bytes_read = 0;
         let mut audited_sources = 0;
@@ -1567,6 +1569,8 @@ impl DesktopIndexManager {
                 |_, _, _| false,
             );
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
+            let mut vault_incomplete = discovery_incomplete;
+            let mut vault_skipped = observed.enumeration.skipped_files;
             warnings.extend(observed.enumeration.warnings);
             source_files_read += observed.source_files_read;
             source_bytes_read += observed.source_bytes_read;
@@ -1589,6 +1593,7 @@ impl DesktopIndexManager {
                     warnings.push(warning);
                 }
                 if outcome.kind == FileOutcomeKind::TransientError {
+                    vault_incomplete = true;
                     if let Some(previous) = self.manifest.files.get(&key) {
                         plan.retain_source(&key, previous, RetentionReason::TransientReadError);
                     }
@@ -1597,6 +1602,9 @@ impl DesktopIndexManager {
                 }
                 let Some((_, next_file)) = ManifestFile::from_outcome(&outcome, &fingerprint, None)
                 else {
+                    if outcome.kind == FileOutcomeKind::Skipped {
+                        vault_skipped += 1;
+                    }
                     continue;
                 };
                 seen_keys.insert(key.clone());
@@ -1650,6 +1658,12 @@ impl DesktopIndexManager {
                 } else {
                     plan.remove_source(key, PartitionScope::Whole);
                 }
+            }
+            if vault_incomplete {
+                incomplete_vaults.push(vault.id.clone());
+            }
+            if vault_skipped > 0 {
+                skipped_files.insert(vault.id.clone(), vault_skipped);
             }
         }
 
@@ -1749,6 +1763,8 @@ impl DesktopIndexManager {
             last_sync: self.manifest.last_sync.clone(),
             warnings,
             unavailable_vaults,
+            incomplete_vaults,
+            skipped_files,
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2476,6 +2492,8 @@ impl OpenClastIndexManager {
             last_sync: self.manifest.last_sync.clone(),
             warnings,
             unavailable_vaults,
+            incomplete_vaults: Vec::new(),
+            skipped_files: BTreeMap::new(),
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2775,6 +2793,8 @@ pub struct ReconcileReport {
     pub last_sync: Option<String>,
     pub warnings: Vec<IngestWarning>,
     pub unavailable_vaults: Vec<String>,
+    pub incomplete_vaults: Vec<String>,
+    pub skipped_files: BTreeMap<String, usize>,
     pub generation: Option<String>,
     pub manifest: Manifest,
 }
@@ -2943,13 +2963,13 @@ mod tests {
     }
 
     #[test]
-    fn oversized_warning_suppresses_unrelated_deletion_inference() {
+    fn oversized_warning_allows_unrelated_deletion_inference() {
         let temporary = tempdir().unwrap();
         let vault_path = temporary.path().join("vault");
         let data_root = temporary.path().join("data");
         fs::create_dir(&vault_path).unwrap();
-        let retained = vault_path.join("retained.md");
-        fs::write(&retained, "retainedterm").unwrap();
+        let removed = vault_path.join("removed.md");
+        fs::write(&removed, "removedterm").unwrap();
         let config = Config {
             vaults: vec![VaultRegistration {
                 snapshot_id: None,
@@ -2963,7 +2983,7 @@ mod tests {
         let runtime = SearchRuntime::new();
         let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
 
-        fs::remove_file(retained).unwrap();
+        fs::remove_file(removed).unwrap();
         fs::write(
             vault_path.join("oversized.md"),
             vec![b'x'; crate::model::MAX_FILE_BYTES as usize + 1],
@@ -2977,7 +2997,9 @@ mod tests {
                 .iter()
                 .any(|warning| warning.message.contains("skipped file larger"))
         );
-        assert_eq!(runtime.search(&request("retainedterm")).unwrap().len(), 1);
+        assert!(report.incomplete_vaults.is_empty());
+        assert_eq!(report.skipped_files.get("fixture"), Some(&1));
+        assert!(runtime.search(&request("removedterm")).unwrap().is_empty());
         manager.shutdown().unwrap();
     }
 
@@ -3007,14 +3029,20 @@ mod tests {
         let mut permissions = fs::metadata(&note).unwrap().permissions();
         permissions.set_mode(0o000);
         fs::set_permissions(&note, permissions).unwrap();
-        let report = manager.reconcile(config).unwrap();
+        let report = manager.reconcile(config.clone()).unwrap();
 
         let mut permissions = fs::metadata(&note).unwrap().permissions();
         permissions.set_mode(0o600);
         fs::set_permissions(&note, permissions).unwrap();
         assert!(!report.warnings.is_empty());
+        assert!(report.unavailable_vaults.is_empty());
+        assert_eq!(report.incomplete_vaults, ["fixture"]);
         assert_eq!(manager.manifest(), &previous_manifest);
         assert_eq!(runtime.search(&request("transientterm")).unwrap().len(), 1);
+
+        let recovered = manager.reconcile(config).unwrap();
+        assert!(recovered.incomplete_vaults.is_empty());
+        assert!(recovered.unavailable_vaults.is_empty());
         manager.shutdown().unwrap();
     }
 
@@ -7570,5 +7598,120 @@ mod tests {
             generation,
             "v1-10d6c96c9161e89b06812e57161f9612774aa8b0afa8aa5e791d04a4fb96325c"
         );
+    }
+
+    #[test]
+    fn desktop_reconcile_renames_deletes_and_drops_grown_note_beside_oversized_file() {
+        let temporary = tempdir().unwrap();
+        let vault_path = temporary.path().join("vault");
+        let data_root = temporary.path().join("data");
+        fs::create_dir(&vault_path).unwrap();
+        fs::write(vault_path.join("old plan.md"), "The heliograph plan.").unwrap();
+        fs::write(vault_path.join("grow.md"), "shrinkingterm before growth").unwrap();
+        fs::File::create(vault_path.join("scan.pdf"))
+            .unwrap()
+            .set_len(crate::model::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault_path.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data_root).unwrap();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
+
+        fs::rename(
+            vault_path.join("old plan.md"),
+            vault_path.join("new plan.md"),
+        )
+        .unwrap();
+        fs::File::create(vault_path.join("grow.md"))
+            .unwrap()
+            .set_len(crate::model::MAX_FILE_BYTES + 1)
+            .unwrap();
+        let report = manager.reconcile(config.clone()).unwrap();
+        assert!(report.unavailable_vaults.is_empty());
+        assert!(report.incomplete_vaults.is_empty());
+        assert_eq!(report.skipped_files.get("fixture"), Some(&2));
+
+        let paths: Vec<_> = runtime
+            .search(&request("heliograph"))
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(paths, ["new plan.md"]);
+        assert!(
+            runtime
+                .search(&request("shrinkingterm"))
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::remove_file(vault_path.join("new plan.md")).unwrap();
+        let report = manager.reconcile(config).unwrap();
+        assert!(report.unavailable_vaults.is_empty());
+        assert!(report.incomplete_vaults.is_empty());
+        assert_eq!(report.skipped_files.get("fixture"), Some(&2));
+        assert!(runtime.search(&request("heliograph")).unwrap().is_empty());
+        manager.shutdown().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn desktop_reconcile_marks_unreadable_folder_incomplete_and_clears_on_recovery() {
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        let temporary = tempdir().unwrap();
+        let vault_path = temporary.path().join("vault");
+        let data_root = temporary.path().join("data");
+        let blocked = vault_path.join("drawer");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("note.md"), "blockedfolderterm").unwrap();
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "fixture".into(),
+                path: vault_path,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data_root).unwrap();
+        let runtime = SearchRuntime::new();
+        let mut manager = IndexManager::open(config.clone(), &data_root, runtime.clone()).unwrap();
+
+        struct RestoreMode(PathBuf, u32);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+            }
+        }
+        let restore = RestoreMode(blocked.clone(), 0o755);
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = manager.reconcile(config.clone()).unwrap();
+        assert!(report.unavailable_vaults.is_empty());
+        assert_eq!(report.incomplete_vaults, ["fixture"]);
+        assert_eq!(
+            runtime.search(&request("blockedfolderterm")).unwrap().len(),
+            1
+        );
+
+        drop(restore);
+        let recovered = manager.reconcile(config).unwrap();
+        assert!(recovered.unavailable_vaults.is_empty());
+        assert!(recovered.incomplete_vaults.is_empty());
+        assert_eq!(
+            runtime.search(&request("blockedfolderterm")).unwrap().len(),
+            1
+        );
+        manager.shutdown().unwrap();
     }
 }
