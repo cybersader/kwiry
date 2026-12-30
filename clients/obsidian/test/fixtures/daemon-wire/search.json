@@ -1,0 +1,26 @@
+{
+  "extraction_policy_fingerprint": "a8c00357bd4da3a9b7f2b76a46605e2e3eef275f1220cd500916687709989061",
+  "hits": [
+    {
+      "chunk_id": "5616765ff273b024315813db2f37b86c258994895448737228f5a32cab9c888a",
+      "coverage": "indexed-complete",
+      "excerpt": "# Overview\nThe <b>heliograph</b> golden fixture",
+      "format": "markdown",
+      "frontmatter": {
+        "status": "active",
+        "tags": [
+          "fixture"
+        ],
+        "title": "Golden Lantern"
+      },
+      "heading_path": [
+        "Overview"
+      ],
+      "locator": null,
+      "path": "notes/hello.md",
+      "score": 0.28768212,
+      "vault_id": "notes"
+    }
+  ],
+  "next_cursor": null
+}

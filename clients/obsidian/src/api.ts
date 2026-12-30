@@ -211,7 +211,7 @@ export class KwiryClient {
   async health(): Promise<boolean> {
     try {
       const value = await this.call("GET", "/v0/health", undefined, false);
-      return isExactRecord(value, ["status"]) && value.status === "ok";
+      return isRecord(value) && value.status === "ok";
     } catch {
       return false;
     }
@@ -273,13 +273,9 @@ export class KwiryClient {
 }
 
 function parseSearchResponse(value: unknown): SearchResponse {
-  if (!isRecord(value)) throw invalidResponse("Daemon returned an invalid search response.");
-  const keys = Object.keys(value).sort().join("\0");
-  const legacyKeys = ["hits", "next_cursor"].sort().join("\0");
-  const currentKeys = ["extraction_policy_fingerprint", "hits", "next_cursor"].sort().join("\0");
-  if ((keys !== legacyKeys && keys !== currentKeys)
+  if (!isRecord(value)
     || !Array.isArray(value.hits)
-    || (keys === currentKeys
+    || (value.extraction_policy_fingerprint !== undefined
       && (typeof value.extraction_policy_fingerprint !== "string"
         || !/^[0-9a-f]{64}$/u.test(value.extraction_policy_fingerprint)))) {
     throw invalidResponse("Daemon returned an invalid search response.");
@@ -345,18 +341,7 @@ function isSearchPublicFieldOrNone(value: string | null): value is SearchPublicF
 
 function parseSearchHit(value: unknown): SearchHit {
   if (
-    !isExactRecord(value, [
-      "chunk_id",
-      "vault_id",
-      "path",
-      "format",
-      "coverage",
-      "locator",
-      "heading_path",
-      "score",
-      "excerpt",
-      "frontmatter",
-    ])
+    !isRecord(value)
     || !isBoundedString(value.chunk_id, MAX_SHORT_TEXT_CHARACTERS)
     || !isBoundedString(value.vault_id, MAX_SHORT_TEXT_CHARACTERS)
     || !isBoundedString(value.path, MAX_PATH_CHARACTERS)
@@ -445,49 +430,45 @@ function parseFrontmatter(value: unknown, format: SourceFormat): Frontmatter {
   if (!isRecord(value)) {
     throw invalidResponse("Daemon returned invalid frontmatter.");
   }
-  const allowed = ["title", "description", "tags", "status", "date"];
-  if (Object.keys(value).some((key) => !allowed.includes(key))) {
-    throw invalidResponse("Daemon returned invalid frontmatter.");
-  }
-  if (value.title !== undefined
-    && !(format === "html"
-      ? isBoundedUtf8String(value.title, 1_048_576, true)
-      : isBoundedString(value.title, MAX_SHORT_TEXT_CHARACTERS, true))) {
-    throw invalidResponse("Daemon returned invalid frontmatter.");
+  const frontmatter: Frontmatter = {};
+  if (value.title !== undefined) {
+    if (format === "html") {
+      if (!isBoundedUtf8String(value.title, 1_048_576, true)) {
+        throw invalidResponse("Daemon returned invalid frontmatter.");
+      }
+      frontmatter.title = value.title;
+    } else {
+      if (!isBoundedString(value.title, MAX_SHORT_TEXT_CHARACTERS, true)) {
+        throw invalidResponse("Daemon returned invalid frontmatter.");
+      }
+      frontmatter.title = value.title;
+    }
   }
   for (const key of ["description", "status", "date"] as const) {
     const field = value[key];
-    if (field !== undefined && !isBoundedString(field, MAX_SHORT_TEXT_CHARACTERS, true)) {
-      throw invalidResponse("Daemon returned invalid frontmatter.");
+    if (field !== undefined) {
+      if (!isBoundedString(field, MAX_SHORT_TEXT_CHARACTERS, true)) {
+        throw invalidResponse("Daemon returned invalid frontmatter.");
+      }
+      frontmatter[key] = field;
     }
   }
-  if (
-    value.tags !== undefined
-    && (!Array.isArray(value.tags)
+  if (value.tags !== undefined) {
+    if (
+      !Array.isArray(value.tags)
       || value.tags.length > 256
-      || !value.tags.every((tag) => isBoundedString(tag, MAX_SHORT_TEXT_CHARACTERS, true)))
-  ) {
-    throw invalidResponse("Daemon returned invalid frontmatter.");
+      || !value.tags.every((tag) => isBoundedString(tag, MAX_SHORT_TEXT_CHARACTERS, true))
+    ) {
+      throw invalidResponse("Daemon returned invalid frontmatter.");
+    }
+    frontmatter.tags = [...value.tags];
   }
-  return value as Frontmatter;
+  return frontmatter;
 }
 
 function parseDaemonStatus(value: unknown): DaemonStatus {
   if (
-    !isExactRecord(value, [
-      "state",
-      "version",
-      "generation",
-      "chunking_version",
-      "documents",
-      "chunks",
-      "source_format_counts",
-      "last_sync",
-      "dirty",
-      "rebuilding",
-      "model",
-      "vaults",
-    ])
+    !isRecord(value)
     || (value.state !== "starting" && value.state !== "ready" && value.state !== "degraded")
     || !isBoundedString(value.version, MAX_SHORT_TEXT_CHARACTERS)
     || (value.generation !== null && !isBoundedString(value.generation, MAX_SHORT_TEXT_CHARACTERS))
@@ -502,8 +483,11 @@ function parseDaemonStatus(value: unknown): DaemonStatus {
   ) {
     throw invalidResponse("Daemon returned an invalid status response.");
   }
-  const sourceFormatCounts = parseSourceFormatCounts(value.source_format_counts);
-  if (indexedSourceCount(sourceFormatCounts) !== value.documents) {
+  const { counts: sourceFormatCounts, hasUnknownFormats } = parseSourceFormatCounts(
+    value.source_format_counts,
+  );
+  const knownDocuments = indexedSourceCount(sourceFormatCounts);
+  if (hasUnknownFormats ? knownDocuments > value.documents : knownDocuments !== value.documents) {
     throw invalidResponse("Daemon status format counts did not match its document total.");
   }
   const model = value.model === null ? null : parseModelStatus(value.model);
@@ -524,20 +508,31 @@ function parseDaemonStatus(value: unknown): DaemonStatus {
   };
 }
 
-function parseSourceFormatCounts(value: unknown): SourceFormatCounts {
-  if (!isExactRecord(value, SOURCE_FORMATS)) {
+function parseSourceFormatCounts(
+  value: unknown,
+): { counts: SourceFormatCounts; hasUnknownFormats: boolean } {
+  if (!isRecord(value)) {
     throw invalidResponse("Daemon returned invalid source format counts.");
   }
+  const counts = {} as SourceFormatCounts;
   for (const format of SOURCE_FORMATS) {
-    const counts = value[format];
-    if (
-      !isExactRecord(counts, EXTRACTION_COVERAGES)
-      || !EXTRACTION_COVERAGES.every((coverage) => isNonNegativeInteger(counts[coverage]))
-    ) {
+    const bucket = value[format];
+    if (!isRecord(bucket)) {
       throw invalidResponse("Daemon returned invalid source format counts.");
     }
+    const parsed = {} as Record<ExtractionCoverage, number>;
+    for (const coverage of EXTRACTION_COVERAGES) {
+      const count = bucket[coverage];
+      if (!isNonNegativeInteger(count)) {
+        throw invalidResponse("Daemon returned invalid source format counts.");
+      }
+      parsed[coverage] = count;
+    }
+    counts[format] = parsed;
   }
-  return value as SourceFormatCounts;
+  const known = new Set<string>(SOURCE_FORMATS);
+  const hasUnknownFormats = Object.keys(value).some((key) => !known.has(key));
+  return { counts, hasUnknownFormats };
 }
 
 function indexedSourceCount(counts: SourceFormatCounts): number {
@@ -551,7 +546,7 @@ function indexedSourceCount(counts: SourceFormatCounts): number {
 
 function parseModelStatus(value: unknown): DaemonModelStatus {
   if (
-    !isExactRecord(value, ["name", "version"])
+    !isRecord(value)
     || !isBoundedString(value.name, MAX_SHORT_TEXT_CHARACTERS)
     || !isBoundedString(value.version, MAX_SHORT_TEXT_CHARACTERS)
   ) {
@@ -562,16 +557,7 @@ function parseModelStatus(value: unknown): DaemonModelStatus {
 
 function parseVaultStatus(value: unknown): DaemonVaultStatus {
   if (
-    !isExactRecord(value, [
-      "vault_id",
-      "room",
-      "documents",
-      "chunks",
-      "last_sync",
-      "dirty",
-      "warning_count",
-      "last_error",
-    ])
+    !isRecord(value)
     || !isBoundedString(value.vault_id, MAX_SHORT_TEXT_CHARACTERS)
     || (value.room !== null && !isBoundedString(value.room, MAX_SHORT_TEXT_CHARACTERS))
     || !isNonNegativeInteger(value.documents)
@@ -583,11 +569,20 @@ function parseVaultStatus(value: unknown): DaemonVaultStatus {
   ) {
     throw invalidResponse("Daemon returned an invalid vault status.");
   }
-  return value as unknown as DaemonVaultStatus;
+  return {
+    vault_id: value.vault_id,
+    room: value.room,
+    documents: value.documents,
+    chunks: value.chunks,
+    last_sync: value.last_sync,
+    dirty: value.dirty,
+    warning_count: value.warning_count,
+    last_error: value.last_error,
+  };
 }
 
 function parseErrorCode(value: unknown): string | null {
-  if (!isExactRecord(value, ["error"]) || !isExactRecord(value.error, ["code", "message"])) {
+  if (!isRecord(value) || !isRecord(value.error)) {
     return null;
   }
   if (
