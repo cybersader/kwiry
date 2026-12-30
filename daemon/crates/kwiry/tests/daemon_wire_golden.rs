@@ -18,6 +18,7 @@ use tempfile::tempdir;
 
 const FIXED_GENERATION: &str = "0000000000000000-00000000";
 const FIXED_TIMESTAMP: &str = "2026-01-01T00:00:00Z";
+const FIXED_FINGERPRINT: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const EXPECTED_FIXTURES: &[&str] = &[
     "error-invalid-query.json",
     "health.json",
@@ -133,6 +134,42 @@ fn normalize_status(mut value: Value) -> Value {
             Value::String(FIXED_TIMESTAMP.to_owned()),
         );
     }
+    assert_eq!(
+        object
+            .get("extraction_policy_fingerprint")
+            .and_then(Value::as_str),
+        Some(kwiry_core::extraction_policy_fingerprint()),
+        "status extraction_policy_fingerprint must match active build"
+    );
+    object.insert(
+        "extraction_policy_fingerprint".to_owned(),
+        Value::String(FIXED_FINGERPRINT.to_owned()),
+    );
+    if let Some(policy) = object
+        .get_mut("extraction_policy")
+        .and_then(Value::as_object_mut)
+        && let Some(pdf) = policy.get_mut("pdf")
+    {
+        assert!(
+            matches!(pdf.as_str(), Some("portable" | "enhanced")),
+            "unexpected pdf extraction profile: {pdf}"
+        );
+        *pdf = Value::String("portable".to_owned());
+    }
+    if let Some(identities) = object
+        .get_mut("format_identities")
+        .and_then(Value::as_object_mut)
+    {
+        let expected = serde_json::to_value(kwiry_core::owned_format_identities()).unwrap();
+        assert_eq!(
+            Value::Object(identities.clone()),
+            expected,
+            "status format_identities must match active build"
+        );
+        for digest in identities.values_mut() {
+            *digest = Value::String(FIXED_FINGERPRINT.to_owned());
+        }
+    }
     if let Some(vaults) = object.get_mut("vaults").and_then(Value::as_array_mut) {
         for vault in vaults {
             if let Some(vault_obj) = vault.as_object_mut()
@@ -145,6 +182,22 @@ fn normalize_status(mut value: Value) -> Value {
             }
         }
     }
+    value
+}
+
+fn normalize_search(mut value: Value) -> Value {
+    let object = value.as_object_mut().expect("search JSON object");
+    assert_eq!(
+        object
+            .get("extraction_policy_fingerprint")
+            .and_then(Value::as_str),
+        Some(kwiry_core::extraction_policy_fingerprint()),
+        "search extraction_policy_fingerprint must match active build"
+    );
+    object.insert(
+        "extraction_policy_fingerprint".to_owned(),
+        Value::String(FIXED_FINGERPRINT.to_owned()),
+    );
     value
 }
 
@@ -221,7 +274,10 @@ fn real_daemon_wire_responses_match_goldens() {
             "status.json",
             normalize_status(serde_json::from_str(&status_body).unwrap()),
         ),
-        ("search.json", serde_json::from_str(&search_body).unwrap()),
+        (
+            "search.json",
+            normalize_search(serde_json::from_str(&search_body).unwrap()),
+        ),
         (
             "error-invalid-query.json",
             serde_json::from_str(&error_body).unwrap(),
