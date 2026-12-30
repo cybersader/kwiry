@@ -417,6 +417,7 @@ mod tests {
                 dirty: false,
                 warning_count: 0,
                 last_error: None,
+                ignore_rules: false,
             }],
         }
     }

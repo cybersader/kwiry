@@ -539,7 +539,7 @@ fn global_git_ignore_applies_inside_git_repo_and_not_outside() {
             .assert()
             .success();
 
-        cargo_bin_cmd!("kwiry")
+        let index_output = cargo_bin_cmd!("kwiry")
             .env("HOME", &fake_home)
             .env("XDG_CONFIG_HOME", &fake_xdg)
             .args([
@@ -550,7 +550,16 @@ fn global_git_ignore_applies_inside_git_repo_and_not_outside() {
                 "index",
             ])
             .assert()
-            .success();
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let index_stdout = String::from_utf8_lossy(&index_output);
+        assert_eq!(
+            index_stdout.contains("ignore rules active"),
+            in_repo,
+            "in_repo={in_repo}: {index_stdout}"
+        );
 
         let ignored = search_json(&config, &data, "globalignoretoken", None);
         assert_eq!(ignored.len(), expected_hits, "in_repo={in_repo}");

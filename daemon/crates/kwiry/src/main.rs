@@ -376,12 +376,18 @@ async fn main() -> Result<()> {
             for warning in &stats.warnings {
                 eprintln!("warning: {}: {}", warning.path.display(), warning.message);
             }
+            let ignore_note = if stats.ignore_rules_vaults.is_empty() {
+                ""
+            } else {
+                "; ignore rules active"
+            };
             println!(
-                "Indexed {} documents into {} chunks at {} ({} warnings)",
+                "Indexed {} documents into {} chunks at {} ({} warnings{})",
                 stats.documents,
                 stats.chunks,
                 paths.data_dir.display(),
-                stats.warnings.len()
+                stats.warnings.len(),
+                ignore_note,
             );
         }
         Command::Serve { bind, semantic } => server::serve(paths, bind, semantic).await?,

@@ -920,6 +920,8 @@ pub struct IndexStats {
     pub chunks: usize,
     pub warnings: Vec<IngestWarning>,
     pub source_format_counts: SourceFormatCounts,
+    #[serde(default)]
+    pub ignore_rules_vaults: Vec<String>,
 }
 
 #[cfg(feature = "native")]

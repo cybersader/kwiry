@@ -219,7 +219,7 @@ async fn serve_configured(
         pending_server = Some((listener, router));
     }
 
-    let (manager, freshly_built) = match boot_index(&config, &paths, &runtime).await {
+    let (manager, freshly_built_ignore_rules) = match boot_index(&config, &paths, &runtime).await {
         Ok(bootstrapped) => bootstrapped,
         Err(error) => {
             let Some(server) = serving else {
@@ -279,14 +279,13 @@ async fn serve_configured(
     // status.generation stays None until the boot pass finishes: a served
     // previous generation must read as stale, never current.
     let boot_manifest = manager.manifest().clone();
-    let empty_skips = BTreeMap::new();
     {
         let mut seeded =
-            status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None);
+            status_from_manifest(&config, &boot_manifest, &VaultStatusNotes::default(), None);
         seeded.state = DaemonState::Starting;
         seeded.generation = None;
         seeded.dirty = true;
-        seeded.rebuilding = !freshly_built;
+        seeded.rebuilding = freshly_built_ignore_rules.is_none();
         *status.write().await = seeded;
     }
 
@@ -324,14 +323,17 @@ async fn serve_configured(
     // Boot reconciliation catches offline changes against a pre-existing
     // generation. A generation built moments ago in this same process has
     // none, so it publishes directly as current.
-    if freshly_built && config.server.profile == HostProfile::Desktop {
+    if let Some(ignore_rules_vaults) = freshly_built_ignore_rules
+        && config.server.profile == HostProfile::Desktop
+    {
         let next = status_with_model(
             status_from_manifest(
                 &config,
                 &boot_manifest,
-                &[],
-                &[],
-                &empty_skips,
+                &VaultStatusNotes {
+                    ignore_rules: &ignore_rules_vaults,
+                    ..Default::default()
+                },
                 runtime.generation(),
             ),
             &status,
@@ -348,9 +350,12 @@ async fn serve_configured(
                     status_from_manifest(
                         &config,
                         &report.manifest,
-                        &report.unavailable_vaults,
-                        &report.incomplete_vaults,
-                        &report.skipped_files,
+                        &VaultStatusNotes {
+                            unavailable: &report.unavailable_vaults,
+                            incomplete: &report.incomplete_vaults,
+                            skipped_files: Some(&report.skipped_files),
+                            ignore_rules: &report.ignore_rules_vaults,
+                        },
                         report.generation,
                     ),
                     &status,
@@ -368,7 +373,12 @@ async fn serve_configured(
                     "boot reconciliation failed; serving the last complete generation as degraded"
                 );
                 let mut next = status_with_model(
-                    status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None),
+                    status_from_manifest(
+                        &config,
+                        &boot_manifest,
+                        &VaultStatusNotes::default(),
+                        None,
+                    ),
                     &status,
                 )
                 .await;
@@ -475,21 +485,24 @@ async fn boot_index(
     config: &Config,
     paths: &Paths,
     runtime: &SearchRuntime,
-) -> Result<(IndexManager, bool)> {
+) -> Result<(IndexManager, Option<Vec<String>>)> {
     let config = config.clone();
     let data_dir = paths.data_dir.clone();
     let runtime = runtime.clone();
-    tokio::task::spawn_blocking(move || -> Result<(IndexManager, bool)> {
+    tokio::task::spawn_blocking(move || -> Result<(IndexManager, Option<Vec<String>>)> {
         let data_root = DataRoot::new(&data_dir);
         let can_rebuild_identity = data_root.needs_room_identity_rebuild()?;
-        let freshly_built = if can_rebuild_identity || data_root.active()?.is_none() {
+        let freshly_built_ignore_rules = if can_rebuild_identity || data_root.active()?.is_none() {
             let stats = build_index(&config, &data_dir)?;
-            stats.warnings.is_empty()
+            stats
+                .warnings
+                .is_empty()
+                .then_some(stats.ignore_rules_vaults)
         } else {
-            false
+            None
         };
         let manager = IndexManager::open(config, &data_dir, runtime)?;
-        Ok((manager, freshly_built))
+        Ok((manager, freshly_built_ignore_rules))
     })
     .await
     .context("index bootstrap task failed")?
@@ -934,16 +947,23 @@ fn map_core_error(error: kwiry_core::Error, profile: HostProfile) -> HttpError {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct VaultStatusNotes<'a> {
+    pub unavailable: &'a [String],
+    pub incomplete: &'a [String],
+    pub skipped_files: Option<&'a BTreeMap<String, usize>>,
+    pub ignore_rules: &'a [String],
+}
+
 pub(crate) fn status_from_manifest(
     config: &Config,
     manifest: &Manifest,
-    unavailable_vaults: &[String],
-    incomplete_vaults: &[String],
-    skipped_files: &BTreeMap<String, usize>,
+    notes: &VaultStatusNotes<'_>,
     generation: Option<String>,
 ) -> DaemonStatus {
-    let unavailable: std::collections::HashSet<_> = unavailable_vaults.iter().collect();
-    let incomplete: std::collections::HashSet<_> = incomplete_vaults.iter().collect();
+    let unavailable: std::collections::HashSet<_> = notes.unavailable.iter().collect();
+    let incomplete: std::collections::HashSet<_> = notes.incomplete.iter().collect();
+    let ignore_rules: std::collections::HashSet<_> = notes.ignore_rules.iter().collect();
     let mut by_vault: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for file in manifest.files.values() {
         by_vault.entry(&file.vault_id).or_default().push(file);
@@ -966,7 +986,11 @@ pub(crate) fn status_from_manifest(
                 last_sync: manifest.last_sync.clone(),
                 dirty: is_unavailable || is_incomplete,
                 warning_count: files.iter().filter(|file| file.warning.is_some()).count()
-                    + skipped_files.get(&vault.id).copied().unwrap_or(0),
+                    + notes
+                        .skipped_files
+                        .and_then(|map| map.get(&vault.id))
+                        .copied()
+                        .unwrap_or(0),
                 last_error: if is_unavailable {
                     Some("vault root is unavailable".to_owned())
                 } else if is_incomplete {
@@ -974,10 +998,11 @@ pub(crate) fn status_from_manifest(
                 } else {
                     None
                 },
+                ignore_rules: ignore_rules.contains(&vault.id),
             }
         })
         .collect();
-    let degraded = !unavailable_vaults.is_empty() || !incomplete_vaults.is_empty();
+    let degraded = !notes.unavailable.is_empty() || !notes.incomplete.is_empty();
     DaemonStatus {
         state: if degraded {
             DaemonState::Degraded
@@ -2606,9 +2631,7 @@ mod tests {
         let status_value = status_from_manifest(
             &config,
             manager.manifest(),
-            &[],
-            &[],
-            &BTreeMap::new(),
+            &VaultStatusNotes::default(),
             runtime.generation(),
         );
         let status = Arc::new(RwLock::new(status_value));
@@ -2754,9 +2777,7 @@ mod tests {
         let status = Arc::new(RwLock::new(status_from_manifest(
             &startup_config,
             manager.manifest(),
-            &[],
-            &[],
-            &BTreeMap::new(),
+            &VaultStatusNotes::default(),
             runtime.generation(),
         )));
         let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());

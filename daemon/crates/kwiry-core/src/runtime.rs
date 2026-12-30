@@ -1497,6 +1497,7 @@ impl DesktopIndexManager {
         let mut unavailable_vaults = Vec::new();
         let mut incomplete_vaults = Vec::new();
         let mut skipped_files = BTreeMap::new();
+        let mut ignore_rules_vaults = Vec::new();
         let mut source_files_read = 0;
         let mut source_bytes_read = 0;
         let mut audited_sources = 0;
@@ -1582,6 +1583,9 @@ impl DesktopIndexManager {
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
             let mut vault_incomplete = discovery_incomplete;
             let mut vault_skipped = observed.enumeration.skipped_files;
+            if observed.enumeration.ignore_rules {
+                ignore_rules_vaults.push(vault.id.clone());
+            }
             warnings.extend(observed.enumeration.warnings);
             source_files_read += observed.source_files_read;
             source_bytes_read += observed.source_bytes_read;
@@ -1776,6 +1780,7 @@ impl DesktopIndexManager {
             unavailable_vaults,
             incomplete_vaults,
             skipped_files,
+            ignore_rules_vaults,
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2505,6 +2510,7 @@ impl OpenClastIndexManager {
             unavailable_vaults,
             incomplete_vaults: Vec::new(),
             skipped_files: BTreeMap::new(),
+            ignore_rules_vaults: Vec::new(),
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2806,6 +2812,7 @@ pub struct ReconcileReport {
     pub unavailable_vaults: Vec<String>,
     pub incomplete_vaults: Vec<String>,
     pub skipped_files: BTreeMap<String, usize>,
+    pub ignore_rules_vaults: Vec<String>,
     pub generation: Option<String>,
     pub manifest: Manifest,
 }

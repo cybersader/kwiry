@@ -59,7 +59,11 @@ curl -H "Authorization: Bearer $token" \
   http://127.0.0.1:32189/v0/status
 ```
 
-Status reports daemon state, active generation, document/chunk counts, last sync, `chunking_version`, dirty/rebuilding flags, and per-vault state. `model` is `null` until Vertical 3.
+Status reports daemon state, active generation, document/chunk counts, last sync, `chunking_version`, dirty/rebuilding flags, and per-vault state (including `ignore_rules`, which is `true` when ignore rules were in force during the last walk). `model` is `null` until Vertical 3.
+
+### Desktop folder walk and ignore rules
+
+When the desktop daemon walks a vault, it skips files matched by `.ignore` files in the vault or its parent folders, and when the vault is inside a Git repository it also follows `.gitignore` files up to the repository root, `.git/info/exclude`, and the global Git ignore file. Outside a Git repository, `.gitignore` has no effect, while `.ignore` always applies. Both `/v0/status` (each vault's `ignore_rules` flag) and `kwiry index` report when ignore rules are active; to search a note that is being skipped, add a `!path` negation rule, remove the matching rule, or keep the vault outside a Git repository.
 
 ### Lexical search
 

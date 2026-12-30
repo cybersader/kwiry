@@ -1635,6 +1635,53 @@ fn desktop_daemon_marks_transient_read_error_stale_and_recovers() {
     daemon.stop();
 }
 
+#[test]
+fn desktop_daemon_reports_ignore_rules_in_status() {
+    let temporary = tempdir().unwrap();
+    let fake_home = temporary.path().join("home");
+    let fake_xdg = temporary.path().join("xdg");
+    let config = temporary.path().join("config.toml");
+    let data = temporary.path().join("data");
+    let vault = temporary.path().join("vault");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&fake_xdg).unwrap();
+    fs::create_dir_all(vault.join(".git")).unwrap();
+    fs::write(vault.join(".gitignore"), "hidden_note.md\n").unwrap();
+    fs::write(vault.join("hidden_note.md"), "hiddenignoretoken").unwrap();
+    fs::write(vault.join("visible_note.md"), "visibleignoretoken").unwrap();
+
+    vault_add(&config, &data, "notes", &vault);
+    let daemon = Daemon::start_custom(&config, &data, "kwiry listening on http://", |command| {
+        command
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg);
+    });
+    let token = fs::read_to_string(config.with_extension("token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    wait_for(|| {
+        let current = status(&daemon.address, &token);
+        current.state == DaemonState::Ready
+            && current.vaults.len() == 1
+            && current.vaults[0].ignore_rules
+    });
+    assert!(search(&daemon.address, &token, "hiddenignoretoken").is_empty());
+    assert_eq!(
+        search(&daemon.address, &token, "visibleignoretoken").len(),
+        1
+    );
+
+    fs::remove_file(vault.join(".gitignore")).unwrap();
+    wait_for(|| {
+        let current = status(&daemon.address, &token);
+        current.state == DaemonState::Ready
+            && !current.vaults[0].ignore_rules
+            && search(&daemon.address, &token, "hiddenignoretoken").len() == 1
+    });
+    daemon.stop();
+}
+
 fn status(address: &str, token: &str) -> DaemonStatus {
     let (status, response) = request(address, token, "GET", "/v0/status", None);
     assert_eq!(status, 200, "{response}");
