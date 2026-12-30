@@ -345,4 +345,89 @@ mod tests {
         assert!(!result.warnings.is_empty());
         assert_eq!(result.completeness, EnumerationCompleteness::Defective);
     }
+
+    fn discover_paths(root: &Path) -> Vec<String> {
+        let vault = VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: root.to_path_buf(),
+            room: None,
+        };
+        discover_vault(&vault)
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect()
+    }
+
+    #[test]
+    fn gitignore_in_vault_and_parent_applies_inside_git_repo_and_stops_at_git_root() {
+        let temporary = tempdir().unwrap();
+        let outer = temporary.path();
+        let repo = outer.join("repo");
+        let vault = repo.join("vault");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(outer.join(".gitignore"), "above_root.md\n").unwrap();
+        fs::write(repo.join(".gitignore"), "from_parent.md\n").unwrap();
+        fs::write(vault.join(".gitignore"), "from_vault.md\n").unwrap();
+        for name in [
+            "keep.md",
+            "from_vault.md",
+            "from_parent.md",
+            "above_root.md",
+        ] {
+            fs::write(vault.join(name), name).unwrap();
+        }
+
+        assert_eq!(discover_paths(&vault), ["above_root.md", "keep.md"]);
+    }
+
+    #[test]
+    fn git_info_exclude_applies_inside_git_repo() {
+        let temporary = tempdir().unwrap();
+        let repo = temporary.path().join("repo");
+        let vault = repo.join("vault");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "excluded.md\n").unwrap();
+        fs::write(vault.join("excluded.md"), "excluded").unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+
+        assert_eq!(discover_paths(&vault), ["keep.md"]);
+    }
+
+    #[test]
+    fn gitignore_does_not_apply_outside_git_repository() {
+        let temporary = tempdir().unwrap();
+        assert!(
+            !temporary
+                .path()
+                .ancestors()
+                .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists()),
+            "tempdir must sit outside any git repository for this proof"
+        );
+        let vault = temporary.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join(".gitignore"), "ignored.md\n").unwrap();
+        fs::write(vault.join("ignored.md"), "ignored").unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+
+        assert_eq!(discover_paths(&vault), ["ignored.md", "keep.md"]);
+    }
+
+    #[test]
+    fn dot_ignore_applies_outside_git_repository_and_in_parent() {
+        let temporary = tempdir().unwrap();
+        let outer = temporary.path();
+        let vault = outer.join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(outer.join(".ignore"), "from_parent_ignore.md\n").unwrap();
+        fs::write(vault.join(".ignore"), "from_vault_ignore.md\n").unwrap();
+        for name in ["keep.md", "from_parent_ignore.md", "from_vault_ignore.md"] {
+            fs::write(vault.join(name), name).unwrap();
+        }
+
+        assert_eq!(discover_paths(&vault), ["keep.md"]);
+    }
 }
