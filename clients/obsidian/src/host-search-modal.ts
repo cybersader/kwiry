@@ -31,8 +31,8 @@ export class HostSearchModal extends Modal {
   /** Whether this dialog has shown any result, which decides how a refusal is worded. */
   private resultsShown = false;
   private renderRevision = 0;
-  /** The title buttons on screen, in order, for the arrow keys. */
-  private rowButtons: HTMLElement[] = [];
+  /** The result or retry buttons on screen, in order, for the arrow keys. */
+  private pageButtons: HTMLElement[] = [];
   private view: ReturnType<HostSearchModal["createView"]> | null = null;
   private session: HostSearchSession | null = null;
   private stopInvalidation: (() => void) | null = null;
@@ -163,17 +163,18 @@ export class HostSearchModal extends Modal {
     // Every element holding service-supplied text isolates its direction, so
     // embedded bidirectional controls cannot reorder the text around it.
     const room = pageControls.createEl("h3");
+    const retry = pageControls.createDiv({ cls: "kwiry-host-search-retry" });
     const results = pageControls.createEl("ul", { cls: "kwiry-host-search-results" });
     const next = pageControls.createEl("button", { text: "Next page", attr: { type: "button" } });
     next.hidden = true;
-    return { form, input, submit, status, notice, pageControls, room, results, next };
+    return { form, input, submit, status, notice, pageControls, room, retry, results, next };
   }
 
   private draw(page: HostSearchPage | null): void {
     this.displayed = page;
     const revision = ++this.renderRevision;
     if (!this.view) return;
-    const { notice, room, results, next } = this.view;
+    const { notice, room, retry, results, next } = this.view;
     notice.textContent = page?.notice ?? "";
     // The folder is named on an empty page too: that is where nothing was found.
     const folder = page?.roomLabel ?? null;
@@ -183,8 +184,10 @@ export class HostSearchModal extends Modal {
       room.appendText("Folder: ");
       room.createEl("bdi", { text: folder, attr: { dir: "auto" } });
     }
+    retry.empty();
+    retry.hidden = true;
     results.empty();
-    this.rowButtons = [];
+    this.pageButtons = [];
     next.hidden = page === null || page.continuation === null;
     if (!page) return;
     if (page.rows.length > 0) this.resultsShown = true;
@@ -199,14 +202,44 @@ export class HostSearchModal extends Modal {
           else excerpt.appendText(text);
         }
       }
-      this.rowButtons.push(button);
+      this.pageButtons.push(button);
       button.addEventListener("click", () => {
         if (!this.operation && this.renderRevision === revision) void this.openRow(index);
       });
     }
   }
 
-  /// Up and Down move between the field, the results and Next page. Enter then
+  private offerRetry(query: string): void {
+    if (!this.view) return;
+    const { form, input, status, retry } = this.view;
+    const revision = this.renderRevision;
+    // Compare without case, but display and resubmit the original spelling.
+    const words = query.split(/\s+/u);
+    const key = (word: string) => word.normalize().toLowerCase();
+    const choices = new Map<string, string>();
+    for (const word of words) {
+      const id = key(word);
+      if (!choices.has(id)) choices.set(id, word);
+      if (choices.size === 8) break;
+    }
+    if (choices.size < 2) return;
+    retry.hidden = false;
+    retry.createEl("p", { text: "Try again without:" });
+    for (const [id, word] of choices) {
+      const button = retry.createEl("button", { attr: { type: "button", "aria-label": `Search again without ${word}` } });
+      button.createEl("bdi", { text: word, attr: { dir: "auto" } });
+      this.pageButtons.push(button);
+      button.addEventListener("click", () => {
+        if (this.operation || this.renderRevision !== revision) return;
+        input.value = words.filter((part) => key(part) !== id).join(" ");
+        form.requestSubmit();
+        // The pressed button is gone. Keep focus in the dialog without raising the keyboard.
+        status.focus();
+      });
+    }
+  }
+
+  /// Up and Down move between the field, the page buttons and Next page. Enter then
   /// acts on whichever has the focus, and Tab still visits everything.
   private moveFocus(event: KeyboardEvent): void {
     const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
@@ -214,7 +247,7 @@ export class HostSearchModal extends Modal {
       || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const { input, next, pageControls } = this.view;
     if (pageControls.disabled) return;
-    const stops = [input, ...this.rowButtons, ...(next.hidden ? [] : [next])];
+    const stops = [input, ...this.pageButtons, ...(next.hidden ? [] : [next])];
     const at = stops.indexOf(event.target as HTMLElement);
     // From anywhere else, such as the message line, Down enters the results and Up returns to the field.
     const target = stops[at < 0 ? Math.max(step, 0) : at + step];
@@ -231,6 +264,10 @@ export class HostSearchModal extends Modal {
       const page = await session.page(query, signal, continuation);
       if (!this.interaction.isCurrent(epoch)) return;
       this.draw(page);
+      // Only a fresh response qualifies, never a redraw after a note or a cursor expired.
+      if (continuation === undefined && page.ready && page.rows.length === 0 && page.continuation === null) {
+        this.offerRetry(query);
+      }
       this.setStatus(page.status, continuation !== undefined);
     } catch (error) {
       // A refused first search leaves the focus alone, so the words can be corrected at once.
