@@ -80,7 +80,7 @@ describe('official SQLite WASM capability', () => {
 
     expect(packageJson.version).toBe('3.53.0-build1');
     expect(lockEntry.version).toBe('3.53.0-build1');
-    expect(vitestEntry.version).toBe('3.2.7');
+    expect(vitestEntry.version).toBe('5.1.2');
     expect(lockEntry.integrity).toBe(EXPECTED_LOCK_INTEGRITY);
     expect(statSync(WASM_PATH).size).toBe(EXPECTED_WASM_BYTES);
     expect(createHash('sha256').update(wasm).digest('hex')).toBe(EXPECTED_WASM_SHA256);
