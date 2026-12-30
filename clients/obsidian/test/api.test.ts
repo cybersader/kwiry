@@ -327,7 +327,7 @@ describe("KwiryClient.search", () => {
   });
 
   it("health does not read a token", async () => {
-    const { transport } = mockTransport(200, { status: "ok" });
+    const { transport } = mockTransport(200, { status: "ok", extra_field: true });
     let tokenReads = 0;
     const kwiry = client(transport, () => {
       tokenReads += 1;
@@ -335,5 +335,141 @@ describe("KwiryClient.search", () => {
     });
     expect(await kwiry.health()).toBe(true);
     expect(tokenReads).toBe(0);
+  });
+
+  it("ignores unknown additive fields across status, vault, model, format counts, hits, frontmatter, and errors without leaking them", async () => {
+    const emptyCoverage = {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "skipped-no-extractable-text": 0,
+      unreadable: 0,
+      quarantined: 0,
+    };
+    const statusPayload = {
+      state: "ready",
+      version: "0.1.0",
+      generation: "gen-1",
+      chunking_version: 2,
+      extraction_policy_fingerprint: "a".repeat(64),
+      extraction_policy: { markdown: "portable" },
+      format_identities: { markdown: "markdown=portable@1" },
+      future_flag: true,
+      documents: 3,
+      chunks: 5,
+      source_format_counts: {
+        markdown: { ...emptyCoverage, "indexed-complete": 1, future_bucket: 9 },
+        text: emptyCoverage,
+        base: emptyCoverage,
+        canvas: emptyCoverage,
+        docx: emptyCoverage,
+        excalidraw: emptyCoverage,
+        pdf: emptyCoverage,
+        excel: emptyCoverage,
+        html: emptyCoverage,
+        epub: { ...emptyCoverage, "indexed-complete": 2 },
+      },
+      last_sync: "2026-01-01T00:00:00Z",
+      dirty: false,
+      rebuilding: false,
+      model: { name: "bge-small", version: "v1", extra_model: "ignored" },
+      vaults: [{
+        vault_id: "notes",
+        room: null,
+        documents: 3,
+        chunks: 5,
+        last_sync: "2026-01-01T00:00:00Z",
+        dirty: false,
+        warning_count: 0,
+        last_error: null,
+        ignore_rules: true,
+      }],
+    };
+    const status = await client(mockTransport(200, statusPayload).transport).status();
+    expect(status.documents).toBe(3);
+    expect(status).not.toHaveProperty("extraction_policy_fingerprint");
+    expect(status).not.toHaveProperty("future_flag");
+    expect(status.model).toEqual({ name: "bge-small", version: "v1" });
+    expect(status.vaults[0]).not.toHaveProperty("ignore_rules");
+    expect(status.source_format_counts).not.toHaveProperty("epub");
+    expect(status.source_format_counts.markdown).not.toHaveProperty("future_bucket");
+
+    const searchPayload = {
+      hits: [{
+        ...HIT,
+        room_id: "room-a",
+        future_hit_field: "ignored",
+        frontmatter: { title: "Known", future_fm: "ignored" },
+      }],
+      next_cursor: null,
+      extraction_policy_fingerprint: "a".repeat(64),
+      future_envelope: 123,
+    };
+    const search = await client(mockTransport(200, searchPayload).transport)
+      .search({ q: "a", mode: "lexical" });
+    expect(search).not.toHaveProperty("future_envelope");
+    expect(search.hits[0]).not.toHaveProperty("room_id");
+    expect(search.hits[0]).not.toHaveProperty("future_hit_field");
+    expect(search.hits[0]?.frontmatter).toEqual({ title: "Known" });
+
+    const error = await client(mockTransport(400, {
+      error: { code: "invalid_query", message: "bad", resource_indexes: [0] },
+      extra: true,
+    }).transport).search({ q: "a", mode: "lexical" }).catch((caught) => caught);
+    expect(error).toBeInstanceOf(KwiryApiError);
+    expect(error.code).toBe("invalid_query");
+  });
+
+  it("still refuses missing or wrongly typed known fields in status and vault status", async () => {
+    const emptyCoverage = {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "skipped-no-extractable-text": 0,
+      unreadable: 0,
+      quarantined: 0,
+    };
+    const baseStatus = {
+      state: "ready",
+      version: "0.1.0",
+      generation: "gen-1",
+      chunking_version: 2,
+      documents: 0,
+      chunks: 0,
+      source_format_counts: {
+        markdown: emptyCoverage,
+        text: emptyCoverage,
+        base: emptyCoverage,
+        canvas: emptyCoverage,
+        docx: emptyCoverage,
+        excalidraw: emptyCoverage,
+        pdf: emptyCoverage,
+        excel: emptyCoverage,
+        html: emptyCoverage,
+      },
+      last_sync: null,
+      dirty: false,
+      rebuilding: false,
+      model: null,
+      vaults: [{
+        vault_id: "notes",
+        room: null,
+        documents: 0,
+        chunks: 0,
+        last_sync: null,
+        dirty: false,
+        warning_count: 0,
+        last_error: null,
+      }],
+    };
+
+    const missingGeneration = { ...baseStatus, generation: undefined };
+    await expect(client(mockTransport(200, missingGeneration).transport).status())
+      .rejects.toMatchObject({ code: "invalid_response" });
+
+    const wrongVaultDirty = {
+      ...baseStatus,
+      vaults: [{ ...baseStatus.vaults[0], dirty: "no" }],
+    };
+    await expect(client(mockTransport(200, wrongVaultDirty).transport).status())
+      .rejects.toMatchObject({ code: "invalid_response" });
   });
 });

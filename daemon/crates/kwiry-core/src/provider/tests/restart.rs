@@ -860,3 +860,109 @@ fn an_unreadable_undeletable_partition_is_rechecked_on_the_next_start() {
     );
     assert!(!path("damaged").exists());
 }
+
+/// `IndexRecord::of` enumerates built-in segment components explicitly instead
+/// of calling `IndexMeta::list_segment_files()`. Verify that the recorded file
+/// list equals the exact set of segment files Tantivy writes on disk, both
+/// before and after a deletion, for both schemas the provider persists.
+#[test]
+fn index_record_lists_exact_segment_files_on_disk_with_and_without_deletes() {
+    use std::collections::BTreeSet;
+    use tantivy::indexer::NoMergePolicy;
+
+    fn segment_files_on_disk(dir: &Path) -> BTreeSet<String> {
+        const INDEX_LEVEL_FILES: [&str; 4] = [
+            "meta.json",
+            ".managed.json",
+            ".tantivy-meta.lock",
+            ".tantivy-writer.lock",
+        ];
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if INDEX_LEVEL_FILES.contains(&name.as_str()) {
+                    return None;
+                }
+                assert!(
+                    entry.file_type().unwrap().is_file(),
+                    "unexpected non-file entry in index dir: {name}"
+                );
+                Some(name)
+            })
+            .collect()
+    }
+
+    fn assert_exact_files(index: &Index, dir: &Path, expect_delete: bool) {
+        let (record, _keep_metas) = IndexRecord::of(index).unwrap();
+        let listed: BTreeSet<String> = record.files.iter().cloned().collect();
+        assert_eq!(
+            listed.len(),
+            record.files.len(),
+            "IndexRecord::of returned duplicate segment files"
+        );
+        let on_disk = segment_files_on_disk(dir);
+        assert_eq!(
+            listed, on_disk,
+            "IndexRecord::of must match segment files on disk exactly (expect_delete={expect_delete})"
+        );
+        assert_eq!(
+            listed.iter().any(|name| name.ends_with(".del")),
+            expect_delete,
+            "unexpected .del presence in {listed:?}"
+        );
+        assert!(
+            !listed.iter().any(|name| name.ends_with(".store.temp")),
+            "TempStore must not be listed: {listed:?}"
+        );
+    }
+
+    // 1. Ranking index schema (`build_schema()`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = build_schema();
+        let fields = Fields::from_schema(&schema).unwrap();
+        let source_key = fields.source_key.unwrap();
+        let index = Index::create_in_dir(dir.path(), schema).unwrap();
+        register_lexical_analyzer(&index);
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        for (id, text) in [("note-a", "alpha content"), ("note-b", "beta content")] {
+            let mut doc = TantivyDocument::default();
+            doc.add_text(source_key, id);
+            doc.add_text(fields.content, text);
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        assert_exact_files(&index, dir.path(), false);
+
+        writer.delete_term(Term::from_field_text(source_key, "note-a"));
+        writer.commit().unwrap();
+        assert_exact_files(&index, dir.path(), true);
+    }
+
+    // 2. Body-words index schema (`WordsIndex::schema()`).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (schema, slot, words, note) = WordsIndex::schema();
+        let index = Index::create_in_dir(dir.path(), schema).unwrap();
+        let mut writer: IndexWriter = index.writer_with_num_threads(1, 20_000_000).unwrap();
+        writer.set_merge_policy(Box::new(NoMergePolicy));
+
+        for (slot_id, word) in [(1_u64, "alpha"), (2_u64, "beta")] {
+            let mut doc = TantivyDocument::default();
+            doc.add_u64(slot, slot_id);
+            doc.add_text(words, word);
+            doc.add_text(note, "{}");
+            writer.add_document(doc).unwrap();
+        }
+        writer.commit().unwrap();
+        assert_exact_files(&index, dir.path(), false);
+
+        writer.delete_term(Term::from_field_u64(slot, 1));
+        writer.commit().unwrap();
+        assert_exact_files(&index, dir.path(), true);
+    }
+}

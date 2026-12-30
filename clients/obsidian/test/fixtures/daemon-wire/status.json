@@ -1,0 +1,112 @@
+{
+  "chunking_version": 2,
+  "chunks": 1,
+  "dirty": false,
+  "documents": 1,
+  "extraction_policy": {
+    "base": "portable",
+    "canvas": "portable",
+    "docx": "portable",
+    "excalidraw": "portable",
+    "excel": "portable",
+    "html": "portable",
+    "markdown": "portable",
+    "pdf": "portable",
+    "text": "portable"
+  },
+  "extraction_policy_fingerprint": "a8c00357bd4da3a9b7f2b76a46605e2e3eef275f1220cd500916687709989061",
+  "format_identities": {
+    "base": "14c6f00868132f83c29af98c88ccc20ebf1fd8ad0c96669ca06dd8ad15aa3a43",
+    "canvas": "01eae3d6859de3287237e366b7fcd9f346dbab395453ef9422bcd67dc527858c",
+    "docx": "b4f9cff615a917e09d800c2784e17c836ef79cc767c49091818a7b1f8598a38e",
+    "excalidraw": "e1f6868bd320172f6b8d9afc3ac716e309499b065c62fa1b17ae4c2c09d98348",
+    "excel": "ddfee1499472f960540644e47069db3942a572e883d2328e2b5df856dbd04889",
+    "html": "ba4601389ec6877662c02e35b5f29408f59f4292b232997749edca91770f8c06",
+    "markdown": "27abf3030bdf094d13d4b168f2840f68971a33c393c139744b1fdb7874e72206",
+    "pdf": "980924c70d64fc5de65ddc2141d043e9188f8856ec6196d30c0d5c11d363c3bc",
+    "text": "c89bb1c6cb87c1e6371d7d03956f1c6bf8bff605c847441c2c72d7599bbd464b"
+  },
+  "generation": "0000000000000000-00000000",
+  "last_sync": "2026-01-01T00:00:00Z",
+  "model": null,
+  "rebuilding": false,
+  "source_format_counts": {
+    "base": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "canvas": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "docx": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "excalidraw": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "excel": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "html": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "markdown": {
+      "indexed-complete": 1,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "pdf": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "text": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    }
+  },
+  "state": "ready",
+  "vaults": [
+    {
+      "chunks": 1,
+      "dirty": false,
+      "documents": 1,
+      "last_error": null,
+      "last_sync": "2026-01-01T00:00:00Z",
+      "room": null,
+      "vault_id": "notes",
+      "warning_count": 0
+    }
+  ],
+  "version": "0.1.0"
+}
