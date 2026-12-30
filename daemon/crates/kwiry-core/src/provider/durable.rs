@@ -220,10 +220,23 @@ impl IndexRecord {
         let metas = index.load_metas().map_err(ProviderError::internal)?;
         let mut files = Vec::new();
         for segment in &metas.segments {
-            for component in SegmentComponent::iterator() {
-                if *component != SegmentComponent::Delete || segment.has_deletes() {
-                    files.push(segment.relative_path(*component).display().to_string());
-                }
+            for component in [
+                SegmentComponent::Postings,
+                SegmentComponent::Positions,
+                SegmentComponent::FastFields,
+                SegmentComponent::FieldNorms,
+                SegmentComponent::Terms,
+                SegmentComponent::Store,
+            ] {
+                files.push(segment.relative_path(component).display().to_string());
+            }
+            if segment.has_deletes() {
+                files.push(
+                    segment
+                        .relative_path(SegmentComponent::Delete)
+                        .display()
+                        .to_string(),
+                );
             }
         }
         let meta = serde_json::to_string(&metas).map_err(ProviderError::internal)?;
