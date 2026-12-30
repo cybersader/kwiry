@@ -21,7 +21,7 @@ import { HOST_AVAILABLE_EVENT, HOST_SLOT_KEY } from "../src/host-services";
 import { WORKER_PROTOCOL_VERSION } from "../src/worker/protocol";
 
 const NO_HOST = "Kwiry cannot search in the mobile app yet because no sync plugin is offering search.";
-const IDLE = "Type one or more words, then choose Search. Your workspace looks for those words in the text of your notes, but may not search every folder.";
+const IDLE = "Type one or more words, then choose Search. Your workspace looks for those words in your notes, but may not search every folder.";
 const WITHDRAWN = "Search is no longer available here.";
 const HIT = { ref: "opaque-note-marmot", path: "Saffron/Field Log.md", title: "Field Log", excerpt: "cobalt marmot" };
 
