@@ -72,6 +72,8 @@ export const SEARCH_CODE_FAMILIES: Readonly<Record<string, SharedCode>> = Object
 export type HostSearchSituation = "no_host" | "without_service" | "available";
 
 export interface HostSearchPage {
+  /** Non-ready pages can also contain zero rows and no continuation. */
+  ready: boolean;
   roomLabel: string | null;
   rows: { noteRef: string; path: string; title: string; excerpt: string }[];
   continuation: string | null;
@@ -187,7 +189,7 @@ function decodePage(value: unknown, later: boolean): HostSearchPage {
     : known === "building" ? "Search is still getting ready. Try again soon."
       : known === "ready" ? hostSearchPageStatus({ rows, roomLabel: label, continuation: next }, later)
         : HOST_SEARCH_UNAVAILABLE;
-  return { roomLabel: label, rows, continuation: next, status, notice: NOTICE };
+  return { ready: known === "ready", roomLabel: label, rows, continuation: next, status, notice: NOTICE };
 }
 
 export interface HostSearchFailure {
