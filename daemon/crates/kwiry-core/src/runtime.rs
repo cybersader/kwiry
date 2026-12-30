@@ -1498,6 +1498,9 @@ impl DesktopIndexManager {
         let mut incomplete_vaults = Vec::new();
         let mut skipped_files = BTreeMap::new();
         let mut ignore_rules_vaults = Vec::new();
+        // A model installed while this pass runs was not there to ask for
+        // missing vectors, so such a pass is no proof of a finished catch-up.
+        let semantic_from_start = self.runtime.semantic.load().is_some();
         let mut source_files_read = 0;
         let mut source_bytes_read = 0;
         let mut audited_sources = 0;
@@ -1754,6 +1757,7 @@ impl DesktopIndexManager {
                 });
             }
             if matches!(scope, ReconcileScope::Full)
+                && semantic_from_start
                 && !semantic_failed
                 && unavailable_vaults.is_empty()
                 && incomplete_vaults.is_empty()
