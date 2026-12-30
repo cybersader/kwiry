@@ -634,6 +634,7 @@ fn empty_enumeration() -> EnumerationResult {
         completeness: EnumerationCompleteness::Complete,
         excluded: BTreeSet::new(),
         directories: Default::default(),
+        skipped_files: 0,
     }
 }
 
