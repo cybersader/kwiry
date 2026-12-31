@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Transport } from "../src/api";
 import { DaemonBackend } from "../src/backends/daemon-backend";
 import { presentBackgroundIndex } from "../src/search-status-presenter";
+import { formatStatus } from "../src/status-format";
 
 const TOKEN = "A".repeat(43);
 const SOURCE_FORMAT_COUNTS = {
@@ -417,6 +418,30 @@ describe("DaemonBackend", () => {
     finishSearch();
 
     await expect(pending).rejects.toMatchObject({ code: "disposed" });
+  });
+
+  it("forwards source format counts and omissions to the status bar", async () => {
+    const counts = {
+      ...SOURCE_FORMAT_COUNTS,
+      markdown: {
+        "indexed-complete": 1,
+        "indexed-partial": 1,
+        "skipped-no-extractable-text": 0,
+        unreadable: 1,
+        quarantined: 0,
+      },
+    };
+    const daemon = backend(jsonTransport(() => ({
+      status: 200,
+      body: { ...STATUS, documents: 2, source_format_counts: counts },
+    })));
+    const status = await daemon.status();
+    expect(status.sourceFormatCounts).toEqual(counts);
+    expect(status.unreadableSources).toBe(1);
+    expect(status.quarantinedSources).toBe(0);
+    expect(formatStatus(status)).toBe(
+      "Kwiry: Ready · 1 partial-extraction source · 1 source incomplete",
+    );
   });
 
   it("becomes inert after disposal", async () => {

@@ -22,6 +22,7 @@ import {
   type InitialBuildCheckpointWrite,
 } from "../src/cache/cache-store";
 import { InPluginLexicalBackend } from "../src/backends/in-plugin-lexical-backend";
+import { formatStatus } from "../src/status-format";
 import {
   CACHE_SCHEMA_VERSION,
   INITIAL_BUILD_CHECKPOINT_IMAGE_VERSION,
@@ -653,6 +654,34 @@ describe("InPluginLexicalBackend", () => {
         reason: "sources_omitted",
       },
     ]);
+  });
+
+  it("counts oversized unreadable sources from source format counts in status bar output", async () => {
+    const source = new FakeSource();
+    const counts = emptySourceFormatCounts();
+    counts.markdown["indexed-complete"] = 1;
+    counts.markdown.unreadable = 1;
+    const session = fakeSession({
+      commit: async () => ({
+        generation: "generation-1",
+        documents: 1,
+        chunks: 1,
+        zero_chunk_sources: 0,
+        database_bytes: 12,
+        database_byte_limit: 1_000_000,
+        quarantined_sources: 0,
+        quarantine_fields: [],
+        source_format_counts: counts,
+      }),
+    });
+    const inPlugin = backend(source, [session]);
+    await inPlugin.initialize();
+    await vi.waitFor(async () => {
+      const status = await inPlugin.status();
+      expect(status.searchable).toBe(true);
+      expect(status.unreadableSources).toBe(1);
+      expect(formatStatus(status)).toBe("Kwiry: Ready · 1 source incomplete");
+    });
   });
 
   it("publishes a restored generation as searchable but stale until reconciliation completes", async () => {
