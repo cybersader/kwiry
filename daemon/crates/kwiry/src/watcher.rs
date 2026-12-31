@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -548,8 +548,9 @@ async fn run_watcher(
         mark_degraded(&status).await;
     }
     let mut pending = PendingPaths::default();
-    let mut watched_roots = BTreeSet::new();
-    let mut unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
+    let mut watched_roots = BTreeMap::new();
+    let initial_sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+    let mut unwatched_roots = initial_sync.unwatched_existing;
     if unwatched_roots {
         pending.note_rescan(RescanCause::WatchRootFailed);
         mark_degraded(&status).await;
@@ -647,7 +648,6 @@ async fn run_watcher(
                                     restart_required = false;
                                     if next != config {
                                         manager.update_openclast_registrations(&next);
-                                        reconfigure_roots(&mut watcher, &next, &mut watched_roots);
                                         config = next;
                                         roots = watch_roots(&config);
                                     }
@@ -665,10 +665,12 @@ async fn run_watcher(
                             }
                         }
                     }
-                    unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
-                    if unwatched_roots {
-                        // Events for an unwatched root never arrive, so a
-                        // scoped pass would miss its changes.
+                    let sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+                    unwatched_roots = sync.unwatched_existing;
+                    if unwatched_roots || sync.newly_watched {
+                        // Events for an unwatched or newly re-watched root may
+                        // have been missed before the watch armed, so run a
+                        // full pass after watching.
                         pending.note_rescan(RescanCause::WatchRootFailed);
                     }
                     let scope = pending.take_scope();
@@ -676,21 +678,26 @@ async fn run_watcher(
                     config_dirty = false;
                     first_dirty = None;
                     last_dirty = None;
-                    let succeeded = reconcile_and_update(
+                    let outcome = reconcile_and_update(
                         &manager,
                         &config,
                         &status,
+                        &watched_roots,
                         scope.clone(),
                         config_invalid || restart_required || unwatched_roots
                             || (live_gate.is_some() && !config_watch_ok),
                     )
                     .await;
-                    if validating && succeeded && !restart_required && !config_invalid && config_watch_ok && let (Some(gate), Some(ticket)) = (&live_gate, ticket) { gate.validated(ticket); }
-                    if !succeeded {
+                    if validating && outcome.succeeded && !outcome.needs_rewatch && !restart_required && !config_invalid && config_watch_ok && let (Some(gate), Some(ticket)) = (&live_gate, ticket) { gate.validated(ticket); }
+                    if !outcome.succeeded || outcome.needs_rewatch {
                         config_dirty |= validating && live_gate.is_some();
-                        // Requeue so the retry happens at the next quiet
-                        // debounce window, not the next safety tick.
-                        pending.merge_back(scope);
+                        // Requeue so the retry or rewatch happens at the next
+                        // quiet debounce window, not the next safety tick.
+                        if outcome.needs_rewatch {
+                            pending.note_rescan(RescanCause::WatchRootFailed);
+                        } else {
+                            pending.merge_back(scope);
+                        }
                         let retry = Instant::now();
                         first_dirty = Some(retry);
                         last_dirty = Some(retry);
@@ -723,71 +730,140 @@ async fn run_watcher(
                         continue;
                     }
                 }
-                unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
-                reconcile_and_update(
+                let sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+                unwatched_roots = sync.unwatched_existing;
+                let outcome = reconcile_and_update(
                     &manager,
                     &config,
                     &status,
+                    &watched_roots,
                     ReconcileScope::Full,
                     config_invalid || restart_required || unwatched_roots,
                 )
                 .await;
+                if outcome.needs_rewatch {
+                    pending.note_rescan(RescanCause::WatchRootFailed);
+                    let retry = Instant::now();
+                    first_dirty.get_or_insert(retry);
+                    last_dirty = Some(retry);
+                    status.write().await.dirty = true;
+                }
             }
         }
     }
 }
 
-/// Returns whether any existing vault root could not be watched.
-fn add_roots(
-    watcher: &mut RecommendedWatcher,
-    config: &Config,
-    watched_roots: &mut BTreeSet<PathBuf>,
-) -> bool {
-    let mut failed = false;
-    for vault in &config.vaults {
-        if !vault.path.is_dir() || watched_roots.contains(&vault.path) {
-            continue;
-        }
-        if watcher.watch(&vault.path, RecursiveMode::Recursive).is_ok() {
-            watched_roots.insert(vault.path.clone());
-        } else {
-            failed = true;
-        }
-    }
-    failed
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootIdentity {
+    dev: u64,
+    ino: u64,
 }
 
-fn reconfigure_roots(
-    watcher: &mut RecommendedWatcher,
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootIdentity;
+
+fn root_identity(path: &Path) -> Option<RootIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(RootIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(RootIdentity)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RootSync {
+    unwatched_existing: bool,
+    newly_watched: bool,
+}
+
+/// Synchronizes filesystem watches with the current vault roots: drops watches
+/// for removed or unavailable roots, re-watches roots whose directory identity
+/// changed in place, and watches newly available roots.
+fn sync_watched_roots(
+    watcher: &mut impl Watcher,
     config: &Config,
-    watched_roots: &mut BTreeSet<PathBuf>,
-) {
-    let desired: BTreeSet<_> = config
-        .vaults
-        .iter()
-        .filter(|vault| vault.path.is_dir())
-        .map(|vault| vault.path.clone())
+    watched_roots: &mut BTreeMap<PathBuf, RootIdentity>,
+) -> RootSync {
+    let configured: BTreeSet<&PathBuf> = config.vaults.iter().map(|vault| &vault.path).collect();
+    let stale_paths: Vec<PathBuf> = watched_roots
+        .keys()
+        .filter(|path| !configured.contains(path))
+        .cloned()
         .collect();
-    let added: Vec<_> = desired.difference(watched_roots).cloned().collect();
-    for root in added {
-        if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
-            watched_roots.insert(root);
+    for path in stale_paths {
+        let _ = watcher.unwatch(&path);
+        watched_roots.remove(&path);
+    }
+
+    let mut sync = RootSync::default();
+    for vault in &config.vaults {
+        let Some(current_id) = root_identity(&vault.path) else {
+            if watched_roots.remove(&vault.path).is_some() {
+                let _ = watcher.unwatch(&vault.path);
+            }
+            continue;
+        };
+        if watched_roots.get(&vault.path) == Some(&current_id) {
+            continue;
+        }
+        if watched_roots.remove(&vault.path).is_some() {
+            let _ = watcher.unwatch(&vault.path);
+        }
+        if watcher.watch(&vault.path, RecursiveMode::Recursive).is_ok() {
+            let watched_id = root_identity(&vault.path).unwrap_or(current_id);
+            watched_roots.insert(vault.path.clone(), watched_id);
+            sync.newly_watched = true;
+        } else {
+            sync.unwatched_existing = true;
         }
     }
-    let removed: Vec<_> = watched_roots.difference(&desired).cloned().collect();
-    for root in removed {
-        let _ = watcher.unwatch(&root);
-        watched_roots.remove(&root);
-    }
+    sync
+}
+
+fn roots_need_rewatch(
+    config: &Config,
+    watched_roots: &BTreeMap<PathBuf, RootIdentity>,
+    unavailable_vaults: &[String],
+) -> bool {
+    config.vaults.iter().any(|vault| {
+        if unavailable_vaults.iter().any(|id| id == &vault.id) {
+            return false;
+        }
+        match (root_identity(&vault.path), watched_roots.get(&vault.path)) {
+            (Some(current_id), Some(watched_id)) => current_id != *watched_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconcileOutcome {
+    succeeded: bool,
+    needs_rewatch: bool,
 }
 
 async fn reconcile_and_update(
     manager: &ManagerHandle,
     config: &Config,
     status: &Arc<RwLock<DaemonStatus>>,
+    watched_roots: &BTreeMap<PathBuf, RootIdentity>,
     scope: ReconcileScope,
     force_degraded: bool,
-) -> bool {
+) -> ReconcileOutcome {
     {
         let mut current = status.write().await;
         current.rebuilding = true;
@@ -795,6 +871,8 @@ async fn reconcile_and_update(
     }
     match manager.reconcile_scoped(config.clone(), scope).await {
         Ok(report) => {
+            let needs_rewatch =
+                roots_need_rewatch(config, watched_roots, &report.unavailable_vaults);
             let mut next = status_from_manifest(
                 config,
                 &report.manifest,
@@ -806,7 +884,7 @@ async fn reconcile_and_update(
                 },
                 report.generation,
             );
-            if force_degraded {
+            if force_degraded || needs_rewatch {
                 next.state = DaemonState::Degraded;
                 next.dirty = true;
             }
@@ -814,11 +892,17 @@ async fn reconcile_and_update(
             // The model identity never changes while the daemon runs.
             next.model = current.model.clone();
             *current = next;
-            true
+            ReconcileOutcome {
+                succeeded: true,
+                needs_rewatch,
+            }
         }
         Err(_) => {
             mark_degraded(status).await;
-            false
+            ReconcileOutcome {
+                succeeded: false,
+                needs_rewatch: false,
+            }
         }
     }
 }
@@ -1244,5 +1328,294 @@ mod tests {
         pending.merge_back(ReconcileScope::Full);
         assert_eq!(pending.rescan, Some(RescanCause::FailedPass));
         assert_eq!(pending.take_scope(), ReconcileScope::Full);
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+        fail_watch: bool,
+    }
+
+    impl Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            if self.fail_watch {
+                return Err(notify::Error::generic("simulated watch failure"));
+            }
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn sync_watched_roots_drops_missing_rewatches_replaced_and_flags_unwatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let away = dir.path().join("vault-away");
+        std::fs::create_dir(&vault).unwrap();
+        let config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+
+        let mut watcher = RecordingWatcher::default();
+        let mut watched_roots = BTreeMap::new();
+
+        // Initial arming watches the existing vault.
+        let first = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            first,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: true,
+            }
+        );
+        assert_eq!(watcher.watched, vec![vault.clone()]);
+        assert!(!roots_need_rewatch(&config, &watched_roots, &[]));
+
+        // Moving the vault away drops its watch and removes it from watched_roots.
+        std::fs::rename(&vault, &away).unwrap();
+        let missing = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            missing,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: false,
+            }
+        );
+        assert!(watched_roots.is_empty());
+        assert_eq!(watcher.unwatched, vec![vault.clone()]);
+
+        // Returning the vault before watching keeps needs_rewatch true so status cannot say current.
+        std::fs::rename(&away, &vault).unwrap();
+        assert!(roots_need_rewatch(&config, &watched_roots, &[]));
+
+        // Failed re-watch keeps unwatched_existing true.
+        watcher.fail_watch = true;
+        let failed = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            failed,
+            RootSync {
+                unwatched_existing: true,
+                newly_watched: false,
+            }
+        );
+        assert!(watched_roots.is_empty());
+
+        // Succeeding re-watch marks newly_watched so a full pass runs.
+        watcher.fail_watch = false;
+        let returned = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            returned,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: true,
+            }
+        );
+        assert_eq!(watcher.watched.len(), 2);
+
+        // Replacing the directory in place changes dev/ino on Unix and triggers re-watch.
+        #[cfg(unix)]
+        {
+            std::fs::rename(&vault, &away).unwrap();
+            std::fs::create_dir(&vault).unwrap();
+            assert!(roots_need_rewatch(&config, &watched_roots, &[]));
+            let replaced = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+            assert_eq!(
+                replaced,
+                RootSync {
+                    unwatched_existing: false,
+                    newly_watched: true,
+                }
+            );
+            assert_eq!(watcher.unwatched.len(), 2);
+            assert_eq!(watcher.watched.len(), 3);
+            assert!(!roots_need_rewatch(&config, &watched_roots, &[]));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until<F>(timeout: Duration, mut pred: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met within {timeout:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unavailable_and_replaced_vaults_rewatch_and_catch_live_edits() {
+        use kwiry_core::{
+            IndexManager, LexicalSearchRequest, SearchRuntime, VaultRegistration, build_index,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let away = dir.path().join("vault-away");
+        let data = dir.path().join("data");
+        let config_path = dir.path().join("kwiry.toml");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("seed.md"), "# Seed\nseedtoken001\n").unwrap();
+
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        build_index(&config, &data).unwrap();
+
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) =
+            crate::runtime::spawn_manager(manager, runtime.clone());
+        let paths = Paths::resolve(Some(config_path), Some(data)).unwrap();
+        let (ticks, safety_ticks) = mpsc::channel(4);
+        let mut handle = spawn_native_watcher(
+            paths,
+            config,
+            manager_handle.clone(),
+            status.clone(),
+            None,
+            Some(safety_ticks),
+        )
+        .unwrap();
+        assert!(!handle.wait_armed().await);
+
+        let hits_for = |query: &str| {
+            runtime
+                .search(&LexicalSearchRequest {
+                    query: query.to_owned(),
+                    limit: 10,
+                    vault_id: None,
+                })
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Move vault away -> daemon marks it degraded/unavailable and drops its watch.
+        std::fs::rename(&vault, &away).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Degraded
+                && st.dirty
+                && st.vaults[0].last_error.as_deref() == Some("vault root is unavailable")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not mark vault unavailable: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 2. Return vault with a note created while unavailable; status stays non-current until safety tick.
+        std::fs::rename(&away, &vault).unwrap();
+        std::fs::write(vault.join("while-away.md"), "# Away\nawaytoken202\n").unwrap();
+        assert!(status.read().await.dirty);
+
+        // Trigger the safety tick -> re-watches vault and runs a full pass.
+        ticks.send(()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Ready && !st.dirty && st.vaults[0].last_error.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not recover after return: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hits_for("awaytoken202"), vec!["while-away.md"]);
+
+        // 3. Subsequent live edit with NO safety tick must be caught by the re-armed watcher.
+        std::fs::write(vault.join("live-return.md"), "# Live\nlivereturntoken303\n").unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("livereturntoken303") == vec!["live-return.md"]
+        })
+        .await;
+
+        // 4. Replace the vault directory in place with a new directory (new inode) between passes.
+        let replacement = dir.path().join("vault-new");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(
+            replacement.join("replaced-seed.md"),
+            "# Replaced\nreplacedseed404\n",
+        )
+        .unwrap();
+        std::fs::rename(&vault, &away).unwrap();
+        std::fs::rename(&replacement, &vault).unwrap();
+        std::fs::remove_dir_all(&away).unwrap();
+
+        ticks.send(()).await.unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("replacedseed404") == vec!["replaced-seed.md"]
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Ready && !st.dirty {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not settle after replacement: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 5. Subsequent live edit inside the replaced directory with NO safety tick must be caught.
+        std::fs::write(
+            vault.join("replaced-live.md"),
+            "# Replaced Live\nreplacedlivetoken505\n",
+        )
+        .unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("replacedlivetoken505") == vec!["replaced-live.md"]
+        })
+        .await;
+
+        handle.shutdown().await;
+        manager_handle.shutdown().await.unwrap();
+        manager_task.await.unwrap();
     }
 }
