@@ -62,6 +62,7 @@ class FakeElement {
   addEventListener(type, handler) { this.handlers.set(type, handler); }
   fire(type) { this.handlers.get(type)?.({ preventDefault() {} }); }
   empty() { this.children.length = 0; this.textContent = ""; }
+  requestSubmit() { this.fire("submit"); }
   focus() {}
   blur() { this.blurred += 1; }
 }
@@ -180,7 +181,7 @@ function phone({ stored = null, loader = LOADERS["answers nothing"], desktop = n
 }
 
 /// A removable host slot: it may be installed late, withdrawn and installed again.
-function removableHost(window, policy) {
+function removableHost(window, policy, notes = [HIT]) {
   const listeners = new Set();
   const calls = { pages: [], opened: [] };
   const onInvalidated = (listener) => {
@@ -193,7 +194,8 @@ function removableHost(window, policy) {
       minor: 0,
       async page(request) {
         calls.pages.push(request.query);
-        return { room: { ref: "room-saffron", label: "Saffron" }, state: "ready", items: [HIT], next: null,
+        const items = notes.filter((note) => request.query.split(/\s+/u).every((word) => note.excerpt.includes(word)));
+        return { room: { ref: "room-saffron", label: "Saffron" }, state: "ready", items, next: null,
           notice: "Results may be incomplete." };
       },
       async open(ref) { calls.opened.push(ref); },
@@ -310,6 +312,38 @@ describe("production bundle in the Obsidian mobile app", () => {
       expect(seen).toMatchObject({ modules: [], indexing: [], notices: [], saved: [] });
     },
   );
+
+  it("retries once with the shorter query on a phone after a provider arrives late", async () => {
+    const device = phone();
+    await start(device);
+    const dialog = await openDialog(device);
+    const host = removableHost(device.window, undefined, [
+      { ref: "policy", path: "Lake/Policy.md", title: "Policy", excerpt: "The boat insurance runs until May." },
+    ]);
+    host.install();
+    await settled();
+    await search(dialog, "boat insurance renewal");
+    const [input] = dialog.contentEl.all("input");
+    expect(dialog.contentEl.text).toContain("No notes in this folder matched your search.");
+    expect(dialog.contentEl.text).toContain("Try again without:");
+    const choices = dialog.contentEl.all("button").filter((button) => button.attrs["aria-label"]);
+    expect(choices.map((button) => button.text)).toEqual(["boat", "insurance", "renewal"]);
+    expect(choices[2].attrs["aria-label"]).toBe("Search again without renewal");
+    expect(host.calls.pages).toEqual(["boat insurance renewal"]);
+    choices[2].fire("click");
+    expect(input.value).toBe("boat insurance");
+    expect(dialog.contentEl.text).not.toContain("Try again without:");
+    await settled();
+    expect(input.blurred).toBe(2);
+    expect(host.calls.pages).toEqual(["boat insurance renewal", "boat insurance"]);
+    expect(resultButtons(dialog).map((button) => button.text)).toEqual(["Policy"]);
+    expect(dialog.contentEl.text).not.toContain("Try again without:");
+    resultButtons(dialog)[0].fire("click");
+    await settled();
+    expect(host.calls.opened).toEqual(["policy"]);
+    expect(dialog.isOpen).toBe(false);
+    device.plugin.onunload();
+  });
 
   it.each(["in_plugin", "daemon", "host"])(
     "a %s choice synced from a desktop starts nothing and is saved back unchanged", async (backendProfile) => {
