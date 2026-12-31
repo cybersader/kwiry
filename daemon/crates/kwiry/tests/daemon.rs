@@ -1747,3 +1747,86 @@ fn wait_for(mut condition: impl FnMut() -> bool) {
     }
     panic!("condition was not satisfied before timeout");
 }
+
+#[test]
+fn oversized_and_unreadable_sources_match_index_warnings_and_format_counts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+    let temporary = tempdir().unwrap();
+    let config = temporary.path().join("config.toml");
+    let data = temporary.path().join("data");
+    let vault = temporary.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    fs::write(vault.join("good.md"), "# Good\nOrdinary searchable note.\n").unwrap();
+    fs::write(
+        vault.join("broken.md"),
+        "---\ntitle: [unclosed\n---\n# Broken\nRecovered body.\n",
+    )
+    .unwrap();
+    fs::File::create(vault.join("giant.pdf"))
+        .unwrap()
+        .set_len(kwiry_core::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let unreadable = vault.join("unreadable.txt");
+    fs::write(&unreadable, "Secret unreadable text.\n").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o600));
+        }
+    }
+    let restore = Restore(unreadable.clone());
+
+    vault_add(&config, &data, "notes", &vault);
+    let index_out = Command::new(cargo_bin("kwiry"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--data-dir")
+        .arg(&data)
+        .arg("index")
+        .output()
+        .unwrap();
+    assert!(index_out.status.success());
+    let index_stdout = String::from_utf8_lossy(&index_out.stdout);
+    assert!(
+        index_stdout.contains("(3 warnings"),
+        "expected 3 warnings from kwiry index, got: {index_stdout}"
+    );
+
+    let daemon = Daemon::start(&config, &data);
+    let token = fs::read_to_string(config.with_extension("token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    wait_for(|| {
+        let current = status(&daemon.address, &token);
+        current.documents == 2 && current.vaults.len() == 1 && current.vaults[0].warning_count == 3
+    });
+    let current = status(&daemon.address, &token);
+    assert_eq!(current.documents, 2);
+    assert_eq!(current.source_format_counts.indexed_documents(), 2);
+    assert_eq!(current.source_format_counts.markdown.indexed_complete, 1);
+    assert_eq!(current.source_format_counts.markdown.indexed_partial, 1);
+    assert_eq!(current.source_format_counts.pdf.unreadable, 1);
+    assert_eq!(current.source_format_counts.text.unreadable, 1);
+    assert_eq!(current.vaults[0].warning_count, 3);
+
+    drop(restore);
+    wait_for(|| {
+        let recovered = status(&daemon.address, &token);
+        recovered.state == DaemonState::Ready
+            && !recovered.dirty
+            && recovered.documents == 3
+            && recovered.source_format_counts.indexed_documents() == 3
+            && recovered.source_format_counts.text.indexed_complete == 1
+            && recovered.source_format_counts.text.unreadable == 0
+            && recovered.source_format_counts.pdf.unreadable == 1
+            && recovered.vaults[0].warning_count == 2
+    });
+    daemon.stop();
+}

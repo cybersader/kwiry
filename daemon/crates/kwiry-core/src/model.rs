@@ -847,6 +847,14 @@ impl ExtractionCoverageCounts {
         }
     }
 
+    fn merge(&mut self, other: &Self) {
+        self.indexed_complete += other.indexed_complete;
+        self.indexed_partial += other.indexed_partial;
+        self.skipped_no_extractable_text += other.skipped_no_extractable_text;
+        self.unreadable += other.unreadable;
+        self.quarantined += other.quarantined;
+    }
+
     pub const fn indexed_documents(&self) -> usize {
         self.indexed_complete + self.indexed_partial
     }
@@ -886,6 +894,18 @@ impl SourceFormatCounts {
             SourceFormat::Html => &mut self.html,
         };
         counts.record(coverage);
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.markdown.merge(&other.markdown);
+        self.text.merge(&other.text);
+        self.base.merge(&other.base);
+        self.canvas.merge(&other.canvas);
+        self.docx.merge(&other.docx);
+        self.pdf.merge(&other.pdf);
+        self.excalidraw.merge(&other.excalidraw);
+        self.excel.merge(&other.excel);
+        self.html.merge(&other.html);
     }
 
     pub const fn indexed_documents(&self) -> usize {

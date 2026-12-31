@@ -880,6 +880,8 @@ async fn reconcile_and_update(
                     unavailable: &report.unavailable_vaults,
                     incomplete: &report.incomplete_vaults,
                     skipped_files: Some(&report.skipped_files),
+                    unrecorded_warnings: Some(&report.unrecorded_warnings),
+                    extra_format_counts: Some(&report.extra_format_counts),
                     ignore_rules: &report.ignore_rules_vaults,
                 },
                 report.generation,
