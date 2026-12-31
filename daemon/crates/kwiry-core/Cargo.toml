@@ -57,6 +57,8 @@ internal-storage-probe-test = ["native"]
 # only together with debug assertions, and inert unless
 # KWIRY_TEST_STALL_READER_DIR names a directory. Never enable in a release.
 internal-stall-hook-test = ["native"]
+# Exposes the deterministic HashEmbedder test fixture to daemon tests.
+internal-semantic-test = ["native"]
 portable = [
   "dep:encoding_rs",
   "dep:flate2",

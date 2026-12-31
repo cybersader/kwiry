@@ -283,6 +283,9 @@ fn build_desktop_candidate(
         }
         let fingerprint = registration_fingerprint(vault);
         let (outcomes, enumeration) = ingest_vault_files(vault);
+        if enumeration.ignore_rules {
+            stats.ignore_rules_vaults.push(vault.id.clone());
+        }
         stats.warnings.extend(enumeration.warnings);
         for outcome in outcomes {
             if let Some(warning) = outcome.warning.clone() {

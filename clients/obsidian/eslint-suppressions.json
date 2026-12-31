@@ -4,11 +4,6 @@
       "count": 1
     }
   },
-  "src/api.ts": {
-    "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 1
-    }
-  },
   "src/backends/in-plugin-index-controller.ts": {
     "@typescript-eslint/prefer-promise-reject-errors": {
       "count": 1

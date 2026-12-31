@@ -61,7 +61,7 @@ cargo run -p kwiry -- search "your query"
 cargo run -p kwiry -- serve --semantic
 ```
 
-This covers the daemon only. For prerequisites and the full local test set (daemon plus the Obsidian client), see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+This covers the daemon only. During desktop indexing, Kwiry skips files matched by `.ignore` files in the vault or its parent folders, and inside a Git repository it also follows `.gitignore` files up to the repository root, `.git/info/exclude`, and the global Git ignore file (outside a Git repository, `.gitignore` does not apply, while `.ignore` always applies). Both `/v0/status` (`ignore_rules`) and `kwiry index` report when ignore rules are active; to have a skipped note searched anyway, add a `!path` negation rule, remove the matching ignore rule, or keep the vault outside a Git repository. For prerequisites and the full local test set (daemon plus the Obsidian client), see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Documentation
 

@@ -13,7 +13,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use kwiry_core::{Config, DaemonState, DaemonStatus, Paths, ReconcileScope, load_config_for_paths};
 
 use crate::runtime::ManagerHandle;
-use crate::server::status_from_manifest;
+use crate::server::{VaultStatusNotes, status_from_manifest};
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const MAX_DEBOUNCE: Duration = Duration::from_secs(2);
@@ -741,9 +741,12 @@ async fn reconcile_and_update(
             let mut next = status_from_manifest(
                 config,
                 &report.manifest,
-                &report.unavailable_vaults,
-                &report.incomplete_vaults,
-                &report.skipped_files,
+                &VaultStatusNotes {
+                    unavailable: &report.unavailable_vaults,
+                    incomplete: &report.incomplete_vaults,
+                    skipped_files: Some(&report.skipped_files),
+                    ignore_rules: &report.ignore_rules_vaults,
+                },
                 report.generation,
             );
             if force_degraded {

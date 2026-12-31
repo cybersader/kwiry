@@ -219,7 +219,7 @@ async fn serve_configured(
         pending_server = Some((listener, router));
     }
 
-    let (manager, freshly_built) = match boot_index(&config, &paths, &runtime).await {
+    let (manager, freshly_built_ignore_rules) = match boot_index(&config, &paths, &runtime).await {
         Ok(bootstrapped) => bootstrapped,
         Err(error) => {
             let Some(server) = serving else {
@@ -279,14 +279,13 @@ async fn serve_configured(
     // status.generation stays None until the boot pass finishes: a served
     // previous generation must read as stale, never current.
     let boot_manifest = manager.manifest().clone();
-    let empty_skips = BTreeMap::new();
     {
         let mut seeded =
-            status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None);
+            status_from_manifest(&config, &boot_manifest, &VaultStatusNotes::default(), None);
         seeded.state = DaemonState::Starting;
         seeded.generation = None;
         seeded.dirty = true;
-        seeded.rebuilding = !freshly_built;
+        seeded.rebuilding = freshly_built_ignore_rules.is_none();
         *status.write().await = seeded;
     }
 
@@ -318,21 +317,23 @@ async fn serve_configured(
             runtime.clone(),
             status.clone(),
             manager_handle.clone(),
-            config.clone(),
         );
     }
 
     // Boot reconciliation catches offline changes against a pre-existing
     // generation. A generation built moments ago in this same process has
     // none, so it publishes directly as current.
-    if freshly_built && config.server.profile == HostProfile::Desktop {
+    if let Some(ignore_rules_vaults) = freshly_built_ignore_rules
+        && config.server.profile == HostProfile::Desktop
+    {
         let next = status_with_model(
             status_from_manifest(
                 &config,
                 &boot_manifest,
-                &[],
-                &[],
-                &empty_skips,
+                &VaultStatusNotes {
+                    ignore_rules: &ignore_rules_vaults,
+                    ..Default::default()
+                },
                 runtime.generation(),
             ),
             &status,
@@ -349,9 +350,12 @@ async fn serve_configured(
                     status_from_manifest(
                         &config,
                         &report.manifest,
-                        &report.unavailable_vaults,
-                        &report.incomplete_vaults,
-                        &report.skipped_files,
+                        &VaultStatusNotes {
+                            unavailable: &report.unavailable_vaults,
+                            incomplete: &report.incomplete_vaults,
+                            skipped_files: Some(&report.skipped_files),
+                            ignore_rules: &report.ignore_rules_vaults,
+                        },
                         report.generation,
                     ),
                     &status,
@@ -369,7 +373,12 @@ async fn serve_configured(
                     "boot reconciliation failed; serving the last complete generation as degraded"
                 );
                 let mut next = status_with_model(
-                    status_from_manifest(&config, &boot_manifest, &[], &[], &empty_skips, None),
+                    status_from_manifest(
+                        &config,
+                        &boot_manifest,
+                        &VaultStatusNotes::default(),
+                        None,
+                    ),
                     &status,
                 )
                 .await;
@@ -476,21 +485,24 @@ async fn boot_index(
     config: &Config,
     paths: &Paths,
     runtime: &SearchRuntime,
-) -> Result<(IndexManager, bool)> {
+) -> Result<(IndexManager, Option<Vec<String>>)> {
     let config = config.clone();
     let data_dir = paths.data_dir.clone();
     let runtime = runtime.clone();
-    tokio::task::spawn_blocking(move || -> Result<(IndexManager, bool)> {
+    tokio::task::spawn_blocking(move || -> Result<(IndexManager, Option<Vec<String>>)> {
         let data_root = DataRoot::new(&data_dir);
         let can_rebuild_identity = data_root.needs_room_identity_rebuild()?;
-        let freshly_built = if can_rebuild_identity || data_root.active()?.is_none() {
+        let freshly_built_ignore_rules = if can_rebuild_identity || data_root.active()?.is_none() {
             let stats = build_index(&config, &data_dir)?;
-            stats.warnings.is_empty()
+            stats
+                .warnings
+                .is_empty()
+                .then_some(stats.ignore_rules_vaults)
         } else {
-            false
+            None
         };
         let manager = IndexManager::open(config, &data_dir, runtime)?;
-        Ok((manager, freshly_built))
+        Ok((manager, freshly_built_ignore_rules))
     })
     .await
     .context("index bootstrap task failed")?
@@ -510,43 +522,63 @@ fn spawn_semantic_loader(
     runtime: SearchRuntime,
     status: Arc<RwLock<DaemonStatus>>,
     manager: ManagerHandle,
-    config: Config,
 ) {
-    tokio::spawn(async move {
-        let loaded = tokio::task::spawn_blocking({
-            let paths = paths.clone();
-            let runtime = runtime.clone();
-            move || install_semantic(&paths, &runtime)
-        })
-        .await;
-        match loaded {
-            Ok(Ok(())) => {
-                if let Some(profile) = runtime.semantic_profile() {
-                    status.write().await.model = Some(ModelStatus {
-                        name: profile.model_id.clone(),
-                        version: profile.fingerprint(),
-                    });
-                }
-                // Backfill embeddings for the already-committed lexical
-                // corpus; failures stay warnings and never degrade lexical.
-                if let Err(error) = manager.reconcile_scoped(config, ReconcileScope::Full).await {
-                    tracing::warn!(
-                        error = %error,
-                        "semantic backfill reconciliation failed; lexical unaffected"
-                    );
-                }
+    tokio::spawn(run_semantic_loader(
+        runtime,
+        status,
+        manager,
+        move |runtime| install_semantic(&paths, runtime),
+    ));
+}
+
+async fn run_semantic_loader<F>(
+    runtime: SearchRuntime,
+    status: Arc<RwLock<DaemonStatus>>,
+    manager: ManagerHandle,
+    load: F,
+) where
+    F: FnOnce(&SearchRuntime) -> Result<()> + Send + 'static,
+{
+    // Mark semantic catch-up active before installing the semantic runtime so
+    // no semantic or hybrid query can observe an unbackfilled store as current.
+    runtime.set_semantic_backfilling(true);
+    let loaded = tokio::task::spawn_blocking({
+        let runtime = runtime.clone();
+        move || load(&runtime)
+    })
+    .await;
+    match loaded {
+        Ok(Ok(())) => {
+            if let Some(profile) = runtime.semantic_profile() {
+                status.write().await.model = Some(ModelStatus {
+                    name: profile.model_id.clone(),
+                    version: profile.fingerprint(),
+                });
             }
-            Ok(Err(error)) => {
+            // Backfill embeddings for the already-committed lexical corpus
+            // using the manager's current configuration; failures stay
+            // warnings and never degrade lexical. DesktopIndexManager::reconcile
+            // clears semantic_backfilling on any clean full pass (including a
+            // later retry if this first pass fails).
+            if let Err(error) = manager.reconcile_current(ReconcileScope::Full).await {
                 tracing::warn!(
                     error = %error,
-                    "semantic model load failed; semantic and hybrid stay explicitly unavailable"
+                    "semantic backfill reconciliation failed; lexical unaffected"
                 );
             }
-            Err(error) => {
-                tracing::warn!(error = %error, "semantic loader task failed");
-            }
         }
-    });
+        Ok(Err(error)) => {
+            runtime.set_semantic_backfilling(false);
+            tracing::warn!(
+                error = %error,
+                "semantic model load failed; semantic and hybrid stay explicitly unavailable"
+            );
+        }
+        Err(error) => {
+            runtime.set_semantic_backfilling(false);
+            tracing::warn!(error = %error, "semantic loader task failed");
+        }
+    }
 }
 
 #[cfg(feature = "semantic-onnx")]
@@ -749,7 +781,13 @@ async fn search(
     let freshness = match state.profile {
         HostProfile::Desktop => {
             let status = state.status.read().await;
-            response_freshness(&status, &result.generation, state.runtime.freshness_basis())
+            response_freshness(
+                &status,
+                &result.generation,
+                state.runtime.freshness_basis(),
+                mode,
+                state.runtime.semantic_backfilling(),
+            )
         }
         HostProfile::OpenClast => state
             .runtime
@@ -835,6 +873,8 @@ fn response_freshness(
     status: &DaemonStatus,
     generation: &str,
     basis: IndexFreshnessBasis,
+    mode: SearchMode,
+    semantic_backfilling: bool,
 ) -> IndexFreshness {
     let state = if status.generation.as_deref() != Some(generation) {
         IndexFreshnessState::Stale
@@ -842,6 +882,8 @@ fn response_freshness(
         IndexFreshnessState::Reconciling
     } else if status.dirty {
         IndexFreshnessState::Stale
+    } else if semantic_backfilling && matches!(mode, SearchMode::Semantic | SearchMode::Hybrid) {
+        IndexFreshnessState::Reconciling
     } else {
         IndexFreshnessState::Current
     };
@@ -902,16 +944,23 @@ fn map_core_error(error: kwiry_core::Error, profile: HostProfile) -> HttpError {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct VaultStatusNotes<'a> {
+    pub unavailable: &'a [String],
+    pub incomplete: &'a [String],
+    pub skipped_files: Option<&'a BTreeMap<String, usize>>,
+    pub ignore_rules: &'a [String],
+}
+
 pub(crate) fn status_from_manifest(
     config: &Config,
     manifest: &Manifest,
-    unavailable_vaults: &[String],
-    incomplete_vaults: &[String],
-    skipped_files: &BTreeMap<String, usize>,
+    notes: &VaultStatusNotes<'_>,
     generation: Option<String>,
 ) -> DaemonStatus {
-    let unavailable: std::collections::HashSet<_> = unavailable_vaults.iter().collect();
-    let incomplete: std::collections::HashSet<_> = incomplete_vaults.iter().collect();
+    let unavailable: std::collections::HashSet<_> = notes.unavailable.iter().collect();
+    let incomplete: std::collections::HashSet<_> = notes.incomplete.iter().collect();
+    let ignore_rules: std::collections::HashSet<_> = notes.ignore_rules.iter().collect();
     let mut by_vault: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for file in manifest.files.values() {
         by_vault.entry(&file.vault_id).or_default().push(file);
@@ -934,7 +983,11 @@ pub(crate) fn status_from_manifest(
                 last_sync: manifest.last_sync.clone(),
                 dirty: is_unavailable || is_incomplete,
                 warning_count: files.iter().filter(|file| file.warning.is_some()).count()
-                    + skipped_files.get(&vault.id).copied().unwrap_or(0),
+                    + notes
+                        .skipped_files
+                        .and_then(|map| map.get(&vault.id))
+                        .copied()
+                        .unwrap_or(0),
                 last_error: if is_unavailable {
                     Some("vault root is unavailable".to_owned())
                 } else if is_incomplete {
@@ -942,10 +995,11 @@ pub(crate) fn status_from_manifest(
                 } else {
                     None
                 },
+                ignore_rules: ignore_rules.contains(&vault.id),
             }
         })
         .collect();
-    let degraded = !unavailable_vaults.is_empty() || !incomplete_vaults.is_empty();
+    let degraded = !notes.unavailable.is_empty() || !notes.incomplete.is_empty();
     DaemonStatus {
         state: if degraded {
             DaemonState::Degraded
@@ -1693,33 +1747,107 @@ mod tests {
         status.generation = Some("generation-a".to_owned());
         status.dirty = false;
         assert_eq!(
-            response_freshness(&status, "generation-a", IndexFreshnessBasis::StrictHash)
-                .header_value(),
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Lexical,
+                false,
+            )
+            .header_value(),
             "current; basis=strict_hash"
         );
         assert_eq!(
-            response_freshness(&status, "generation-a", IndexFreshnessBasis::MetadataAudit)
-                .header_value(),
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::MetadataAudit,
+                SearchMode::Lexical,
+                false,
+            )
+            .header_value(),
             "current; basis=metadata_audit"
+        );
+        assert_eq!(
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Lexical,
+                true,
+            )
+            .header_value(),
+            "current; basis=strict_hash"
+        );
+        assert_eq!(
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Semantic,
+                true,
+            )
+            .header_value(),
+            "reconciling; basis=strict_hash"
+        );
+        assert_eq!(
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Hybrid,
+                true,
+            )
+            .header_value(),
+            "reconciling; basis=strict_hash"
         );
 
         status.rebuilding = true;
         status.dirty = true;
         assert_eq!(
-            response_freshness(&status, "generation-a", IndexFreshnessBasis::StrictHash)
-                .header_value(),
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Lexical,
+                false,
+            )
+            .header_value(),
             "reconciling; basis=strict_hash"
         );
 
         status.rebuilding = false;
         assert_eq!(
-            response_freshness(&status, "generation-a", IndexFreshnessBasis::StrictHash)
-                .header_value(),
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Lexical,
+                false,
+            )
+            .header_value(),
             "stale; basis=strict_hash"
         );
         assert_eq!(
-            response_freshness(&status, "generation-b", IndexFreshnessBasis::StrictHash)
-                .header_value(),
+            response_freshness(
+                &status,
+                "generation-a",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Semantic,
+                true,
+            )
+            .header_value(),
+            "stale; basis=strict_hash"
+        );
+        assert_eq!(
+            response_freshness(
+                &status,
+                "generation-b",
+                IndexFreshnessBasis::StrictHash,
+                SearchMode::Lexical,
+                false,
+            )
+            .header_value(),
             "stale; basis=strict_hash"
         );
     }
@@ -2476,5 +2604,379 @@ mod tests {
                 .expect("server task panicked");
             served.expect("server returned an I/O error during graceful shutdown");
         });
+    }
+
+    #[tokio::test]
+    async fn semantic_and_hybrid_report_reconciling_during_backfill_while_lexical_stays_current() {
+        let temporary = tempfile::tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "heliograph lantern").unwrap();
+        let config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "notes".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status_value = status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        );
+        let status = Arc::new(RwLock::new(status_value));
+        let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());
+        let app = build_router(
+            AppState {
+                live_gate: None,
+                profile: HostProfile::Desktop,
+                runtime: runtime.clone(),
+                status: status.clone(),
+                holder_gate: None,
+            },
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+
+        let resume_backfill = manager_handle.pause_for_test().await;
+        let store_path = data.join("semantic").join("semantic.db");
+        let loader = tokio::spawn(run_semantic_loader(
+            runtime.clone(),
+            status.clone(),
+            manager_handle.clone(),
+            move |runtime| {
+                let semantic = kwiry_core::SemanticRuntime::open(
+                    &store_path,
+                    Box::new(kwiry_core::HashEmbedder::new()),
+                )?;
+                runtime.install_semantic(Arc::new(semantic));
+                Ok(())
+            },
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while status.read().await.model.is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("semantic loader should publish model before backfill finishes");
+
+        let search_freshness = |app: Router, mode: &'static str| async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v0/search")
+                        .header("authorization", "Bearer secret")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "q": "heliograph",
+                                "mode": mode,
+                                "limit": 10
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "mode={mode}");
+            response
+                .headers()
+                .get(INDEX_FRESHNESS_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let semantic_during = search_freshness(app.clone(), "semantic").await;
+        let hybrid_during = search_freshness(app.clone(), "hybrid").await;
+        let lexical_during = search_freshness(app.clone(), "lexical").await;
+
+        let _ = resume_backfill.send(());
+        loader.await.unwrap();
+
+        assert_eq!(semantic_during, "reconciling; basis=strict_hash");
+        assert_eq!(hybrid_during, "reconciling; basis=strict_hash");
+        assert_eq!(lexical_during, "current; basis=strict_hash");
+
+        assert_eq!(
+            search_freshness(app.clone(), "semantic").await,
+            "current; basis=strict_hash"
+        );
+        assert_eq!(
+            search_freshness(app.clone(), "hybrid").await,
+            "current; basis=strict_hash"
+        );
+        assert_eq!(
+            search_freshness(app, "lexical").await,
+            "current; basis=strict_hash"
+        );
+        assert_eq!(
+            runtime
+                .search_semantic("heliograph", 10, &kwiry_core::SearchFilters::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        shutdown_manager(manager_handle, manager_task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn semantic_backfill_uses_current_config_instead_of_startup_config() {
+        let temporary = tempfile::tempdir().unwrap();
+        let vault_a = temporary.path().join("vault-a");
+        let vault_b = temporary.path().join("vault-b");
+        let data = temporary.path().join("data");
+        std::fs::create_dir(&vault_a).unwrap();
+        std::fs::create_dir(&vault_b).unwrap();
+        std::fs::write(vault_a.join("a.md"), "alphavaultterm").unwrap();
+        std::fs::write(vault_b.join("b.md"), "betavaultterm").unwrap();
+
+        let startup_config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "vault-a".into(),
+                path: vault_a.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        let updated_config = Config {
+            vaults: vec![
+                startup_config.vaults[0].clone(),
+                kwiry_core::VaultRegistration {
+                    snapshot_id: None,
+                    id: "vault-b".into(),
+                    path: vault_b,
+                    room: None,
+                },
+            ],
+            ..Config::default()
+        };
+
+        build_index(&startup_config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(startup_config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &startup_config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());
+
+        let (load_entered_tx, load_entered_rx) = std::sync::mpsc::channel();
+        let (load_resume_tx, load_resume_rx) = std::sync::mpsc::channel();
+        let store_path = data.join("semantic").join("semantic.db");
+        let loader = tokio::spawn(run_semantic_loader(
+            runtime.clone(),
+            status.clone(),
+            manager_handle.clone(),
+            move |runtime| {
+                let _ = load_entered_tx.send(());
+                let _ = load_resume_rx.recv();
+                let semantic = kwiry_core::SemanticRuntime::open(
+                    &store_path,
+                    Box::new(kwiry_core::HashEmbedder::new()),
+                )?;
+                runtime.install_semantic(Arc::new(semantic));
+                Ok(())
+            },
+        ));
+
+        tokio::task::spawn_blocking(move || {
+            load_entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("semantic loader should begin loading");
+        })
+        .await
+        .unwrap();
+
+        // Simulate a live config reload adding vault-b while the model loads.
+        manager_handle
+            .reconcile_scoped(updated_config, ReconcileScope::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime
+                .search_filtered("betavaultterm", 10, &kwiry_core::SearchFilters::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = load_resume_tx.send(());
+        loader.await.unwrap();
+
+        let filters = kwiry_core::SearchFilters::default();
+        assert_eq!(
+            runtime
+                .search_filtered("betavaultterm", 10, &filters)
+                .unwrap()
+                .len(),
+            1,
+            "vault added while model loaded must stay in the lexical index"
+        );
+        let semantic_hits = runtime
+            .search_semantic("betavaultterm", 10, &filters)
+            .unwrap();
+        assert!(
+            semantic_hits.iter().any(|hit| hit.vault_id == "vault-b"),
+            "vault added while model loaded must be embedded during backfill: {semantic_hits:?}"
+        );
+
+        shutdown_manager(manager_handle, manager_task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn semantic_backfilling_clears_on_later_full_pass_after_initial_catch_up_fails() {
+        let temporary = tempfile::tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        let data = temporary.path().join("data");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "recovery lantern").unwrap();
+        let config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "notes".into(),
+                path: vault,
+                room: None,
+            }],
+            ..Config::default()
+        };
+        build_index(&config, &data).unwrap();
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) = spawn_manager(manager, runtime.clone());
+        let app = build_router(
+            AppState {
+                live_gate: None,
+                profile: HostProfile::Desktop,
+                runtime: runtime.clone(),
+                status: status.clone(),
+                holder_gate: None,
+            },
+            AuthState::desktop("secret".to_owned()),
+            HostProfile::Desktop,
+        );
+
+        manager_handle.fail_next_reconcile_for_test().await;
+        let store_path = data.join("semantic").join("semantic.db");
+        run_semantic_loader(
+            runtime.clone(),
+            status.clone(),
+            manager_handle.clone(),
+            move |runtime| {
+                let semantic = kwiry_core::SemanticRuntime::open(
+                    &store_path,
+                    Box::new(kwiry_core::HashEmbedder::new()),
+                )?;
+                runtime.install_semantic(Arc::new(semantic));
+                Ok(())
+            },
+        )
+        .await;
+
+        let freshness = |app: Router, mode: &'static str| async move {
+            let response = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v0/search")
+                        .header("authorization", "Bearer secret")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({
+                                "q": "recovery",
+                                "mode": mode,
+                                "limit": 10
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "mode={mode}");
+            response
+                .headers()
+                .get(INDEX_FRESHNESS_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        assert!(runtime.semantic_backfilling());
+        assert_eq!(
+            freshness(app.clone(), "semantic").await,
+            "reconciling; basis=strict_hash"
+        );
+        assert_eq!(
+            freshness(app.clone(), "hybrid").await,
+            "reconciling; basis=strict_hash"
+        );
+        assert_eq!(
+            freshness(app.clone(), "lexical").await,
+            "current; basis=strict_hash"
+        );
+
+        // A path-scoped pass does not claim full semantic catch-up.
+        manager_handle
+            .reconcile_scoped(
+                config.clone(),
+                ReconcileScope::Paths(std::collections::BTreeSet::from([(
+                    "notes".into(),
+                    "note.md".into(),
+                )])),
+            )
+            .await
+            .unwrap();
+        assert!(runtime.semantic_backfilling());
+
+        // A later clean full pass catches up embeddings and clears the flag.
+        manager_handle
+            .reconcile_scoped(config, ReconcileScope::Full)
+            .await
+            .unwrap();
+        assert!(!runtime.semantic_backfilling());
+        assert_eq!(
+            freshness(app.clone(), "semantic").await,
+            "current; basis=strict_hash"
+        );
+        assert_eq!(freshness(app, "hybrid").await, "current; basis=strict_hash");
+        assert_eq!(
+            runtime
+                .search_semantic("recovery", 10, &kwiry_core::SearchFilters::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        shutdown_manager(manager_handle, manager_task)
+            .await
+            .unwrap();
     }
 }
