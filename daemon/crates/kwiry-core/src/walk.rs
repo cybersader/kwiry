@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder};
 
 use crate::format::SourceFormat;
@@ -27,6 +28,7 @@ pub(crate) struct EnumerationResult {
     pub excluded: BTreeSet<String>,
     pub directories: DirectoryEvidence,
     pub skipped_files: usize,
+    pub ignore_rules: bool,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +67,11 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
     let mut defective = false;
     let mut skipped_files = 0;
     let root = vault.path.clone();
+    let enclosing_git_root = root.ancestors().any(|dir| dir.join(".git").exists());
+    let mut global_git_ignore: Option<bool> = None;
+    let mut ignore_rules =
+        detect_ancestor_ignore_rules(&root, enclosing_git_root, &mut global_git_ignore);
+    let mut nested_git_roots: Vec<PathBuf> = Vec::new();
 
     let walker = WalkBuilder::new(&root)
         .hidden(true)
@@ -91,6 +98,30 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         let Some(file_type) = entry.file_type() else {
             continue;
         };
+        if file_type.is_dir() {
+            if !ignore_rules && entry.depth() > 0 {
+                let dir = entry.path();
+                if file_has_ignore_rules(&dir.join(".ignore")) {
+                    ignore_rules = true;
+                } else {
+                    let has_git = dir.join(".git").exists();
+                    let in_git = enclosing_git_root
+                        || has_git
+                        || nested_git_roots.iter().any(|root| dir.starts_with(root));
+                    if has_git {
+                        nested_git_roots.push(dir.to_path_buf());
+                    }
+                    if (in_git && file_has_ignore_rules(&dir.join(".gitignore")))
+                        || (has_git
+                            && (file_has_ignore_rules(&dir.join(".git/info/exclude"))
+                                || global_git_ignore_active(&mut global_git_ignore)))
+                    {
+                        ignore_rules = true;
+                    }
+                }
+            }
+            continue;
+        }
         if !file_type.is_file() || file_type.is_symlink() {
             continue;
         }
@@ -181,7 +212,51 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         excluded: BTreeSet::new(),
         directories: DirectoryEvidence::default(),
         skipped_files,
+        ignore_rules,
     }
+}
+
+fn detect_ancestor_ignore_rules(
+    root: &Path,
+    enclosing_git_root: bool,
+    global_git_ignore: &mut Option<bool>,
+) -> bool {
+    if root
+        .ancestors()
+        .any(|dir| file_has_ignore_rules(&dir.join(".ignore")))
+    {
+        return true;
+    }
+    if !enclosing_git_root {
+        return false;
+    }
+    for dir in root.ancestors() {
+        if file_has_ignore_rules(&dir.join(".gitignore")) {
+            return true;
+        }
+        if dir.join(".git").exists() {
+            if file_has_ignore_rules(&dir.join(".git/info/exclude")) {
+                return true;
+            }
+            break;
+        }
+    }
+    global_git_ignore_active(global_git_ignore)
+}
+
+fn file_has_ignore_rules(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let (matcher, _) = Gitignore::new(path);
+    matcher.num_ignores() > 0
+}
+
+fn global_git_ignore_active(cached: &mut Option<bool>) -> bool {
+    *cached.get_or_insert_with(|| {
+        let (matcher, _) = Gitignore::global();
+        matcher.num_ignores() > 0
+    })
 }
 
 fn classify_metadata_error(path: &Path, error: std::io::Error) -> Option<IngestWarning> {
@@ -344,5 +419,113 @@ mod tests {
 
         assert!(!result.warnings.is_empty());
         assert_eq!(result.completeness, EnumerationCompleteness::Defective);
+    }
+
+    fn discover_paths_and_ignore_flag(root: &Path) -> (Vec<String>, bool) {
+        let vault = VaultRegistration {
+            snapshot_id: None,
+            id: "fixture".into(),
+            path: root.to_path_buf(),
+            room: None,
+        };
+        let result = discover_vault(&vault);
+        let paths = result
+            .files
+            .into_iter()
+            .map(|file| file.relative_path)
+            .collect();
+        (paths, result.ignore_rules)
+    }
+
+    #[test]
+    fn gitignore_in_vault_and_parent_applies_inside_git_repo_and_stops_at_git_root() {
+        let temporary = tempdir().unwrap();
+        let outer = temporary.path();
+        let repo = outer.join("repo");
+        let vault = repo.join("vault");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(outer.join(".gitignore"), "above_root.md\n").unwrap();
+        fs::write(repo.join(".gitignore"), "from_parent.md\n").unwrap();
+        fs::write(vault.join(".gitignore"), "from_vault.md\n").unwrap();
+        for name in [
+            "keep.md",
+            "from_vault.md",
+            "from_parent.md",
+            "above_root.md",
+        ] {
+            fs::write(vault.join(name), name).unwrap();
+        }
+
+        let (paths, ignore_rules) = discover_paths_and_ignore_flag(&vault);
+        assert_eq!(paths, ["above_root.md", "keep.md"]);
+        assert!(ignore_rules);
+    }
+
+    #[test]
+    fn git_info_exclude_applies_inside_git_repo() {
+        let temporary = tempdir().unwrap();
+        let repo = temporary.path().join("repo");
+        let vault = repo.join("vault");
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(repo.join(".git/info/exclude"), "excluded.md\n").unwrap();
+        fs::write(vault.join("excluded.md"), "excluded").unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+
+        let (paths, ignore_rules) = discover_paths_and_ignore_flag(&vault);
+        assert_eq!(paths, ["keep.md"]);
+        assert!(ignore_rules);
+    }
+
+    #[test]
+    fn gitignore_does_not_apply_outside_git_repository() {
+        let temporary = tempdir().unwrap();
+        assert!(
+            !temporary
+                .path()
+                .ancestors()
+                .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists()),
+            "tempdir must sit outside any git repository for this proof"
+        );
+        let vault = temporary.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join(".gitignore"), "ignored.md\n").unwrap();
+        fs::write(vault.join("ignored.md"), "ignored").unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+
+        let (paths, ignore_rules) = discover_paths_and_ignore_flag(&vault);
+        assert_eq!(paths, ["ignored.md", "keep.md"]);
+        assert!(!ignore_rules);
+    }
+
+    #[test]
+    fn dot_ignore_applies_outside_git_repository_and_in_parent() {
+        let temporary = tempdir().unwrap();
+        let outer = temporary.path();
+        let vault = outer.join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(outer.join(".ignore"), "from_parent_ignore.md\n").unwrap();
+        fs::write(vault.join(".ignore"), "from_vault_ignore.md\n").unwrap();
+        for name in ["keep.md", "from_parent_ignore.md", "from_vault_ignore.md"] {
+            fs::write(vault.join(name), name).unwrap();
+        }
+
+        let (paths, ignore_rules) = discover_paths_and_ignore_flag(&vault);
+        assert_eq!(paths, ["keep.md"]);
+        assert!(ignore_rules);
+    }
+
+    #[test]
+    fn comment_only_ignore_file_does_not_report_active_ignore_rules() {
+        let temporary = tempdir().unwrap();
+        let vault = temporary.path().join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join(".ignore"), "# comment only\n\n!keep.md\n").unwrap();
+        fs::write(vault.join("keep.md"), "keep").unwrap();
+
+        let (paths, ignore_rules) = discover_paths_and_ignore_flag(&vault);
+        assert_eq!(paths, ["keep.md"]);
+        assert!(!ignore_rules);
     }
 }

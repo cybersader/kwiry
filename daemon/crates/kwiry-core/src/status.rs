@@ -103,6 +103,8 @@ pub struct VaultStatus {
     pub dirty: bool,
     pub warning_count: usize,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub ignore_rules: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

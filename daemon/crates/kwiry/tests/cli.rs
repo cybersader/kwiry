@@ -497,3 +497,73 @@ fn checkroom_and_selfcheck_report_the_same_engine() {
         other => panic!("unexpected commit {other}"),
     }
 }
+
+#[test]
+fn global_git_ignore_applies_inside_git_repo_and_not_outside() {
+    let temporary = tempdir().unwrap();
+    let fake_home = temporary.path().join("home");
+    let fake_xdg = temporary.path().join("xdg");
+    fs::create_dir_all(fake_xdg.join("git")).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::write(fake_xdg.join("git/ignore"), "globally_ignored.md\n").unwrap();
+
+    for (in_repo, expected_hits) in [(true, 0usize), (false, 1usize)] {
+        let case_dir = temporary
+            .path()
+            .join(if in_repo { "in-repo" } else { "plain" });
+        let vault = case_dir.join("vault");
+        let config = case_dir.join("config.toml");
+        let data = case_dir.join("data");
+        fs::create_dir_all(&vault).unwrap();
+        if in_repo {
+            fs::create_dir(vault.join(".git")).unwrap();
+        }
+        fs::write(vault.join("globally_ignored.md"), "globalignoretoken").unwrap();
+        fs::write(vault.join("keep.md"), "globalkeepword").unwrap();
+
+        cargo_bin_cmd!("kwiry")
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+                "vault",
+                "add",
+                "--id",
+                "notes",
+                "--path",
+                vault.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+
+        let index_output = cargo_bin_cmd!("kwiry")
+            .env("HOME", &fake_home)
+            .env("XDG_CONFIG_HOME", &fake_xdg)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+                "index",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let index_stdout = String::from_utf8_lossy(&index_output);
+        assert_eq!(
+            index_stdout.contains("ignore rules active"),
+            in_repo,
+            "in_repo={in_repo}: {index_stdout}"
+        );
+
+        let ignored = search_json(&config, &data, "globalignoretoken", None);
+        assert_eq!(ignored.len(), expected_hits, "in_repo={in_repo}");
+        let kept = search_json(&config, &data, "globalkeepword", None);
+        assert_eq!(kept.len(), 1, "in_repo={in_repo}");
+    }
+}

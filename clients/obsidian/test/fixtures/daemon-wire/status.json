@@ -101,6 +101,7 @@
       "chunks": 1,
       "dirty": false,
       "documents": 1,
+      "ignore_rules": false,
       "last_error": null,
       "last_sync": "2026-01-01T00:00:00Z",
       "room": null,

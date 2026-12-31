@@ -551,7 +551,7 @@ impl SemanticRuntime {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "internal-semantic-test"))]
 pub(crate) mod test_support {
     use super::*;
 
@@ -559,6 +559,12 @@ pub(crate) mod test_support {
     /// shared vocabulary produces nearby embeddings without ONNX.
     pub struct HashEmbedder {
         profile: EmbeddingProfile,
+    }
+
+    impl Default for HashEmbedder {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl HashEmbedder {

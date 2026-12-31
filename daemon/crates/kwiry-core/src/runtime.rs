@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::status::{IndexFreshness, IndexFreshnessState};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
@@ -87,6 +87,7 @@ impl GenerationSearchResult {
 pub struct SearchRuntime {
     active: Arc<ArcSwapOption<ActiveSearchIndex>>,
     semantic: Arc<ArcSwapOption<SemanticRuntime>>,
+    semantic_backfilling: Arc<AtomicBool>,
     freshness_basis: Arc<AtomicU8>,
     resource_freshness: Arc<Mutex<BTreeMap<ResourceKey, ResourceFreshness>>>,
     registered_resources: Arc<ArcSwapOption<BTreeSet<ResourceKey>>>,
@@ -103,6 +104,7 @@ impl SearchRuntime {
         Self {
             active: Arc::new(ArcSwapOption::empty()),
             semantic: Arc::new(ArcSwapOption::empty()),
+            semantic_backfilling: Arc::new(AtomicBool::new(false)),
             freshness_basis: Arc::new(AtomicU8::new(0)),
             resource_freshness: Arc::new(Mutex::new(BTreeMap::new())),
             registered_resources: Arc::new(ArcSwapOption::empty()),
@@ -634,6 +636,15 @@ impl SearchRuntime {
 
     pub fn install_semantic(&self, runtime: Arc<SemanticRuntime>) {
         self.semantic.store(Some(runtime));
+    }
+
+    pub fn set_semantic_backfilling(&self, backfilling: bool) {
+        self.semantic_backfilling
+            .store(backfilling, Ordering::Release);
+    }
+
+    pub fn semantic_backfilling(&self) -> bool {
+        self.semantic_backfilling.load(Ordering::Acquire)
     }
 }
 
@@ -1486,6 +1497,10 @@ impl DesktopIndexManager {
         let mut unavailable_vaults = Vec::new();
         let mut incomplete_vaults = Vec::new();
         let mut skipped_files = BTreeMap::new();
+        let mut ignore_rules_vaults = Vec::new();
+        // A model installed while this pass runs was not there to ask for
+        // missing vectors, so such a pass is no proof of a finished catch-up.
+        let semantic_from_start = self.runtime.semantic.load().is_some();
         let mut source_files_read = 0;
         let mut source_bytes_read = 0;
         let mut audited_sources = 0;
@@ -1571,6 +1586,9 @@ impl DesktopIndexManager {
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
             let mut vault_incomplete = discovery_incomplete;
             let mut vault_skipped = observed.enumeration.skipped_files;
+            if observed.enumeration.ignore_rules {
+                ignore_rules_vaults.push(vault.id.clone());
+            }
             warnings.extend(observed.enumeration.warnings);
             source_files_read += observed.source_files_read;
             source_bytes_read += observed.source_bytes_read;
@@ -1706,8 +1724,10 @@ impl DesktopIndexManager {
         // changes). Failures are warnings: lexical search must never degrade
         // because embedding or vector-store work failed.
         if let Some(semantic) = self.runtime.semantic.load_full() {
+            let mut semantic_failed = false;
             for (key, (hash, chunks)) in &semantic_sources {
                 if let Err(error) = semantic.embed_and_replace_source(key, hash, chunks) {
+                    semantic_failed = true;
                     warnings.push(IngestWarning {
                         path: PathBuf::from(key.clone()),
                         message: format!("semantic update failed; lexical unaffected: {error}"),
@@ -1720,6 +1740,7 @@ impl DesktopIndexManager {
                         continue;
                     }
                     if let Err(error) = semantic.delete_source(key) {
+                        semantic_failed = true;
                         warnings.push(IngestWarning {
                             path: PathBuf::from(key.clone()),
                             message: format!("semantic delete failed; lexical unaffected: {error}"),
@@ -1729,10 +1750,19 @@ impl DesktopIndexManager {
             }
             let keep: BTreeSet<String> = plan.next_manifest.files.keys().cloned().collect();
             if let Err(error) = semantic.retain_sources(&keep) {
+                semantic_failed = true;
                 warnings.push(IngestWarning {
                     path: PathBuf::from("semantic"),
                     message: format!("semantic cleanup failed; lexical unaffected: {error}"),
                 });
+            }
+            if matches!(scope, ReconcileScope::Full)
+                && semantic_from_start
+                && !semantic_failed
+                && unavailable_vaults.is_empty()
+                && incomplete_vaults.is_empty()
+            {
+                self.runtime.set_semantic_backfilling(false);
             }
         }
 
@@ -1765,6 +1795,7 @@ impl DesktopIndexManager {
             unavailable_vaults,
             incomplete_vaults,
             skipped_files,
+            ignore_rules_vaults,
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2494,6 +2525,7 @@ impl OpenClastIndexManager {
             unavailable_vaults,
             incomplete_vaults: Vec::new(),
             skipped_files: BTreeMap::new(),
+            ignore_rules_vaults: Vec::new(),
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
         })
@@ -2795,6 +2827,7 @@ pub struct ReconcileReport {
     pub unavailable_vaults: Vec<String>,
     pub incomplete_vaults: Vec<String>,
     pub skipped_files: BTreeMap<String, usize>,
+    pub ignore_rules_vaults: Vec<String>,
     pub generation: Option<String>,
     pub manifest: Manifest,
 }
