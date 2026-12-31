@@ -393,6 +393,31 @@
   overflow-wrap: anywhere;
 }
 
+.kwiry-host-search-retry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-4-2);
+  margin-block-start: var(--size-4-3);
+}
+
+.kwiry-host-search-retry p {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: var(--font-ui-small);
+}
+
+.kwiry-host-search-retry button {
+  max-inline-size: 100%;
+  height: auto;
+  min-block-size: var(--input-height);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.is-phone .kwiry-host-search-retry button {
+  min-block-size: 44px;
+}
+
 .kwiry-host-search-results {
   margin-block: var(--size-4-1) var(--size-4-3);
   padding: 0;
@@ -458,6 +483,7 @@
 @media (pointer: coarse) {
   .kwiry-host-search input,
   .kwiry-host-search-form button,
+  .kwiry-host-search-retry button,
   .kwiry-host-search-page > button {
     min-block-size: 44px;
   }
