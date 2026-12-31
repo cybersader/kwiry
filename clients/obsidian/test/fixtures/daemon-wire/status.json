@@ -1,0 +1,112 @@
+{
+  "chunking_version": 2,
+  "chunks": 1,
+  "dirty": false,
+  "documents": 1,
+  "extraction_policy": {
+    "base": "portable",
+    "canvas": "portable",
+    "docx": "portable",
+    "excalidraw": "portable",
+    "excel": "portable",
+    "html": "portable",
+    "markdown": "portable",
+    "pdf": "portable",
+    "text": "portable"
+  },
+  "extraction_policy_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+  "format_identities": {
+    "base": "0000000000000000000000000000000000000000000000000000000000000000",
+    "canvas": "0000000000000000000000000000000000000000000000000000000000000000",
+    "docx": "0000000000000000000000000000000000000000000000000000000000000000",
+    "excalidraw": "0000000000000000000000000000000000000000000000000000000000000000",
+    "excel": "0000000000000000000000000000000000000000000000000000000000000000",
+    "html": "0000000000000000000000000000000000000000000000000000000000000000",
+    "markdown": "0000000000000000000000000000000000000000000000000000000000000000",
+    "pdf": "0000000000000000000000000000000000000000000000000000000000000000",
+    "text": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "generation": "0000000000000000-00000000",
+  "last_sync": "2026-01-01T00:00:00Z",
+  "model": null,
+  "rebuilding": false,
+  "source_format_counts": {
+    "base": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "canvas": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "docx": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "excalidraw": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "excel": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "html": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "markdown": {
+      "indexed-complete": 1,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "pdf": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    },
+    "text": {
+      "indexed-complete": 0,
+      "indexed-partial": 0,
+      "quarantined": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0
+    }
+  },
+  "state": "ready",
+  "vaults": [
+    {
+      "chunks": 1,
+      "dirty": false,
+      "documents": 1,
+      "last_error": null,
+      "last_sync": "2026-01-01T00:00:00Z",
+      "room": null,
+      "vault_id": "notes",
+      "warning_count": 0
+    }
+  ],
+  "version": "0.1.0"
+}
