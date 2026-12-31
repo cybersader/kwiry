@@ -13,6 +13,7 @@ import {
   hostInvalidationMessage,
   hostSearchFailure,
   hostSearchPageStatus,
+  hostSearchRetryStatus,
   hostSearchSituationMessage,
   type HostSearchFailure,
   type HostSearchPage,
@@ -209,8 +210,9 @@ export class HostSearchModal extends Modal {
     }
   }
 
-  private offerRetry(query: string): void {
-    if (!this.view) return;
+  /** Returns whether any word was offered. */
+  private offerRetry(query: string): boolean {
+    if (!this.view) return false;
     const { form, input, status, retry } = this.view;
     const revision = this.renderRevision;
     // Compare without case, but display and resubmit the original spelling.
@@ -222,7 +224,7 @@ export class HostSearchModal extends Modal {
       if (!choices.has(id)) choices.set(id, word);
       if (choices.size === 8) break;
     }
-    if (choices.size < 2) return;
+    if (choices.size < 2) return false;
     retry.hidden = false;
     retry.createEl("p", { text: "Try again without:" });
     for (const [id, word] of choices) {
@@ -237,6 +239,7 @@ export class HostSearchModal extends Modal {
         status.focus();
       });
     }
+    return true;
   }
 
   /// Up and Down move between the field, the page buttons and Next page. Enter then
@@ -265,10 +268,9 @@ export class HostSearchModal extends Modal {
       if (!this.interaction.isCurrent(epoch)) return;
       this.draw(page);
       // Only a fresh response qualifies, never a redraw after a note or a cursor expired.
-      if (continuation === undefined && page.ready && page.rows.length === 0 && page.continuation === null) {
-        this.offerRetry(query);
-      }
-      this.setStatus(page.status, continuation !== undefined);
+      const offered = continuation === undefined && page.ready && page.rows.length === 0
+        && page.continuation === null && this.offerRetry(query);
+      this.setStatus(offered ? hostSearchRetryStatus(page.status) : page.status, continuation !== undefined);
     } catch (error) {
       // A refused first search leaves the focus alone, so the words can be corrected at once.
       if (this.interaction.isCurrent(epoch)) this.showFailure(hostSearchFailure(error), undefined, continuation !== undefined);

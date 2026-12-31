@@ -30,6 +30,9 @@ export const HOST_SEARCH_NO_ACCESS = "You do not have access to search here.";
 /** Also says which kind of search this is: words, looked up by the workspace, perhaps in one folder only. */
 export const HOST_SEARCH_IDLE =
   "Type one or more words, then choose Search. Your workspace looks for those words in your notes, but may not search every folder.";
+const HOST_SEARCH_NOTHING_HINT = "Check the spelling, or try fewer or different words.";
+/** Replaces the hint above while the buttons for leaving out a word are shown. */
+const HOST_SEARCH_RETRY_HINT = "Check the spelling, or leave out a word below.";
 export const HOST_SEARCH_UNAVAILABLE = "Search is not available right now. Try again in a moment.";
 export const HOST_SEARCH_EXPIRED = "These results expired. Search again.";
 export const HOST_SEARCH_WITHDRAWN = "Search is no longer available here.";
@@ -53,7 +56,12 @@ export function hostSearchPageStatus(
   const nothing = folder ? "No notes in this folder matched your search." : "This search found no notes.";
   if (continuation !== null) return `${nothing} Choose Next page to keep looking.`;
   if (later) return `${nothing} There are no more pages.`;
-  return `${nothing} Other folders may not have been searched. Check the spelling, or try fewer or different words.`;
+  return `${nothing} Other folders may not have been searched. ${HOST_SEARCH_NOTHING_HINT}`;
+}
+
+/// The same message, pointing to the buttons that leave out a word.
+export function hostSearchRetryStatus(status: string): string {
+  return status.replace(HOST_SEARCH_NOTHING_HINT, HOST_SEARCH_RETRY_HINT);
 }
 
 /// A host may name no folder, or name it with nothing readable.

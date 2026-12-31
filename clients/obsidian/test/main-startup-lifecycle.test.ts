@@ -1038,7 +1038,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
   });
 
   it.each([
-    [[page({ items: [] })], "No notes in this folder matched your search. Other folders may not have been searched. Check the spelling, or try fewer or different words."],
+    [[page({ items: [] })], "No notes in this folder matched your search. Other folders may not have been searched. Check the spelling, or leave out a word below."],
     [[page({ items: [], next: CURSOR }), page({ items: [] })], "No notes in this folder matched your search. There are no more pages."],
     [[page(), page({ items: [HIT, hitTwin] })], "Showing 2 results from one folder."],
   ])("says what the last page amounts to and names its folder, even when it is empty (%#)", async (pages, message) => {
@@ -1058,7 +1058,7 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
 
   it.each([
     [[HIT], "Showing 1 result."],
-    [[], "This search found no notes. Other folders may not have been searched. Check the spelling, or try fewer or different words."],
+    [[], "This search found no notes. Other folders may not have been searched. Check the spelling, or leave out a word below."],
   ])("uses neutral wording when the host gives its folder no readable name (%#)", async (items, message) => {
     const host = scriptedHost();
     host.search.mockResolvedValueOnce(page({ room: { ref: "room-blank", label: " " }, items }));
@@ -1173,6 +1173,8 @@ describe("KwiryPlugin startup lifecycle wiring", () => {
     expect(status.focused).toBe(2);
     expect(input.value).toBe("قارب");
     expect(contentEl.text).not.toContain("Try again without:");
+    // Without the buttons, the message must not point to them.
+    expect(status.textContent).toContain("Check the spelling, or try fewer or different words.");
     expect(host.search.mock.calls.map(([request]) => request)).toEqual([
       { query }, { query: "Café قارب" }, { query: "قارب" },
     ]);
