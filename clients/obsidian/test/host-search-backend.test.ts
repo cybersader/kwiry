@@ -81,7 +81,7 @@ describe("search v1 lookup", () => {
     });
     const host = session(implementation);
     await expect(host.page("mauve lynx", signal)).resolves.toEqual({
-      roomLabel: null, rows: [], continuation: null, status: "Search is still getting ready. Try again soon.", notice: NOTICE,
+      ready: false, roomLabel: null, rows: [], continuation: null, status: "Search is still getting ready. Try again soon.", notice: NOTICE,
     });
     await expect(host.open("opaque-lynx", signal)).resolves.toBeUndefined();
   });
@@ -121,7 +121,7 @@ describe("search v1 lookup", () => {
     page.mockResolvedValueOnce(accessor(boundary));
     const snapshot = await session().page("lime sparrow", new AbortController().signal);
     expect({ snapshot, repeatedReads: secondRead.mock.calls.length }).toEqual({
-      snapshot: { roomLabel: "Lime", rows: [{ noteRef: "opaque-sparrow", path: "Lime/Sparrow.md", title: "Sparrow",
+      snapshot: { ready: true, roomLabel: "Lime", rows: [{ noteRef: "opaque-sparrow", path: "Lime/Sparrow.md", title: "Sparrow",
         excerpt: "a **literal** leaf" }], continuation: "opaque-next", status: "Showing 1 result from one folder.", notice: NOTICE },
       repeatedReads: 0,
     });
