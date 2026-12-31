@@ -742,6 +742,8 @@ async fn reconcile_and_update(
                 config,
                 &report.manifest,
                 &report.unavailable_vaults,
+                &report.incomplete_vaults,
+                &report.skipped_files,
                 report.generation,
             );
             if force_degraded {

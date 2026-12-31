@@ -1416,17 +1416,223 @@ fn vault_add(config: &Path, data: &Path, id: &str, vault: &Path) {
 }
 
 fn search(address: &str, token: &str, query: &str) -> Vec<kwiry_core::SearchHit> {
+    search_with_freshness(address, token, query).0
+}
+
+fn search_with_freshness(
+    address: &str,
+    token: &str,
+    query: &str,
+) -> (Vec<kwiry_core::SearchHit>, String) {
     let body = serde_json::json!({
         "q": query,
         "mode": "lexical",
         "limit": 20
     })
     .to_string();
-    let (status, response) = request(address, token, "POST", "/v0/search", Some(&body));
+    let (status, response, headers) =
+        request_with_headers(address, token, "POST", "/v0/search", Some(&body));
     assert_eq!(status, 200, "{response}");
-    serde_json::from_str::<ApiSearchResponse>(&response)
+    let freshness = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-kwiry-index-freshness")
+                .then(|| {
+                    value
+                        .split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned()
+                })
+        })
+        .unwrap_or_default();
+    (
+        serde_json::from_str::<ApiSearchResponse>(&response)
+            .unwrap()
+            .hits,
+        freshness,
+    )
+}
+
+#[test]
+fn desktop_daemon_renames_and_deletes_beside_oversized_file_as_current_with_warning() {
+    let temporary = tempdir().unwrap();
+    let config = temporary.path().join("config.toml");
+    let data = temporary.path().join("data");
+    let vault = temporary.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    fs::write(
+        vault.join("old plan.md"),
+        "The heliograph plan from spring.",
+    )
+    .unwrap();
+    fs::write(vault.join("keeper.md"), "A note about lanterns.").unwrap();
+
+    vault_add(&config, &data, "notes", &vault);
+    let daemon = Daemon::start(&config, &data);
+    let token = fs::read_to_string(config.with_extension("token"))
         .unwrap()
-        .hits
+        .trim()
+        .to_owned();
+    wait_for(|| status(&daemon.address, &token).state == DaemonState::Ready);
+
+    fs::File::create(vault.join("scan.pdf"))
+        .unwrap()
+        .set_len(kwiry_core::MAX_FILE_BYTES + 1)
+        .unwrap();
+    fs::rename(vault.join("old plan.md"), vault.join("new plan.md")).unwrap();
+    wait_for(|| {
+        let (hits, freshness) = search_with_freshness(&daemon.address, &token, "heliograph");
+        let current = status(&daemon.address, &token);
+        hits.len() == 1
+            && hits[0].path == "new plan.md"
+            && freshness == "current"
+            && current.state == DaemonState::Ready
+            && !current.dirty
+            && current.vaults.len() == 1
+            && !current.vaults[0].dirty
+            && current.vaults[0].last_error.is_none()
+            && current.vaults[0].warning_count == 1
+    });
+
+    fs::remove_file(vault.join("new plan.md")).unwrap();
+    wait_for(|| {
+        let (hits, freshness) = search_with_freshness(&daemon.address, &token, "heliograph");
+        let current = status(&daemon.address, &token);
+        hits.is_empty()
+            && freshness == "current"
+            && current.state == DaemonState::Ready
+            && !current.dirty
+            && current.vaults[0].warning_count == 1
+    });
+    daemon.stop();
+}
+
+#[test]
+fn desktop_daemon_marks_unreadable_folder_stale_and_recovers_to_current() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+    let temporary = tempdir().unwrap();
+    let config = temporary.path().join("config.toml");
+    let data = temporary.path().join("data");
+    let vault = temporary.path().join("vault");
+    let folder = vault.join("private_drawer");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("drawer_note.md"), "unreadablefolderterm").unwrap();
+    fs::write(vault.join("keeper.md"), "keeperfolderterm").unwrap();
+
+    vault_add(&config, &data, "notes", &vault);
+    let daemon = Daemon::start(&config, &data);
+    let token = fs::read_to_string(config.with_extension("token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    wait_for(|| {
+        let (hits, freshness) =
+            search_with_freshness(&daemon.address, &token, "unreadablefolderterm");
+        status(&daemon.address, &token).state == DaemonState::Ready
+            && hits.len() == 1
+            && freshness == "current"
+    });
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+    let restore = RestoreMode(folder.clone(), 0o755);
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+
+    wait_for(|| status(&daemon.address, &token).state == DaemonState::Degraded);
+    let degraded = status(&daemon.address, &token);
+    assert!(degraded.dirty);
+    assert!(degraded.vaults[0].dirty);
+    let last_error = degraded.vaults[0].last_error.as_deref().unwrap_or_default();
+    assert!(!last_error.is_empty());
+    assert!(!last_error.contains("private_drawer"), "{last_error}");
+    assert!(!last_error.contains("drawer_note.md"), "{last_error}");
+    let (stale_hits, stale_freshness) =
+        search_with_freshness(&daemon.address, &token, "unreadablefolderterm");
+    assert_eq!(stale_hits.len(), 1);
+    assert_eq!(stale_hits[0].path, "private_drawer/drawer_note.md");
+    assert_eq!(stale_freshness, "stale");
+
+    drop(restore);
+    wait_for(|| {
+        let current = status(&daemon.address, &token);
+        let (hits, freshness) =
+            search_with_freshness(&daemon.address, &token, "unreadablefolderterm");
+        current.state == DaemonState::Ready
+            && !current.dirty
+            && !current.vaults[0].dirty
+            && current.vaults[0].last_error.is_none()
+            && hits.len() == 1
+            && freshness == "current"
+    });
+    daemon.stop();
+}
+
+#[test]
+fn desktop_daemon_marks_transient_read_error_stale_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+    let temporary = tempdir().unwrap();
+    let config = temporary.path().join("config.toml");
+    let data = temporary.path().join("data");
+    let vault = temporary.path().join("vault");
+    fs::create_dir(&vault).unwrap();
+    let note = vault.join("locked_note.md");
+    fs::write(&note, "transienthttptoken").unwrap();
+
+    vault_add(&config, &data, "notes", &vault);
+    let daemon = Daemon::start(&config, &data);
+    let token = fs::read_to_string(config.with_extension("token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    wait_for(|| status(&daemon.address, &token).state == DaemonState::Ready);
+
+    struct RestoreMode(PathBuf, u32);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+    let restore = RestoreMode(note.clone(), 0o600);
+    fs::set_permissions(&note, fs::Permissions::from_mode(0o000)).unwrap();
+
+    wait_for(|| status(&daemon.address, &token).state == DaemonState::Degraded);
+    let degraded = status(&daemon.address, &token);
+    assert!(degraded.dirty);
+    assert!(degraded.vaults[0].dirty);
+    let last_error = degraded.vaults[0].last_error.as_deref().unwrap_or_default();
+    assert!(!last_error.is_empty());
+    assert!(!last_error.contains("locked_note"), "{last_error}");
+    let (hits, freshness) = search_with_freshness(&daemon.address, &token, "transienthttptoken");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(freshness, "stale");
+
+    drop(restore);
+    wait_for(|| {
+        let current = status(&daemon.address, &token);
+        let (hits, freshness) =
+            search_with_freshness(&daemon.address, &token, "transienthttptoken");
+        current.state == DaemonState::Ready
+            && !current.dirty
+            && current.vaults[0].last_error.is_none()
+            && hits.len() == 1
+            && freshness == "current"
+    });
+    daemon.stop();
 }
 
 fn status(address: &str, token: &str) -> DaemonStatus {

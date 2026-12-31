@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildProbe, verifyPinnedArtifact } from '../esbuild.config.mjs';
@@ -11,12 +12,18 @@ const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const repositoryRoot = resolve(root, '..', '..');
 
 function runVitest() {
-  const stdout = execFileSync(
-    process.execPath,
-    [resolve(root, 'node_modules/vitest/vitest.mjs'), 'run', '--root', root, '--reporter=json'],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-  );
-  return JSON.parse(stdout);
+  const reportDir = mkdtempSync(join(tmpdir(), 'kwiry-fts5-probe-evidence-'));
+  const reportFile = join(reportDir, 'vitest-report.json');
+  try {
+    execFileSync(
+      process.execPath,
+      [resolve(root, 'node_modules/vitest/vitest.mjs'), 'run', '--root', root, '--reporter=json', '--outputFile', reportFile],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    return JSON.parse(readFileSync(reportFile, 'utf8'));
+  } finally {
+    rmSync(reportDir, { recursive: true, force: true });
+  }
 }
 
 async function collect() {

@@ -5005,13 +5005,11 @@ mod tests {
     /// term among the globally first `limit` can be preceded within any one
     /// segment only by terms that also precede it globally.
     ///
-    /// Mutation check: restore the shared `examined_terms` counter and this
-    /// fails. Both indexes still reach the cap, but on different terms — the
-    /// rebuild returns `crowdedprefix00` and then `03`..`17`, having spent two
-    /// of its sixteen visits re-reading `01` and `02` out of a second prefix
-    /// field, while the incremental index returns `00`..`15`. Neither is the
-    /// vault's answer to the query; they are two readings of its segment
-    /// layout.
+    /// Mutation check: count `taken` once for all segments and this fails. The
+    /// incremental index then spends the whole window on one half of the words.
+    ///
+    /// The layouts are made here, because how many segments one build writes
+    /// depends on thread timing.
     #[test]
     fn prefix_expansion_depends_on_the_vocabulary_not_on_the_segment_layout() {
         let temporary = tempdir().unwrap();
@@ -5019,16 +5017,27 @@ mod tests {
         let incremental = temporary.path().join("incremental");
         let rebuilt = temporary.path().join("rebuilt");
         fs::create_dir(&vault).unwrap();
-        let write = |count: usize| {
-            for index in 0..count {
+        // Each half alone holds more words than one window takes.
+        const WORDS: usize = 2 * (crate::query::MAX_PREFIX_EXPANSION_SCAN + 44);
+        let write = |first: usize| {
+            for index in (first..WORDS).step_by(2) {
                 fs::write(
-                    vault.join(format!("crowded-{index:02}.md")),
-                    format!("crowdedprefix{index:02}"),
+                    vault.join(format!("crowded-{index:03}.md")),
+                    format!("crowdedprefix{index:03}"),
                 )
                 .unwrap();
             }
         };
-        write(10);
+        let merge_to_one_segment = |data: &Path| {
+            let (index, _) = open_index(data).unwrap();
+            let segments = index.searchable_segment_ids().unwrap();
+            let mut writer = crate::index::index_writer(&index).unwrap();
+            if segments.len() > 1 {
+                writer.merge(&segments).wait().unwrap();
+            }
+            writer.wait_merging_threads().unwrap();
+        };
+        write(0);
         let config = Config {
             vaults: vec![VaultRegistration {
                 snapshot_id: None,
@@ -5039,20 +5048,19 @@ mod tests {
             ..Config::default()
         };
 
-        // Four publications, so the live vocabulary ends up spread over
-        // several segments instead of arriving in one.
+        // The even words in one segment, then the odd words in others.
         build_index(&config, &incremental).unwrap();
+        merge_to_one_segment(&incremental);
         let runtime = crate::runtime::SearchRuntime::new();
         let mut manager =
             crate::runtime::IndexManager::open(config.clone(), &incremental, runtime.clone())
                 .unwrap();
-        for count in [20, 30, 40] {
-            write(count);
-            manager.reconcile(config.clone()).unwrap();
-        }
+        write(1);
+        manager.reconcile(config.clone()).unwrap();
         manager.shutdown().unwrap();
 
         build_index(&config, &rebuilt).unwrap();
+        merge_to_one_segment(&rebuilt);
 
         let expansions_for = |data: &Path| {
             let (index, fields) = open_index(data).unwrap();
