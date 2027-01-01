@@ -147,6 +147,12 @@ kwiry search "query"
 kwiry search "query" --json
 ```
 
+#### Searching one part of a note
+
+Start a lexical search with `in:` and a field to look only there, for example `in:title quarterly plan`. The fields are `name`, `filename`, `title`, `alias`, `heading`, `tag` and `body`.
+
+`in:body` searches the whole text of a section, and in Markdown and HTML that text includes the heading. So it also finds words that are only in a heading. See [#207](https://github.com/cybersader/kwiry/issues/207).
+
 ## Data layout
 
 `--data-dir` is now a data root:
