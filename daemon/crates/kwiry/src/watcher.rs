@@ -92,6 +92,8 @@ struct WatcherContext {
     live_gate: Option<Arc<ConfigGate>>,
     #[cfg(test)]
     safety_ticks: Option<mpsc::Receiver<()>>,
+    #[cfg(test)]
+    before_reconcile: Option<Box<dyn FnMut() + Send>>,
     initial_check: Option<(bool, bool)>, // config watch armed, bootstrap config still current
     armed: Option<oneshot::Sender<bool>>,
     paths: Paths,
@@ -444,6 +446,8 @@ fn spawn_native_watcher(
             live_gate,
             #[cfg(test)]
             safety_ticks,
+            #[cfg(test)]
+            before_reconcile: None,
             initial_check,
             armed: Some(armed_tx),
             paths,
@@ -481,6 +485,7 @@ pub(crate) fn spawn_watcher_with_test_ticks(
         WatcherContext {
             live_gate: Some(gate),
             safety_ticks: Some(safety_ticks),
+            before_reconcile: None,
             initial_check: Some(initial_check),
             armed: None,
             paths,
@@ -510,6 +515,8 @@ async fn run_watcher<W: Watcher + Send + 'static>(
         live_gate,
         #[cfg(test)]
         mut safety_ticks,
+        #[cfg(test)]
+        mut before_reconcile,
         initial_check,
         armed,
         paths,
@@ -679,6 +686,10 @@ async fn run_watcher<W: Watcher + Send + 'static>(
                     config_dirty = false;
                     first_dirty = None;
                     last_dirty = None;
+                    #[cfg(test)]
+                    if let Some(hook) = &mut before_reconcile {
+                        hook();
+                    }
                     let outcome = reconcile_and_update(
                         &manager,
                         &config,
@@ -738,6 +749,10 @@ async fn run_watcher<W: Watcher + Send + 'static>(
                 let sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
                 unwatched_roots = sync.unwatched_existing;
                 rewatch_requeued = false;
+                #[cfg(test)]
+                if let Some(hook) = &mut before_reconcile {
+                    hook();
+                }
                 let outcome = reconcile_and_update(
                     &manager,
                     &config,
@@ -1020,6 +1035,7 @@ mod tests {
             WatcherContext {
                 live_gate: Some(gate.clone()),
                 safety_ticks: None,
+                before_reconcile: None,
                 initial_check: Some(check),
                 armed: None,
                 paths: paths.clone(),
@@ -1712,6 +1728,7 @@ mod tests {
             WatcherContext {
                 live_gate: None,
                 safety_ticks: Some(safety_ticks),
+                before_reconcile: None,
                 initial_check: None,
                 armed: Some(armed_tx),
                 paths,
@@ -1806,6 +1823,34 @@ mod tests {
             vault_root: Some(vault.clone()),
             ..RecordingWatcher::default()
         };
+        let replace_vault = {
+            let flap_vault = vault.clone();
+            let flap_scratch = scratch.clone();
+            let mut n = 0usize;
+            move || {
+                let old = flap_scratch.join(format!("old-{n}"));
+                let next = flap_scratch.join(format!("next-{n}"));
+                n += 1;
+                std::fs::create_dir(&next).unwrap();
+                std::fs::write(next.join("note.md"), format!("# Flap {n}\n")).unwrap();
+                std::fs::rename(&flap_vault, &old).unwrap();
+                std::fs::rename(&next, &flap_vault).unwrap();
+                std::fs::remove_dir_all(&old).unwrap();
+            }
+        };
+        let initial_replace = {
+            let flap_vault = vault.clone();
+            let flap_scratch = scratch.clone();
+            move || {
+                let old = flap_scratch.join("old-init");
+                let next = flap_scratch.join("next-init");
+                std::fs::create_dir(&next).unwrap();
+                std::fs::write(next.join("note.md"), "# Flap init\n").unwrap();
+                std::fs::rename(&flap_vault, &old).unwrap();
+                std::fs::rename(&next, &flap_vault).unwrap();
+                std::fs::remove_dir_all(&old).unwrap();
+            }
+        };
         let task = tokio::spawn(run_watcher(
             watcher,
             events_rx,
@@ -1814,6 +1859,7 @@ mod tests {
             WatcherContext {
                 live_gate: None,
                 safety_ticks: Some(safety_ticks),
+                before_reconcile: Some(Box::new(replace_vault)),
                 initial_check: None,
                 armed: Some(armed_tx),
                 paths,
@@ -1825,38 +1871,19 @@ mod tests {
         assert!(!armed_rx.await.unwrap());
         let before = attempts.load(Ordering::Relaxed);
 
-        // Continuously replace the vault directory with a fresh inode every 60 ms
-        // so roots_need_rewatch stays true after every pass.
-        let stop_flap = Arc::new(AtomicBool::new(false));
-        let stop_flap_bg = stop_flap.clone();
-        let flap_vault = vault.clone();
-        let flap_scratch = scratch.clone();
-        let flapper = tokio::spawn(async move {
-            let mut n = 0usize;
-            while !stop_flap_bg.load(Ordering::Relaxed) {
-                let old = flap_scratch.join(format!("old-{n}"));
-                let next = flap_scratch.join(format!("next-{n}"));
-                n += 1;
-                let _ = std::fs::create_dir(&next);
-                let _ = std::fs::write(next.join("note.md"), format!("# Flap {n}\n"));
-                if std::fs::rename(&flap_vault, &old).is_ok() {
-                    let _ = std::fs::rename(&next, &flap_vault);
-                    let _ = std::fs::remove_dir_all(&old);
-                }
-                tokio::time::sleep(Duration::from_millis(60)).await;
-            }
-        });
+        // Replace the vault before the safety tick so it must re-watch, and the
+        // before_reconcile hook replaces it again on every pass so roots_need_rewatch
+        // deterministically stays true after each pass without timing races.
+        initial_replace();
 
         // One safety tick may trigger at most 1 quick rewatch pass (2 passes total), not a loop.
         ticks_tx.send(()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
-        stop_flap.store(true, Ordering::Relaxed);
-        flapper.await.unwrap();
 
         let delta = attempts.load(Ordering::Relaxed) - before;
-        assert!(
-            (1..=2).contains(&delta),
-            "flapping folder must cap at 1 safety pass + at most 1 quick rewatch pass, got {delta}"
+        assert_eq!(
+            delta, 2,
+            "flapping folder must cap at 1 safety pass + 1 quick rewatch pass, got {delta}"
         );
         let st = status.read().await.clone();
         assert_eq!(st.state, DaemonState::Degraded);
