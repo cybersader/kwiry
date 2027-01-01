@@ -24,7 +24,7 @@ import {
   InPluginWorkerSession,
   createBrowserWorkerSession,
 } from "../worker/session";
-import type { SourceFormat } from "../worker/protocol";
+import type { SourceFormat, SourceFormatCounts } from "../worker/protocol";
 import {
   InPluginIndexController,
   type VaultActivityReport,
@@ -537,8 +537,12 @@ function mapControllerStatus(
     zeroChunkSources: status.zeroChunkSources,
     sourceFormatCounts: status.sourceFormatCounts,
     ...(enabledSourceFormats === null ? {} : { enabledSourceFormats: [...enabledSourceFormats] }),
-    quarantinedSources: status.quarantinedSources,
-    unreadableSources: status.unreadableSources,
+    quarantinedSources: Math.max(
+      status.quarantinedSources,
+      sumCoverageCount(status.sourceFormatCounts, "quarantined"),
+    ),
+    unreadableSources: status.unreadableSources
+      + sumCoverageCount(status.sourceFormatCounts, "unreadable"),
     ...((status.unreadableSourceCauses?.length ?? 0) === 0
       ? {}
       : { unreadableSourceCauses: status.unreadableSourceCauses!.map((entry) => ({ ...entry })) }),
@@ -548,6 +552,13 @@ function mapControllerStatus(
     ...(progress ? { progress } : {}),
     ...(issue ? { issue } : {}),
   };
+}
+
+function sumCoverageCount(
+  counts: SourceFormatCounts,
+  coverage: "unreadable" | "quarantined",
+): number {
+  return Object.values(counts).reduce((total, bucket) => total + bucket[coverage], 0);
 }
 
 function controllerIssue(

@@ -6,8 +6,11 @@ use std::time::UNIX_EPOCH;
 use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder};
 
+use crate::extract::ExtractionCoverage;
 use crate::format::SourceFormat;
-use crate::model::{DiscoveredFile, IngestWarning, MAX_FILE_BYTES, VaultRegistration};
+use crate::model::{
+    DiscoveredFile, IngestWarning, MAX_FILE_BYTES, SourceFormatCounts, VaultRegistration,
+};
 use crate::reconcile::EnumerationCompleteness;
 
 const SKIPPED_DIRECTORIES: &[&str] = &[
@@ -28,6 +31,7 @@ pub(crate) struct EnumerationResult {
     pub excluded: BTreeSet<String>,
     pub directories: DirectoryEvidence,
     pub skipped_files: usize,
+    pub skipped_counts: SourceFormatCounts,
     pub ignore_rules: bool,
 }
 
@@ -66,6 +70,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
     let mut warnings = Vec::new();
     let mut defective = false;
     let mut skipped_files = 0;
+    let mut skipped_counts = SourceFormatCounts::default();
     let root = vault.path.clone();
     let enclosing_git_root = root.ancestors().any(|dir| dir.join(".git").exists());
     let mut global_git_ignore: Option<bool> = None;
@@ -138,6 +143,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
             Err(error) => {
                 if let Some(warning) = classify_metadata_error(&path, error) {
                     defective = true;
+                    skipped_counts.record(format, ExtractionCoverage::Unreadable);
                     warnings.push(warning);
                 }
                 continue;
@@ -146,6 +152,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
 
         if metadata.len() > MAX_FILE_BYTES && format != SourceFormat::Html {
             skipped_files += 1;
+            skipped_counts.record(format, ExtractionCoverage::Unreadable);
             warnings.push(IngestWarning {
                 path: path.clone(),
                 message: format!(
@@ -165,6 +172,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
                     .collect();
                 let Some(components) = components else {
                     skipped_files += 1;
+                    skipped_counts.record(format, ExtractionCoverage::Unreadable);
                     warnings.push(IngestWarning {
                         path: path.clone(),
                         message: "skipped path that is not valid UTF-8".to_owned(),
@@ -212,6 +220,7 @@ pub(crate) fn discover_vault(vault: &VaultRegistration) -> EnumerationResult {
         excluded: BTreeSet::new(),
         directories: DirectoryEvidence::default(),
         skipped_files,
+        skipped_counts,
         ignore_rules,
     }
 }

@@ -276,6 +276,7 @@ fn build_desktop_candidate(
     let mut writer = index_writer(&index)?;
     let mut manifest = Manifest::default();
     let mut stats = IndexStats::default();
+    let mut omitted_counts = crate::model::SourceFormatCounts::default();
 
     for vault in &config.vaults {
         if !vault.path.is_dir() {
@@ -286,10 +287,14 @@ fn build_desktop_candidate(
         if enumeration.ignore_rules {
             stats.ignore_rules_vaults.push(vault.id.clone());
         }
+        omitted_counts.merge(&enumeration.skipped_counts);
         stats.warnings.extend(enumeration.warnings);
         for outcome in outcomes {
             if let Some(warning) = outcome.warning.clone() {
                 stats.warnings.push(warning);
+            }
+            if outcome.content_hash.is_none() {
+                omitted_counts.record(outcome.format, outcome.coverage);
             }
             stats.record_outcome(&outcome);
             for chunk in &outcome.chunks {
@@ -338,6 +343,7 @@ fn build_desktop_candidate(
                 .to_owned(),
         ));
     }
+    stats.source_format_counts.merge(&omitted_counts);
     Ok(stats)
 }
 

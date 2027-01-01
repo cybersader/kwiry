@@ -118,4 +118,8 @@ kwiry search "your query"
 kwiry serve
 ```
 
-Add `serve --semantic` to override the saved preference for that manual daemon run.
+By default, the standalone service reads all nine supported formats: Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML.
+
+Without `--semantic`, `kwiry serve` supports lexical search only (`"mode": "lexical"`). Pass `kwiry serve --semantic` to enable semantic and hybrid search for that run.
+
+There is no `kwiry vault remove` command today. To remove a registered folder, delete its `[[vaults]]` block from the config file (by default `~/.config/kwiry/config.toml`) and save the file; a running daemon reloads the change and removes that folder's indexed notes.

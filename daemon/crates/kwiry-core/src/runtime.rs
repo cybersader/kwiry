@@ -1497,6 +1497,8 @@ impl DesktopIndexManager {
         let mut unavailable_vaults = Vec::new();
         let mut incomplete_vaults = Vec::new();
         let mut skipped_files = BTreeMap::new();
+        let mut unrecorded_warnings = BTreeMap::new();
+        let mut extra_format_counts = crate::model::SourceFormatCounts::default();
         let mut ignore_rules_vaults = Vec::new();
         // A model installed while this pass runs was not there to ask for
         // missing vectors, so such a pass is no proof of a finished catch-up.
@@ -1586,6 +1588,8 @@ impl DesktopIndexManager {
             let discovery_incomplete = !observed.enumeration.completeness.may_infer_deletions();
             let mut vault_incomplete = discovery_incomplete;
             let mut vault_skipped = observed.enumeration.skipped_files;
+            let mut vault_unrecorded_warnings = observed.enumeration.warnings.len();
+            extra_format_counts.merge(&observed.enumeration.skipped_counts);
             if observed.enumeration.ignore_rules {
                 ignore_rules_vaults.push(vault.id.clone());
             }
@@ -1612,6 +1616,10 @@ impl DesktopIndexManager {
                 }
                 if outcome.kind == FileOutcomeKind::TransientError {
                     vault_incomplete = true;
+                    extra_format_counts.record(outcome.format, outcome.coverage);
+                    if outcome.warning.is_some() {
+                        vault_unrecorded_warnings += 1;
+                    }
                     if let Some(previous) = self.manifest.files.get(&key) {
                         plan.retain_source(&key, previous, RetentionReason::TransientReadError);
                     }
@@ -1620,6 +1628,10 @@ impl DesktopIndexManager {
                 }
                 let Some((_, next_file)) = ManifestFile::from_outcome(&outcome, &fingerprint, None)
                 else {
+                    extra_format_counts.record(outcome.format, outcome.coverage);
+                    if outcome.warning.is_some() {
+                        vault_unrecorded_warnings += 1;
+                    }
                     if outcome.kind == FileOutcomeKind::Skipped {
                         vault_skipped += 1;
                     }
@@ -1682,6 +1694,9 @@ impl DesktopIndexManager {
             }
             if vault_skipped > 0 {
                 skipped_files.insert(vault.id.clone(), vault_skipped);
+            }
+            if vault_unrecorded_warnings > 0 {
+                unrecorded_warnings.insert(vault.id.clone(), vault_unrecorded_warnings);
             }
         }
 
@@ -1795,6 +1810,8 @@ impl DesktopIndexManager {
             unavailable_vaults,
             incomplete_vaults,
             skipped_files,
+            unrecorded_warnings,
+            extra_format_counts,
             ignore_rules_vaults,
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
@@ -2525,6 +2542,8 @@ impl OpenClastIndexManager {
             unavailable_vaults,
             incomplete_vaults: Vec::new(),
             skipped_files: BTreeMap::new(),
+            unrecorded_warnings: BTreeMap::new(),
+            extra_format_counts: crate::model::SourceFormatCounts::default(),
             ignore_rules_vaults: Vec::new(),
             generation: self.runtime.generation(),
             manifest: self.manifest.clone(),
@@ -2827,6 +2846,8 @@ pub struct ReconcileReport {
     pub unavailable_vaults: Vec<String>,
     pub incomplete_vaults: Vec<String>,
     pub skipped_files: BTreeMap<String, usize>,
+    pub unrecorded_warnings: BTreeMap<String, usize>,
+    pub extra_format_counts: crate::model::SourceFormatCounts,
     pub ignore_rules_vaults: Vec<String>,
     pub generation: Option<String>,
     pub manifest: Manifest,

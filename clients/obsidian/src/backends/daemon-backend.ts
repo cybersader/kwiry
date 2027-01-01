@@ -7,6 +7,7 @@ import {
   type DaemonLexicalMatchQuality,
   type SearchMode,
   type SearchRequest,
+  type SourceFormatCounts,
   type Transport,
 } from "../api";
 import {
@@ -88,6 +89,9 @@ export class DaemonBackend implements SearchBackend {
         capabilities,
         documents: daemon.documents,
         chunks: daemon.chunks,
+        sourceFormatCounts: daemon.source_format_counts,
+        quarantinedSources: sumCoverageCount(daemon.source_format_counts, "quarantined"),
+        unreadableSources: sumCoverageCount(daemon.source_format_counts, "unreadable"),
         dirty: daemon.dirty,
         rebuilding: daemon.rebuilding,
       };
@@ -284,6 +288,13 @@ function daemonLexicalMatchQuality(
 
 function hasLeadingFieldControl(query: string): boolean {
   return /^\s*(?:in:[^\s]+|>[^\s]+)/u.test(query);
+}
+
+function sumCoverageCount(
+  counts: SourceFormatCounts,
+  coverage: "unreadable" | "quarantined",
+): number {
+  return Object.values(counts).reduce((total, bucket) => total + bucket[coverage], 0);
 }
 
 function backendErrorFrom(error: unknown): KwiryBackendError {

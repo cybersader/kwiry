@@ -377,6 +377,8 @@ async fn serve_configured(
                             unavailable: &report.unavailable_vaults,
                             incomplete: &report.incomplete_vaults,
                             skipped_files: Some(&report.skipped_files),
+                            unrecorded_warnings: Some(&report.unrecorded_warnings),
+                            extra_format_counts: Some(&report.extra_format_counts),
                             ignore_rules: &report.ignore_rules_vaults,
                         },
                         report.generation,
@@ -976,6 +978,8 @@ pub(crate) struct VaultStatusNotes<'a> {
     pub unavailable: &'a [String],
     pub incomplete: &'a [String],
     pub skipped_files: Option<&'a BTreeMap<String, usize>>,
+    pub unrecorded_warnings: Option<&'a BTreeMap<String, usize>>,
+    pub extra_format_counts: Option<&'a kwiry_core::SourceFormatCounts>,
     pub ignore_rules: &'a [String],
 }
 
@@ -1011,7 +1015,8 @@ pub(crate) fn status_from_manifest(
                 dirty: is_unavailable || is_incomplete,
                 warning_count: files.iter().filter(|file| file.warning.is_some()).count()
                     + notes
-                        .skipped_files
+                        .unrecorded_warnings
+                        .or(notes.skipped_files)
                         .and_then(|map| map.get(&vault.id))
                         .copied()
                         .unwrap_or(0),
@@ -1041,7 +1046,14 @@ pub(crate) fn status_from_manifest(
         format_identities: kwiry_core::owned_format_identities(),
         documents: manifest.document_count(),
         chunks: manifest.chunk_count(),
-        source_format_counts: manifest.source_format_counts(),
+        source_format_counts: {
+            let mut counts = manifest.source_format_counts();
+            if let Some(extra) = notes.extra_format_counts {
+                debug_assert_eq!(extra.indexed_documents(), 0);
+                counts.merge(extra);
+            }
+            counts
+        },
         last_sync: manifest.last_sync.clone(),
         dirty: degraded,
         rebuilding: false,

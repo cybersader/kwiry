@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use notify::event::{AccessKind, AccessMode};
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
@@ -92,6 +92,8 @@ struct WatcherContext {
     live_gate: Option<Arc<ConfigGate>>,
     #[cfg(test)]
     safety_ticks: Option<mpsc::Receiver<()>>,
+    #[cfg(test)]
+    before_reconcile: Option<Box<dyn FnMut() + Send>>,
     initial_check: Option<(bool, bool)>, // config watch armed, bootstrap config still current
     armed: Option<oneshot::Sender<bool>>,
     paths: Paths,
@@ -444,6 +446,8 @@ fn spawn_native_watcher(
             live_gate,
             #[cfg(test)]
             safety_ticks,
+            #[cfg(test)]
+            before_reconcile: None,
             initial_check,
             armed: Some(armed_tx),
             paths,
@@ -481,6 +485,7 @@ pub(crate) fn spawn_watcher_with_test_ticks(
         WatcherContext {
             live_gate: Some(gate),
             safety_ticks: Some(safety_ticks),
+            before_reconcile: None,
             initial_check: Some(initial_check),
             armed: None,
             paths,
@@ -499,8 +504,8 @@ pub(crate) fn spawn_watcher_with_test_ticks(
     )
 }
 
-async fn run_watcher(
-    mut watcher: RecommendedWatcher,
+async fn run_watcher<W: Watcher + Send + 'static>(
+    mut watcher: W,
     mut events: mpsc::Receiver<notify::Result<Event>>,
     overflow: Arc<AtomicBool>,
     mut shutdown: watch::Receiver<bool>,
@@ -510,6 +515,8 @@ async fn run_watcher(
         live_gate,
         #[cfg(test)]
         mut safety_ticks,
+        #[cfg(test)]
+        mut before_reconcile,
         initial_check,
         armed,
         paths,
@@ -548,8 +555,9 @@ async fn run_watcher(
         mark_degraded(&status).await;
     }
     let mut pending = PendingPaths::default();
-    let mut watched_roots = BTreeSet::new();
-    let mut unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
+    let mut watched_roots = BTreeMap::new();
+    let initial_sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+    let mut unwatched_roots = initial_sync.unwatched_existing;
     if unwatched_roots {
         pending.note_rescan(RescanCause::WatchRootFailed);
         mark_degraded(&status).await;
@@ -565,6 +573,7 @@ async fn run_watcher(
     }
     let mut config_invalid = false;
     let mut restart_required = false;
+    let mut rewatch_requeued = false;
     let mut first_dirty = config_dirty.then(Instant::now);
     let mut last_dirty = first_dirty;
     let mut debounce = tokio::time::interval(Duration::from_millis(100));
@@ -647,7 +656,6 @@ async fn run_watcher(
                                     restart_required = false;
                                     if next != config {
                                         manager.update_openclast_registrations(&next);
-                                        reconfigure_roots(&mut watcher, &next, &mut watched_roots);
                                         config = next;
                                         roots = watch_roots(&config);
                                     }
@@ -665,10 +673,12 @@ async fn run_watcher(
                             }
                         }
                     }
-                    unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
-                    if unwatched_roots {
-                        // Events for an unwatched root never arrive, so a
-                        // scoped pass would miss its changes.
+                    let sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+                    unwatched_roots = sync.unwatched_existing;
+                    if unwatched_roots || sync.newly_watched {
+                        // Events for an unwatched or newly re-watched root may
+                        // have been missed before the watch armed, so run a
+                        // full pass after watching.
                         pending.note_rescan(RescanCause::WatchRootFailed);
                     }
                     let scope = pending.take_scope();
@@ -676,21 +686,34 @@ async fn run_watcher(
                     config_dirty = false;
                     first_dirty = None;
                     last_dirty = None;
-                    let succeeded = reconcile_and_update(
+                    #[cfg(test)]
+                    if let Some(hook) = &mut before_reconcile {
+                        hook();
+                    }
+                    let outcome = reconcile_and_update(
                         &manager,
                         &config,
                         &status,
+                        &watched_roots,
                         scope.clone(),
                         config_invalid || restart_required || unwatched_roots
                             || (live_gate.is_some() && !config_watch_ok),
                     )
                     .await;
-                    if validating && succeeded && !restart_required && !config_invalid && config_watch_ok && let (Some(gate), Some(ticket)) = (&live_gate, ticket) { gate.validated(ticket); }
-                    if !succeeded {
+                    if validating && outcome.succeeded && !outcome.needs_rewatch && !restart_required && !config_invalid && config_watch_ok && let (Some(gate), Some(ticket)) = (&live_gate, ticket) { gate.validated(ticket); }
+                    let requeue_rewatch = outcome.succeeded && outcome.needs_rewatch && !rewatch_requeued;
+                    if outcome.succeeded {
+                        rewatch_requeued = requeue_rewatch;
+                    }
+                    if !outcome.succeeded || requeue_rewatch {
                         config_dirty |= validating && live_gate.is_some();
-                        // Requeue so the retry happens at the next quiet
-                        // debounce window, not the next safety tick.
-                        pending.merge_back(scope);
+                        // Requeue so the retry or single rewatch happens at the next
+                        // quiet debounce window, not the next safety tick.
+                        if requeue_rewatch {
+                            pending.note_rescan(RescanCause::WatchRootFailed);
+                        } else {
+                            pending.merge_back(scope);
+                        }
                         let retry = Instant::now();
                         first_dirty = Some(retry);
                         last_dirty = Some(retry);
@@ -723,71 +746,165 @@ async fn run_watcher(
                         continue;
                     }
                 }
-                unwatched_roots = add_roots(&mut watcher, &config, &mut watched_roots);
-                reconcile_and_update(
+                let sync = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+                unwatched_roots = sync.unwatched_existing;
+                rewatch_requeued = false;
+                #[cfg(test)]
+                if let Some(hook) = &mut before_reconcile {
+                    hook();
+                }
+                let outcome = reconcile_and_update(
                     &manager,
                     &config,
                     &status,
+                    &watched_roots,
                     ReconcileScope::Full,
                     config_invalid || restart_required || unwatched_roots,
                 )
                 .await;
+                if outcome.needs_rewatch {
+                    rewatch_requeued = true;
+                    pending.note_rescan(RescanCause::WatchRootFailed);
+                    let retry = Instant::now();
+                    first_dirty.get_or_insert(retry);
+                    last_dirty = Some(retry);
+                    status.write().await.dirty = true;
+                }
             }
         }
     }
 }
 
-/// Returns whether any existing vault root could not be watched.
-fn add_roots(
-    watcher: &mut RecommendedWatcher,
-    config: &Config,
-    watched_roots: &mut BTreeSet<PathBuf>,
-) -> bool {
-    let mut failed = false;
-    for vault in &config.vaults {
-        if !vault.path.is_dir() || watched_roots.contains(&vault.path) {
-            continue;
-        }
-        if watcher.watch(&vault.path, RecursiveMode::Recursive).is_ok() {
-            watched_roots.insert(vault.path.clone());
-        } else {
-            failed = true;
-        }
-    }
-    failed
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootIdentity {
+    dev: u64,
+    ino: u64,
 }
 
-fn reconfigure_roots(
-    watcher: &mut RecommendedWatcher,
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RootIdentity;
+
+fn root_identity(path: &Path) -> Option<RootIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(RootIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(RootIdentity)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchState {
+    Watched(RootIdentity),
+    /// `watcher.watch` was tried on this directory identity and refused; wait
+    /// for the 60 s safety pass (degraded) instead of tight-looping on debounce.
+    Refused(RootIdentity),
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RootSync {
+    unwatched_existing: bool,
+    newly_watched: bool,
+}
+
+/// Synchronizes filesystem watches with the current vault roots: drops watches
+/// for removed or unavailable roots, re-watches roots whose directory identity
+/// changed in place, and watches newly available roots.
+fn sync_watched_roots(
+    watcher: &mut impl Watcher,
     config: &Config,
-    watched_roots: &mut BTreeSet<PathBuf>,
-) {
-    let desired: BTreeSet<_> = config
-        .vaults
-        .iter()
-        .filter(|vault| vault.path.is_dir())
-        .map(|vault| vault.path.clone())
+    watched_roots: &mut BTreeMap<PathBuf, WatchState>,
+) -> RootSync {
+    let configured: BTreeSet<&PathBuf> = config.vaults.iter().map(|vault| &vault.path).collect();
+    let stale_paths: Vec<PathBuf> = watched_roots
+        .keys()
+        .filter(|path| !configured.contains(path))
+        .cloned()
         .collect();
-    let added: Vec<_> = desired.difference(watched_roots).cloned().collect();
-    for root in added {
-        if watcher.watch(&root, RecursiveMode::Recursive).is_ok() {
-            watched_roots.insert(root);
+    for path in stale_paths {
+        if matches!(watched_roots.remove(&path), Some(WatchState::Watched(_))) {
+            let _ = watcher.unwatch(&path);
         }
     }
-    let removed: Vec<_> = watched_roots.difference(&desired).cloned().collect();
-    for root in removed {
-        let _ = watcher.unwatch(&root);
-        watched_roots.remove(&root);
+
+    let mut sync = RootSync::default();
+    for vault in &config.vaults {
+        let Some(current_id) = root_identity(&vault.path) else {
+            if matches!(
+                watched_roots.remove(&vault.path),
+                Some(WatchState::Watched(_))
+            ) {
+                let _ = watcher.unwatch(&vault.path);
+            }
+            continue;
+        };
+        if watched_roots.get(&vault.path) == Some(&WatchState::Watched(current_id)) {
+            continue;
+        }
+        if matches!(
+            watched_roots.remove(&vault.path),
+            Some(WatchState::Watched(_))
+        ) {
+            let _ = watcher.unwatch(&vault.path);
+        }
+        if watcher.watch(&vault.path, RecursiveMode::Recursive).is_ok() {
+            let watched_id = root_identity(&vault.path).unwrap_or(current_id);
+            watched_roots.insert(vault.path.clone(), WatchState::Watched(watched_id));
+            sync.newly_watched = true;
+        } else {
+            watched_roots.insert(vault.path.clone(), WatchState::Refused(current_id));
+            sync.unwatched_existing = true;
+        }
     }
+    sync
+}
+
+fn roots_need_rewatch(
+    config: &Config,
+    watched_roots: &BTreeMap<PathBuf, WatchState>,
+    unavailable_vaults: &[String],
+) -> bool {
+    config.vaults.iter().any(|vault| {
+        if unavailable_vaults.iter().any(|id| id == &vault.id) {
+            return false;
+        }
+        match (root_identity(&vault.path), watched_roots.get(&vault.path)) {
+            (
+                Some(current_id),
+                Some(WatchState::Watched(recorded_id) | WatchState::Refused(recorded_id)),
+            ) => current_id != *recorded_id,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReconcileOutcome {
+    succeeded: bool,
+    needs_rewatch: bool,
 }
 
 async fn reconcile_and_update(
     manager: &ManagerHandle,
     config: &Config,
     status: &Arc<RwLock<DaemonStatus>>,
+    watched_roots: &BTreeMap<PathBuf, WatchState>,
     scope: ReconcileScope,
     force_degraded: bool,
-) -> bool {
+) -> ReconcileOutcome {
     {
         let mut current = status.write().await;
         current.rebuilding = true;
@@ -795,6 +912,8 @@ async fn reconcile_and_update(
     }
     match manager.reconcile_scoped(config.clone(), scope).await {
         Ok(report) => {
+            let needs_rewatch =
+                roots_need_rewatch(config, watched_roots, &report.unavailable_vaults);
             let mut next = status_from_manifest(
                 config,
                 &report.manifest,
@@ -802,11 +921,13 @@ async fn reconcile_and_update(
                     unavailable: &report.unavailable_vaults,
                     incomplete: &report.incomplete_vaults,
                     skipped_files: Some(&report.skipped_files),
+                    unrecorded_warnings: Some(&report.unrecorded_warnings),
+                    extra_format_counts: Some(&report.extra_format_counts),
                     ignore_rules: &report.ignore_rules_vaults,
                 },
                 report.generation,
             );
-            if force_degraded {
+            if force_degraded || needs_rewatch {
                 next.state = DaemonState::Degraded;
                 next.dirty = true;
             }
@@ -814,11 +935,17 @@ async fn reconcile_and_update(
             // The model identity never changes while the daemon runs.
             next.model = current.model.clone();
             *current = next;
-            true
+            ReconcileOutcome {
+                succeeded: true,
+                needs_rewatch,
+            }
         }
         Err(_) => {
             mark_degraded(status).await;
-            false
+            ReconcileOutcome {
+                succeeded: false,
+                needs_rewatch: false,
+            }
         }
     }
 }
@@ -908,6 +1035,7 @@ mod tests {
             WatcherContext {
                 live_gate: Some(gate.clone()),
                 safety_ticks: None,
+                before_reconcile: None,
                 initial_check: Some(check),
                 armed: None,
                 paths: paths.clone(),
@@ -1244,5 +1372,526 @@ mod tests {
         pending.merge_back(ReconcileScope::Full);
         assert_eq!(pending.rescan, Some(RescanCause::FailedPass));
         assert_eq!(pending.take_scope(), ReconcileScope::Full);
+    }
+
+    #[derive(Default)]
+    struct RecordingWatcher {
+        watched: Vec<PathBuf>,
+        unwatched: Vec<PathBuf>,
+        fail_watch: bool,
+        watch_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        vault_watch_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        vault_root: Option<PathBuf>,
+    }
+
+    impl Watcher for RecordingWatcher {
+        fn new<F: notify::EventHandler>(_: F, _: notify::Config) -> notify::Result<Self> {
+            Ok(Self::default())
+        }
+        fn watch(&mut self, path: &Path, _: RecursiveMode) -> notify::Result<()> {
+            self.watch_attempts.fetch_add(1, Ordering::Relaxed);
+            if self.vault_root.as_deref() == Some(path) {
+                self.vault_watch_attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.fail_watch {
+                return Err(notify::Error::generic("simulated watch failure"));
+            }
+            self.watched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
+            self.unwatched.push(path.to_path_buf());
+            Ok(())
+        }
+        fn kind() -> notify::WatcherKind {
+            notify::WatcherKind::NullWatcher
+        }
+    }
+
+    #[test]
+    fn sync_watched_roots_drops_missing_rewatches_replaced_and_flags_unwatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let away = dir.path().join("vault-away");
+        std::fs::create_dir(&vault).unwrap();
+        let config = Config {
+            vaults: vec![kwiry_core::VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+
+        let mut watcher = RecordingWatcher::default();
+        let mut watched_roots = BTreeMap::new();
+
+        // Initial arming watches the existing vault.
+        let first = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            first,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: true,
+            }
+        );
+        assert_eq!(watcher.watched, vec![vault.clone()]);
+        assert!(!roots_need_rewatch(&config, &watched_roots, &[]));
+
+        // Moving the vault away drops its watch and removes it from watched_roots.
+        std::fs::rename(&vault, &away).unwrap();
+        let missing = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            missing,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: false,
+            }
+        );
+        assert!(watched_roots.is_empty());
+        assert_eq!(watcher.unwatched, vec![vault.clone()]);
+
+        // Returning the vault before watching keeps needs_rewatch true so status cannot say current.
+        std::fs::rename(&away, &vault).unwrap();
+        assert!(roots_need_rewatch(&config, &watched_roots, &[]));
+
+        // Failed re-watch records Refused so debounce does not tight-loop.
+        watcher.fail_watch = true;
+        let failed = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            failed,
+            RootSync {
+                unwatched_existing: true,
+                newly_watched: false,
+            }
+        );
+        assert!(matches!(
+            watched_roots.get(&vault),
+            Some(WatchState::Refused(_))
+        ));
+        assert!(!roots_need_rewatch(&config, &watched_roots, &[]));
+
+        // Succeeding re-watch marks newly_watched so a full pass runs.
+        watcher.fail_watch = false;
+        let returned = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+        assert_eq!(
+            returned,
+            RootSync {
+                unwatched_existing: false,
+                newly_watched: true,
+            }
+        );
+        assert_eq!(watcher.watched.len(), 2);
+
+        // Replacing the directory in place changes dev/ino on Unix and triggers re-watch.
+        #[cfg(unix)]
+        {
+            std::fs::rename(&vault, &away).unwrap();
+            std::fs::create_dir(&vault).unwrap();
+            assert!(roots_need_rewatch(&config, &watched_roots, &[]));
+            let replaced = sync_watched_roots(&mut watcher, &config, &mut watched_roots);
+            assert_eq!(
+                replaced,
+                RootSync {
+                    unwatched_existing: false,
+                    newly_watched: true,
+                }
+            );
+            assert_eq!(watcher.unwatched.len(), 2);
+            assert_eq!(watcher.watched.len(), 3);
+            assert!(!roots_need_rewatch(&config, &watched_roots, &[]));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until<F>(timeout: Duration, mut pred: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met within {timeout:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unavailable_and_replaced_vaults_rewatch_and_catch_live_edits() {
+        use kwiry_core::{
+            IndexManager, LexicalSearchRequest, SearchRuntime, VaultRegistration, build_index,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let away = dir.path().join("vault-away");
+        let data = dir.path().join("data");
+        let config_path = dir.path().join("kwiry.toml");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("seed.md"), "# Seed\nseedtoken001\n").unwrap();
+
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        build_index(&config, &data).unwrap();
+
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) =
+            crate::runtime::spawn_manager(manager, runtime.clone());
+        let paths = Paths::resolve(Some(config_path), Some(data)).unwrap();
+        let (ticks, safety_ticks) = mpsc::channel(4);
+        let mut handle = spawn_native_watcher(
+            paths,
+            config,
+            manager_handle.clone(),
+            status.clone(),
+            None,
+            Some(safety_ticks),
+        )
+        .unwrap();
+        assert!(!handle.wait_armed().await);
+
+        let hits_for = |query: &str| {
+            runtime
+                .search(&LexicalSearchRequest {
+                    query: query.to_owned(),
+                    limit: 10,
+                    vault_id: None,
+                })
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>()
+        };
+
+        // 1. Move vault away -> daemon marks it degraded/unavailable and drops its watch.
+        std::fs::rename(&vault, &away).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Degraded
+                && st.dirty
+                && st.vaults[0].last_error.as_deref() == Some("vault root is unavailable")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not mark vault unavailable: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 2. Return vault with a note created while unavailable; status stays non-current until safety tick.
+        std::fs::rename(&away, &vault).unwrap();
+        std::fs::write(vault.join("while-away.md"), "# Away\nawaytoken202\n").unwrap();
+        assert!(status.read().await.dirty);
+
+        // Trigger the safety tick -> re-watches vault and runs a full pass.
+        ticks.send(()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Ready && !st.dirty && st.vaults[0].last_error.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not recover after return: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hits_for("awaytoken202"), vec!["while-away.md"]);
+
+        // 3. Subsequent live edit with NO safety tick must be caught by the re-armed watcher.
+        std::fs::write(vault.join("live-return.md"), "# Live\nlivereturntoken303\n").unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("livereturntoken303") == vec!["live-return.md"]
+        })
+        .await;
+
+        // 4. Replace the vault directory in place with a new directory (new inode) between passes.
+        let replacement = dir.path().join("vault-new");
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(
+            replacement.join("replaced-seed.md"),
+            "# Replaced\nreplacedseed404\n",
+        )
+        .unwrap();
+        std::fs::rename(&vault, &away).unwrap();
+        std::fs::rename(&replacement, &vault).unwrap();
+        std::fs::remove_dir_all(&away).unwrap();
+
+        ticks.send(()).await.unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("replacedseed404") == vec!["replaced-seed.md"]
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = status.read().await.clone();
+            if st.state == DaemonState::Ready && !st.dirty {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "did not settle after replacement: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 5. Subsequent live edit inside the replaced directory with NO safety tick must be caught.
+        std::fs::write(
+            vault.join("replaced-live.md"),
+            "# Replaced Live\nreplacedlivetoken505\n",
+        )
+        .unwrap();
+        wait_until(Duration::from_secs(10), || {
+            hits_for("replacedlivetoken505") == vec!["replaced-live.md"]
+        })
+        .await;
+
+        handle.shutdown().await;
+        manager_handle.shutdown().await.unwrap();
+        manager_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusing_watcher_does_not_loop_between_safety_ticks() {
+        use std::sync::atomic::AtomicUsize;
+
+        use kwiry_core::{IndexManager, SearchRuntime, VaultRegistration, build_index};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let data = dir.path().join("data");
+        let config_path = dir.path().join("kwiry.toml");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::write(vault.join("note.md"), "# Note\nrefusedwatchtoken\n").unwrap();
+
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        build_index(&config, &data).unwrap();
+
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) = crate::runtime::spawn_manager(manager, runtime);
+        let paths = Paths::resolve(Some(config_path), Some(data)).unwrap();
+        let (_events_tx, events_rx) = mpsc::channel(16);
+        let (ticks_tx, safety_ticks) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (armed_tx, armed_rx) = oneshot::channel();
+        let vault_attempts = Arc::new(AtomicUsize::new(0));
+        let watcher = RecordingWatcher {
+            fail_watch: true,
+            vault_watch_attempts: vault_attempts.clone(),
+            vault_root: Some(vault),
+            ..RecordingWatcher::default()
+        };
+        let task = tokio::spawn(run_watcher(
+            watcher,
+            events_rx,
+            Arc::new(AtomicBool::new(false)),
+            shutdown_rx,
+            WatcherContext {
+                live_gate: None,
+                safety_ticks: Some(safety_ticks),
+                before_reconcile: None,
+                initial_check: None,
+                armed: Some(armed_tx),
+                paths,
+                config,
+                manager: manager_handle.clone(),
+                status: status.clone(),
+            },
+        ));
+        // Initial arming fails and marks the daemon degraded.
+        assert!(armed_rx.await.unwrap());
+        assert_eq!(vault_attempts.load(Ordering::Relaxed), 1);
+
+        // One safety tick must run exactly one full pass and NOT tight-loop on debounce.
+        ticks_tx.send(()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            vault_attempts.load(Ordering::Relaxed),
+            2,
+            "refusing watcher must wait for the next safety tick instead of looping on debounce"
+        );
+        let st = status.read().await.clone();
+        assert_eq!(st.state, DaemonState::Degraded);
+        assert!(st.dirty);
+
+        // A second safety tick runs exactly one more pass.
+        ticks_tx.send(()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(vault_attempts.load(Ordering::Relaxed), 3);
+
+        // Even a debounce-triggered rescan event runs exactly one pass and stops.
+        let mut rescan_event = Event::new(EventKind::Any);
+        rescan_event = rescan_event.set_flag(Flag::Rescan);
+        _events_tx.send(Ok(rescan_event)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            vault_attempts.load(Ordering::Relaxed),
+            4,
+            "debounce pass with refusing watcher must not loop"
+        );
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+        manager_handle.shutdown().await.unwrap();
+        manager_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flapping_folder_is_capped_to_one_quick_pass_per_safety_window() {
+        use std::sync::atomic::AtomicUsize;
+
+        use kwiry_core::{IndexManager, SearchRuntime, VaultRegistration, build_index};
+
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        let scratch = dir.path().join("scratch");
+        let data = dir.path().join("data");
+        let config_path = dir.path().join("kwiry.toml");
+        std::fs::create_dir(&vault).unwrap();
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::write(vault.join("note.md"), "# Seed\n").unwrap();
+
+        let config = Config {
+            vaults: vec![VaultRegistration {
+                snapshot_id: None,
+                id: "solo".into(),
+                path: vault.clone(),
+                room: None,
+            }],
+            ..Config::default()
+        };
+        std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        build_index(&config, &data).unwrap();
+
+        let runtime = SearchRuntime::new();
+        let manager = IndexManager::open(config.clone(), &data, runtime.clone()).unwrap();
+        let status = Arc::new(RwLock::new(status_from_manifest(
+            &config,
+            manager.manifest(),
+            &VaultStatusNotes::default(),
+            runtime.generation(),
+        )));
+        let (manager_handle, manager_task) = crate::runtime::spawn_manager(manager, runtime);
+        let paths = Paths::resolve(Some(config_path), Some(data)).unwrap();
+        let (_events_tx, events_rx) = mpsc::channel(16);
+        let (ticks_tx, safety_ticks) = mpsc::channel(4);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (armed_tx, armed_rx) = oneshot::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let watcher = RecordingWatcher {
+            vault_watch_attempts: attempts.clone(),
+            vault_root: Some(vault.clone()),
+            ..RecordingWatcher::default()
+        };
+        let replace_vault = {
+            let flap_vault = vault.clone();
+            let flap_scratch = scratch.clone();
+            let mut n = 0usize;
+            move || {
+                let old = flap_scratch.join(format!("old-{n}"));
+                let next = flap_scratch.join(format!("next-{n}"));
+                n += 1;
+                std::fs::create_dir(&next).unwrap();
+                std::fs::write(next.join("note.md"), format!("# Flap {n}\n")).unwrap();
+                std::fs::rename(&flap_vault, &old).unwrap();
+                std::fs::rename(&next, &flap_vault).unwrap();
+                std::fs::remove_dir_all(&old).unwrap();
+            }
+        };
+        let initial_replace = {
+            let flap_vault = vault.clone();
+            let flap_scratch = scratch.clone();
+            move || {
+                let old = flap_scratch.join("old-init");
+                let next = flap_scratch.join("next-init");
+                std::fs::create_dir(&next).unwrap();
+                std::fs::write(next.join("note.md"), "# Flap init\n").unwrap();
+                std::fs::rename(&flap_vault, &old).unwrap();
+                std::fs::rename(&next, &flap_vault).unwrap();
+                std::fs::remove_dir_all(&old).unwrap();
+            }
+        };
+        let task = tokio::spawn(run_watcher(
+            watcher,
+            events_rx,
+            Arc::new(AtomicBool::new(false)),
+            shutdown_rx,
+            WatcherContext {
+                live_gate: None,
+                safety_ticks: Some(safety_ticks),
+                before_reconcile: Some(Box::new(replace_vault)),
+                initial_check: None,
+                armed: Some(armed_tx),
+                paths,
+                config,
+                manager: manager_handle.clone(),
+                status: status.clone(),
+            },
+        ));
+        assert!(!armed_rx.await.unwrap());
+        let before = attempts.load(Ordering::Relaxed);
+
+        // Replace the vault before the safety tick so it must re-watch, and the
+        // before_reconcile hook replaces it again on every pass so roots_need_rewatch
+        // deterministically stays true after each pass without timing races.
+        initial_replace();
+
+        // One safety tick may trigger at most 1 quick rewatch pass (2 passes total), not a loop.
+        ticks_tx.send(()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let delta = attempts.load(Ordering::Relaxed) - before;
+        assert_eq!(
+            delta, 2,
+            "flapping folder must cap at 1 safety pass + 1 quick rewatch pass, got {delta}"
+        );
+        let st = status.read().await.clone();
+        assert_eq!(st.state, DaemonState::Degraded);
+        assert!(st.dirty);
+
+        let _ = shutdown_tx.send(true);
+        task.await.unwrap();
+        manager_handle.shutdown().await.unwrap();
+        manager_task.await.unwrap();
     }
 }

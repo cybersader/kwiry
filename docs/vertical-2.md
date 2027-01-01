@@ -24,7 +24,7 @@ Vertical 2 accepts loopback addresses only.
 
 ## Token file
 
-The daemon stores only the token-file path in config. On first serve it creates a cryptographically random bearer token in an owner-only file beside the selected config, unless `auth.token_file` points elsewhere.
+The daemon stores only the token-file path in config. On first serve it creates a cryptographically random bearer token in an owner-only file beside the selected config, named after the config file stem (for example, `--config /tmp/kwiry.toml` creates `/tmp/kwiry.token`, and the default `config.toml` creates `config.token`), unless `auth.token_file` points elsewhere.
 
 The daemon prints the token-file path but never prints the token. Read it locally when calling protected endpoints:
 
@@ -59,11 +59,52 @@ curl -H "Authorization: Bearer $token" \
   http://127.0.0.1:32189/v0/status
 ```
 
-Status reports daemon state, active generation, document/chunk counts, last sync, `chunking_version`, dirty/rebuilding flags, and per-vault state (including `ignore_rules`, which is `true` when ignore rules were in force during the last walk). `model` is `null` until Vertical 3.
+Status reports daemon state, active generation (`generation`), document and chunk counts (`documents`, `chunks`), per-format coverage (`source_format_counts`), `last_sync`, `chunking_version`, dirty and rebuilding flags, and per-vault state (including `warning_count` and `ignore_rules`, which is `true` when ignore rules were in force during the last walk). `model` is `null` unless semantic search is enabled.
+
+Example response:
+
+```json
+{
+  "state": "ready",
+  "version": "0.1.0",
+  "generation": "0000000000000000-00000000",
+  "chunking_version": 2,
+  "documents": 1,
+  "chunks": 1,
+  "source_format_counts": {
+    "markdown": {
+      "indexed-complete": 1,
+      "indexed-partial": 0,
+      "skipped-no-extractable-text": 0,
+      "unreadable": 0,
+      "quarantined": 0
+    }
+  },
+  "last_sync": "2026-01-01T00:00:00Z",
+  "dirty": false,
+  "rebuilding": false,
+  "model": null,
+  "vaults": [
+    {
+      "vault_id": "notes",
+      "room": null,
+      "documents": 1,
+      "chunks": 1,
+      "last_sync": "2026-01-01T00:00:00Z",
+      "dirty": false,
+      "warning_count": 0,
+      "last_error": null,
+      "ignore_rules": false
+    }
+  ]
+}
+```
+
+The real response also includes `extraction_policy_fingerprint`, `extraction_policy`, `format_identities`, and all nine format entries under `source_format_counts`.
 
 ### Desktop folder walk and ignore rules
 
-When the desktop daemon walks a vault, it skips files matched by `.ignore` files in the vault or its parent folders, and when the vault is inside a Git repository it also follows `.gitignore` files up to the repository root, `.git/info/exclude`, and the global Git ignore file. Outside a Git repository, `.gitignore` has no effect, while `.ignore` always applies. Both `/v0/status` (each vault's `ignore_rules` flag) and `kwiry index` report when ignore rules are active; to search a note that is being skipped, add a `!path` negation rule, remove the matching rule, or keep the vault outside a Git repository.
+When the desktop daemon walks a vault, it skips files matched by `.ignore` files in the vault or its parent folders, and when the vault is inside a Git repository it also follows `.gitignore` files up to the repository root, `.git/info/exclude`, and the global Git ignore file. Outside a Git repository, `.gitignore` has no effect, while `.ignore` always applies. Obsidian's in-plugin search does not apply `.ignore` or `.gitignore` rules. Both `/v0/status` (each vault's `ignore_rules` flag) and `kwiry index` report when ignore rules are active; to search a note that is being skipped, add a `!path` negation rule, remove the matching rule, or keep the vault outside a Git repository.
 
 ### Lexical search
 
@@ -105,6 +146,12 @@ The existing direct CLI remains compatible and does not require the bearer token
 kwiry search "query"
 kwiry search "query" --json
 ```
+
+#### Searching one part of a note
+
+Start a lexical search with `in:` and a field to look only there, for example `in:title quarterly plan`. The fields are `name`, `filename`, `title`, `alias`, `heading`, `tag` and `body`.
+
+`in:body` searches the whole text of a section, and in Markdown and HTML that text includes the heading. So it also finds words that are only in a heading. See [#207](https://github.com/cybersader/kwiry/issues/207).
 
 ## Data layout
 
@@ -183,7 +230,7 @@ Watch events are hints, now carried as per-path evidence rather than a single di
 
 ## Live config reload
 
-`kwiry vault add` remains usable while the daemon runs. Config writes are lock-serialized and atomic. The daemon watches the config and applies registration diffs:
+`kwiry vault add` remains usable while the daemon runs. Config writes are lock-serialized and atomic. There is no `kwiry vault remove` command today; to remove a folder while the daemon runs, delete its `[[vaults]]` block from the config file and save. The daemon watches the config and applies registration diffs:
 
 - Added vault: start watching and reconcile it.
 - Removed vault: stop watching and remove its indexed sources.

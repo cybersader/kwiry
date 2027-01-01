@@ -6,7 +6,7 @@ The presentation plugin does not own parsing, chunking, ranking, authorization, 
 
 ## Current requirements
 
-- **Daemon** profile: a running kwiry daemon (`kwiry serve`, add `--semantic` for semantic/hybrid modes).
+- **Daemon** profile: a running kwiry daemon (`kwiry serve` provides lexical search only; add `--semantic` for semantic and hybrid modes).
 - **Obsidian mobile app:** a sync plugin in the app that offers host search. No such plugin is available yet, so Kwiry loads there but cannot search. See [Obsidian mobile app](#obsidian-mobile-app).
 - **In-plugin · Lexical:** desktop Obsidian; no daemon or token file; supported multi-format extraction, with HTML on by default and PDF and Excel off by default.
 
@@ -41,7 +41,7 @@ The automated test runs the production bundle without Node, Electron, `process` 
 
 Published scope:
 
-- current open vault using Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`); HTML is on by default, while PDF and Excel are off by default;
+- current open vault using Markdown, plain text, Base, Canvas, DOCX, Excalidraw, PDF, Excel, and standalone UTF-8 HTML (`.html`/`.htm`); HTML is on by default, while PDF and Excel are off by default. Unlike the standalone daemon, in-plugin search does not apply `.gitignore` or `.ignore` rules and indexes whatever supported files Obsidian exposes in the vault;
 - HTML canonical titles use the normal title/display lane without becoming authored properties or body text; latent descriptions, chrome, and hidden text remain searchable, with no URL dereference, embedded-resource read, locator, or section-link navigation;
 - one active FTS5 generation, optionally accelerated by a validated disposable cache outside the vault on machine-local storage;
 - lexical mode only, with no semantic/hybrid fallback;
@@ -77,7 +77,7 @@ BRAT installs `main.js`, `manifest.json`, and `styles.css` from each versioned G
 
 1. In **Settings → Kwiry Search**, choose **In-plugin · Lexical**, **Daemon**, or **Workspace search** (when offered).
 2. For In-plugin · Lexical, configure any desired supported extractors. HTML is enabled by default; PDF and Excel are disabled by default. No daemon or token is required.
-3. For Daemon, start `kwiry serve`, configure the literal-loopback URL and token path, and map the current vault for local open actions.
+3. For Daemon, start `kwiry serve` (lexical search only) or `kwiry serve --semantic` (lexical, semantic, and hybrid), configure the literal-loopback URL and token path, and map the current vault for local open actions. Without `--semantic`, the search dialog automatically uses Lexical mode, while cross-plugin API calls use the configured default search mode (`hybrid` by default) and fail with `mode_unavailable` until you either enable `--semantic` or change the default search mode to `lexical`.
 4. Run **Kwiry Search: Search notes**. In the Daemon and In-plugin profiles, `Tab` cycles only modes supported by the selected profile. `Enter` opens a grouped source generally; `Ctrl+L` toggles between Sources and that source's already returned sections, where `Enter` opens the exact selected heading, view, or PDF page. `Ctrl+H` remains a compatibility return to Sources, and `Ctrl+Enter` opens the selected target in a new tab.
 
 File previews use Obsidian's core **Page preview** plugin. Enable it, then hold `Ctrl` (Windows/Linux) or `Cmd` (macOS) while hovering a source or section row; native Page preview preferences can override the modifier requirement for Kwiry Search. Both row types request the whole file, not a heading, PDF page, or sheet; supported preview formats depend on Obsidian.
